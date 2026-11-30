@@ -627,6 +627,9 @@ def starts_at_white(c, threshold=0.88) -> bool:
 
     The exported I-series ('I Blue', ...) and matplotlib's light sequential
     maps ('Blues', 'Greys', 'binary', ...) start at white; plain colours never do.
+
+    Changed (2026-11 Testr): returns a Python ``bool`` as annotated (it returned
+    ``numpy.bool_``, so ``starts_at_white(c) is False`` was always False).
     """
     try:
         spec = channel_spec(c)
@@ -635,7 +638,7 @@ def starts_at_white(c, threshold=0.88) -> bool:
     if not is_colormap_name(spec):
         return False
     r, g, b = _colormaps()[spec](0.0)[:3]
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b > threshold
+    return bool(0.2126 * r + 0.7152 * g + 0.0722 * b > threshold)
 
 
 def _check_blending(blending):

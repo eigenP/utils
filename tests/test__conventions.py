@@ -146,6 +146,42 @@ def test_resolve_pixel_sizes_fills_missing_z_from_finest_xy_only():
         assert resolve_pixel_sizes({"Y": 0.5, "X": 0.5}, warn=False)[0] == (0.5, 0.5, 0.5)
 
 
+def test_resolve_pixel_sizes_ndim_bounds_and_single_axis():
+    """Verify ``ndim`` is accepted from 1 to len(axes) and the trailing axis is returned.
+
+    Strategy: ndim=1 with a scalar, a full (Z, Y, X) sequence (trailing entry
+    used) and an X-only dict; then ndim=0 and ndim=4 for axes 'zyx'.
+    Expected outcome: ((0.5,), ...), ((0.25,), ...), ((0.3,), ...); ValueError
+    naming the allowed range for 0 and 4.
+    """
+    assert resolve_pixel_sizes(0.5, ndim=1) == ((0.5,), (True,), "µm")
+    assert resolve_pixel_sizes((2.0, 0.5, 0.25), ndim=1) == ((0.25,), (True,), "µm")
+    assert resolve_pixel_sizes({"X": 0.3}, ndim=1) == ((0.3,), (True,), "µm")
+    for bad in (0, 4):
+        with pytest.raises(ValueError, match="between 1 and 3"):
+            resolve_pixel_sizes(1.0, ndim=bad)
+
+
+def test_resolve_pixel_sizes_inch_warning_follows_warn_and_needs_values():
+    """Verify the inch warning is emitted once with values, never with ``warn=False``, never without values.
+
+    Strategy: an ImageJ-style dict in inches with all three sizes, with
+    ``warn=True`` (default) and ``warn=False``; then an inch unit with no sizes.
+    Expected outcome: values converted to µm (1 inch = 25400 µm) in every
+    case; exactly one UserWarning mentioning inches by default, none with
+    ``warn=False`` (the docstring's promise), and none when nothing was given
+    (there is nothing to distrust).
+    """
+    spec = {"Z": 1, "Y": 1, "X": 1, "unit": "inch"}
+    with pytest.warns(UserWarning, match="inches") as rec:
+        assert resolve_pixel_sizes(spec)[0] == (25400.0,) * 3
+    assert len([w for w in rec if "inches" in str(w.message)]) == 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert resolve_pixel_sizes(spec, warn=False)[0] == (25400.0,) * 3
+        assert resolve_pixel_sizes({"unit": "inch"}) == ((None,) * 3, (False,) * 3, "µm")
+
+
 @pytest.mark.parametrize("bad", [
     {"Z": 0.0, "Y": 1.0, "X": 1.0}, {"Z": -1.0, "Y": 1, "X": 1}, (1.0, np.nan, 1.0), (1.0, 1.0, np.inf),
     (1.0, 1.0), (1.0, 1.0, 1.0, 1.0), "1.0", ("bad", 1.0, 1.0), 0.0,
@@ -392,6 +428,85 @@ def test_resolve_blending_rule():
     assert resolve_blending(["I Blue"], "max") == "maximum"
     with pytest.raises(ValueError, match="blending"):
         resolve_blending(["red"], "multiply")
+
+
+@pytest.fixture
+def start_colour_cmaps():
+    """Register colormaps whose low end is a chosen RGB colour; unregister them afterwards."""
+    names = []
+
+    def make(rgb):
+        name = f"_test_start_{len(names)}"
+        end = (0.0, 0.0, 0.0) if sum(rgb) > 0 else (1.0, 1.0, 1.0)
+        matplotlib.colormaps.register(mcolors.LinearSegmentedColormap.from_list(name, [rgb, end]), name=name)
+        names.append(name)
+        return name
+
+    yield make
+    for name in names:
+        matplotlib.colormaps.unregister(name)
+
+
+@pytest.mark.parametrize("rgb, expected", [
+    ((1.0, 0.0, 0.0), False),      # L = 0.2126
+    ((0.0, 1.0, 0.0), False),      # L = 0.7152
+    ((0.0, 0.0, 1.0), False),      # L = 0.0722
+    ((0.0, 1.0, 1.0), False),      # cyan, L = 0.7874
+    ((1.0, 0.0, 1.0), False),      # magenta, L = 0.2848
+    ((1.0, 1.0, 0.0), True),       # yellow, L = 0.9278
+    ((0.89, 0.89, 0.89), True),    # grey just above the 0.88 threshold
+    ((0.87, 0.87, 0.87), False),   # grey just below it
+    ((1.0, 1.0, 1.0), True),
+    ((0.0, 0.0, 0.0), False),
+])
+def test_starts_at_white_uses_rec709_relative_luminance(start_colour_cmaps, rgb, expected):
+    """Verify ``starts_at_white`` thresholds the Rec. 709 relative luminance of the colormap's low end.
+
+    Strategy (analytic oracle): register colormaps starting at pure primaries,
+    secondaries and greys on either side of the default threshold 0.88, whose
+    luminance L = 0.2126 R + 0.7152 G + 0.0722 B is known by hand. Pure green
+    (0.7152) and cyan (0.7874) are bright-looking but not near white; yellow
+    (0.9278) is. A wrong weight, or a quotient for a product, flips at least
+    one case (e.g. a red weight > 0.88 makes red "white"; a division by a zero
+    channel gives inf).
+    Expected outcome: True exactly when L > 0.88. This decides the default
+    blending (``resolve_blending``: 'minimum' only when every colormap starts
+    at white).
+    """
+    assert starts_at_white(start_colour_cmaps(rgb)) is expected
+
+
+def test_starts_at_white_threshold_is_strict(start_colour_cmaps):
+    """Verify the luminance comparison is strict (``L > threshold``) and the threshold is honoured.
+
+    Strategy: a colormap starting at pure white has L = 1.0 exactly (the Rec. 709
+    weights sum to 1). Expected outcome: True for threshold 0.999, False for
+    threshold 1.0 (not "at least"); a pure-green start (L = 0.7152) passes a
+    threshold of 0.7 and fails 0.72.
+    """
+    white = start_colour_cmaps((1.0, 1.0, 1.0))
+    green = start_colour_cmaps((0.0, 1.0, 0.0))
+    assert starts_at_white(white, threshold=0.999) and not starts_at_white(white, threshold=1.0)
+    assert starts_at_white(green, threshold=0.7) and not starts_at_white(green, threshold=0.72)
+
+
+def test_resolve_blending_mixed_warning_names_white_and_dark_colormaps(start_colour_cmaps):
+    """Verify the mixed white/dark warning lists each colormap on the correct side.
+
+    Strategy: one white-start and one dark-start colormap plus a plain colour
+    (plain colours never count as colormaps). Expected outcome: 'maximum'; the
+    message names the white-start map in the "start at white" list and the
+    dark-start map in the "at a dark colour" list, and neither list contains
+    the plain colour, so the user can tell which channel hides the others.
+    """
+    white = start_colour_cmaps((1.0, 1.0, 1.0))
+    dark = start_colour_cmaps((0.0, 0.0, 0.0))
+    with pytest.warns(UserWarning, match="start at white") as rec:
+        assert resolve_blending([white, dark, "red"]) == "maximum"
+    msg = str(rec[0].message)
+    assert f"[{white!r}] start at white" in msg
+    assert f"[{dark!r}] at a dark colour" in msg
+    assert "'red'" not in msg
 
 
 def test_default_colors_pads_with_unused_palette_and_cycles():
