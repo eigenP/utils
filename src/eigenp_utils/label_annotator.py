@@ -523,8 +523,8 @@ class LabelAnnotator(anywidget.AnyWidget):
 
     BACKGROUND_ID = BACKGROUND_ID
 
-    _esm = _ASSETS.joinpath("label_annotator.js").read_text()
-    _css = _ASSETS.joinpath("label_annotator.css").read_text()
+    _esm = _ASSETS.joinpath("label_annotator.js").read_text(encoding="utf-8")
+    _css = _ASSETS.joinpath("label_annotator.css").read_text(encoding="utf-8")
 
     # geometry / data (Python -> JS)
     shape_zyx = traitlets.List(traitlets.Int(), default_value=[1, 1, 1]).tag(sync=True)
