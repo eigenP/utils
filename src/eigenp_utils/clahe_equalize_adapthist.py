@@ -29,7 +29,7 @@ import numpy as np
 
 try:
     from ._conventions import (
-        _degenerate_fallback, check_zyx_input, robust_range, sample_values, warn_deprecated)
+        _degenerate_fallback, _sample_and_extremes, check_zyx_input, warn_deprecated)
 except ImportError:  # run as a standalone script: load _conventions.py from next to this file
     import importlib.util as _ilu
     import pathlib as _pathlib
@@ -38,9 +38,9 @@ except ImportError:  # run as a standalone script: load _conventions.py from nex
         "_eigenp_conventions", _pathlib.Path(__file__).resolve().with_name("_conventions.py"))
     _conv = _ilu.module_from_spec(_spec)
     _spec.loader.exec_module(_conv)
-    _degenerate_fallback, check_zyx_input, robust_range, sample_values, warn_deprecated = (
-        _conv._degenerate_fallback, _conv.check_zyx_input, _conv.robust_range,
-        _conv.sample_values, _conv.warn_deprecated)
+    _degenerate_fallback, _sample_and_extremes, check_zyx_input, warn_deprecated = (
+        _conv._degenerate_fallback, _conv._sample_and_extremes, _conv.check_zyx_input,
+        _conv.warn_deprecated)
 
 # scikit-image is imported inside the legacy `_my_clahe_` only, so `clahe_u8`
 # (numba / NumPy) works in minimal environments without scikit-image.
@@ -373,79 +373,208 @@ def map_histogram(hist, min_val, max_val, n_pixels):
 _NBINS_U8 = 256
 # Values sampled (fixed seed) to estimate the percentiles of non-uint8 input
 _SAMPLE_U8 = 1 << 22
+# Chunk size for NumPy float -> uint8 conversion (~4 MB float32 buffer)
+_CONVERT_CHUNK = 1 << 20
 
 
-def _to_uint8(image, percentiles):
+def _to_uint8(image, percentiles, *, kernels=None, _return_nan_count=False):
     """uint8 passes through; anything else is rescaled between two percentiles."""
     image = np.asarray(image)
+    is_float = image.dtype.kind == 'f'
     if image.dtype == np.uint8:
-        return image
+        return (image, 0) if _return_nan_count else image
     if image.dtype == bool:
-        return image.astype(np.uint8) * 255
+        out = image.astype(np.uint8) * 255
+        return (out, 0) if _return_nan_count else out
     if image.dtype in (np.uint16, np.int16, np.int8):
-        return _small_int_to_uint8(image, percentiles)
+        out = _small_int_to_uint8(image, percentiles, kernels=kernels)
+        return (out, 0) if _return_nan_count else out
+
     # Percentiles on a fixed-seed random sample of <= 4M values (a strided
     # sample aliases with image columns, R6-13): exact enough for
     # segmentation bounds, and O(1) in the volume size beyond that. A
     # degenerate range (sparse signal) falls back to the data maximum, with a
     # warning, instead of a black image (R6-02).
-    if sample_values(image, n=_SAMPLE_U8).size == 0:
-        return np.zeros(image.shape, np.uint8)
-    lo, hi = robust_range(image, *percentiles, n=_SAMPLE_U8, stacklevel=3)
-    out = np.empty(image.shape, np.float32)
-    if hi > lo:
-        np.subtract(image, lo, out=out, casting="unsafe")
-        out *= np.float32(255.0 / (hi - lo))
-    else:
-        out.fill(0.0)
-    np.nan_to_num(out, copy=False, nan=0.0, posinf=255.0, neginf=0.0)
-    np.clip(out, 0.0, 255.0, out=out)
-    out += np.float32(0.5)
-    return out.astype(np.uint8)
+    sample, mn, mx = _sample_and_extremes(image, n=_SAMPLE_U8)
+    if sample.size == 0:
+        n_nan = int(np.count_nonzero(np.isnan(image))) if (is_float and _return_nan_count) else 0
+        out = np.zeros(image.shape, np.uint8)
+        return (out, n_nan) if _return_nan_count else out
+    lo, hi = (float(v) for v in np.percentile(sample, percentiles))
+    if hi <= lo:
+        lo, hi = _degenerate_fallback(lo, hi, mn, mx, *percentiles, stacklevel=3)
+    if not (hi > lo):
+        n_nan = int(np.count_nonzero(np.isnan(image))) if (is_float and _return_nan_count) else 0
+        out = np.zeros(image.shape, np.uint8)
+        return (out, n_nan) if _return_nan_count else out
+
+    scale_f64 = 255.0 / (hi - lo)
+    f32_info = np.finfo(np.float32)
+    # Keep float64 when input is float64 or when float32 scale would overflow/underflow
+    use_f64 = (
+        image.dtype == np.float64
+        or scale_f64 > float(f32_info.max)
+        or scale_f64 < float(f32_info.tiny)
+    )
+    work_dtype = np.float64 if use_f64 else np.float32
+    lo_w = work_dtype(lo)
+    scale_w = work_dtype(scale_f64)
+
+    if (
+        kernels is not None
+        and image.flags.c_contiguous
+        and image.dtype in (np.float32, np.float64)
+    ):
+        flat_out, n_nan = kernels.float_to_u8(image.ravel(), lo_w, scale_w)
+        out = flat_out.reshape(image.shape)
+        return (out, int(n_nan)) if _return_nan_count else out
+
+    # Chunked NumPy conversion: avoids allocating a full-volume float scratch array
+    out = np.empty(image.shape, np.uint8)
+    flat_in = image.reshape(-1)
+    flat_out = out.reshape(-1)
+    chunk = min(_CONVERT_CHUNK, flat_in.size)
+    buf = np.empty(chunk, work_dtype)
+    n_nan = 0
+    for i in range(0, flat_in.size, chunk):
+        sl = flat_in[i:i + chunk]
+        if is_float and _return_nan_count:
+            n_nan += int(np.count_nonzero(np.isnan(sl)))
+        b = buf[:sl.size]
+        np.subtract(sl, lo_w, out=b, casting="unsafe")
+        b *= scale_w
+        np.nan_to_num(b, copy=False, nan=0.0, posinf=255.0, neginf=0.0)
+        np.clip(b, 0.0, 255.0, out=b)
+        np.rint(b, out=b)
+        flat_out[i:i + sl.size] = b.astype(np.uint8)
+    return (out, n_nan) if _return_nan_count else out
 
 
-def _small_int_to_uint8(image, percentiles):
+def _small_int_to_uint8(image, percentiles, kernels=None):
     """<= 16-bit integers: percentiles from a histogram, then one LUT gather."""
     info = np.iinfo(image.dtype)
     offset = -int(info.min)
-    codes = image.reshape(-1)
     if offset:
-        codes = codes.view(np.dtype(image.dtype.str.replace('i', 'u')))
-        # two's complement view: v + offset == (code ^ sign bit)
-        sign = np.array(1 << (8 * image.dtype.itemsize - 1), dtype=codes.dtype)
-        codes = codes ^ sign
-    # histogram of a fixed-seed random sample (<= 4M values), as for floats
-    if codes.size > _SAMPLE_U8:
-        sample = codes[np.random.default_rng(0).integers(0, codes.size, _SAMPLE_U8)]
+        # Unsigned two's-complement view: signed value v has unsigned bit
+        # pattern u = (v + offset) ^ sign_bit. Rolling the LUT by `offset`
+        # lets us index directly with `u` without copying the volume.
+        u_dtype = np.dtype(image.dtype.str.replace('i', 'u'))
+        u_view = image.view(u_dtype)
     else:
-        sample = codes
-    counts = np.bincount(sample, minlength=info.max + offset + 1)
+        u_view = image
+
+    # Histogram of a fixed-seed random sample (<= 4M values), as for floats.
+    if u_view.size > _SAMPLE_U8:
+        idx = np.random.default_rng(0).integers(0, u_view.size, _SAMPLE_U8)
+        if u_view.flags.c_contiguous or u_view.ndim <= 1:
+            sample = u_view.ravel()[idx]
+        else:
+            sample = u_view[np.unravel_index(idx, u_view.shape)]
+    else:
+        sample = u_view.reshape(-1)
+    if offset:
+        sign = np.array(offset, dtype=u_view.dtype)
+        sample = sample ^ sign
+
+    n_levels = info.max + offset + 1
+    counts = np.bincount(sample, minlength=n_levels)
     cdf = np.cumsum(counts)
     # 'lower'-style percentiles on the exact histogram
     ranks = np.asarray(percentiles, float) / 100 * (cdf[-1] - 1)
     lo, hi = (int(v) for v in np.searchsorted(cdf, ranks, side='right'))
-    if hi <= lo and codes.size:
-        lo, hi = _degenerate_fallback(lo, hi, int(codes.min()), int(codes.max()),
+    if hi <= lo and u_view.size:
+        mn, mx = int(image.min()) + offset, int(image.max()) + offset
+        lo, hi = _degenerate_fallback(lo, hi, mn, mx,
                                       *percentiles, stacklevel=4)
-    levels = np.arange(counts.size, dtype=np.float32)
     if hi > lo:
+        levels = np.arange(n_levels, dtype=np.float32)
         lut = (levels - lo) * np.float32(255.0 / (hi - lo))
         np.clip(lut, 0, 255, out=lut)
         lut = np.rint(lut).astype(np.uint8)
     else:
-        lut = np.zeros(counts.size, np.uint8)
-    return np.take(lut, codes, mode='clip').reshape(image.shape)
+        lut = np.zeros(n_levels, np.uint8)
+    if offset:
+        # lut_u[u] == lut[u ^ offset] == lut[v + offset]
+        lut = np.roll(lut, offset)
+    if kernels is not None and u_view.flags.c_contiguous:
+        return kernels.lut_gather(u_view.ravel(), lut).reshape(image.shape)
+    return lut[u_view]
+
+
+def _parse_clip_limit(clip_limit):
+    if clip_limit is None:
+        return None
+    if isinstance(clip_limit, (bool, np.bool_)) or not isinstance(clip_limit, numbers.Real):
+        raise ValueError(
+            f"`clip_limit` must be None or a finite number in [0, 1], got {clip_limit!r}"
+        )
+    val = float(clip_limit)
+    if not np.isfinite(val) or val < 0.0 or val > 1.0:
+        raise ValueError(
+            f"`clip_limit` must be None or a finite number in [0, 1], got {clip_limit!r}"
+        )
+    return val
+
+
+def _parse_percentiles(percentiles):
+    try:
+        vals = tuple(percentiles)
+    except TypeError:
+        raise ValueError(
+            f"`percentiles` must be a (pmin, pmax) pair with 0 <= pmin <= pmax <= 100, "
+            f"got {percentiles!r}"
+        ) from None
+    if len(vals) != 2:
+        raise ValueError(
+            f"`percentiles` must be a (pmin, pmax) pair with 0 <= pmin <= pmax <= 100, "
+            f"got {percentiles!r}"
+        )
+    out = []
+    for v in vals:
+        if isinstance(v, (bool, np.bool_)) or not isinstance(v, numbers.Real):
+            raise ValueError(
+                f"`percentiles` must be a (pmin, pmax) pair with 0 <= pmin <= pmax <= 100, "
+                f"got {percentiles!r}"
+            )
+        fv = float(v)
+        if not np.isfinite(fv) or fv < 0.0 or fv > 100.0:
+            raise ValueError(
+                f"`percentiles` must be a (pmin, pmax) pair with 0 <= pmin <= pmax <= 100, "
+                f"got {percentiles!r}"
+            )
+        out.append(fv)
+    if out[0] > out[1]:
+        raise ValueError(f"`percentiles` must satisfy pmin <= pmax, got {percentiles!r}")
+    return (out[0], out[1])
 
 
 def _parse_kernel_size(kernel_size, shape):
     ndim = len(shape)
     if kernel_size is None:
-        kernel_size = tuple(max(s // 8, 1) for s in shape)
-    elif isinstance(kernel_size, numbers.Number):
-        kernel_size = (kernel_size,) * ndim
-    elif len(kernel_size) != ndim:
-        raise ValueError(f'Incorrect value of `kernel_size`: {kernel_size}')
-    return tuple(int(min(max(int(k), 1), s)) for k, s in zip(kernel_size, shape))
+        return tuple(min(max(s // 8, 1), s) for s in shape)
+    if isinstance(kernel_size, (bool, np.bool_)):
+        raise ValueError(f'Incorrect value of `kernel_size`: {kernel_size!r}')
+    if isinstance(kernel_size, numbers.Real):
+        if isinstance(kernel_size, numbers.Integral):
+            ks = (int(kernel_size),) * ndim
+        else:
+            raise ValueError(f'`kernel_size` must be positive integer(s), got {kernel_size!r}')
+    else:
+        try:
+            seq = tuple(kernel_size)
+        except TypeError:
+            raise ValueError(f'Incorrect value of `kernel_size`: {kernel_size!r}') from None
+        if len(seq) != ndim:
+            raise ValueError(f'Incorrect value of `kernel_size`: {kernel_size}')
+        ks = []
+        for k in seq:
+            if isinstance(k, (bool, np.bool_)) or not isinstance(k, numbers.Integral):
+                raise ValueError(f'`kernel_size` must be positive integer(s), got {kernel_size!r}')
+            ks.append(int(k))
+        ks = tuple(ks)
+    if any(k <= 0 for k in ks):
+        raise ValueError(f'`kernel_size` entries must be >= 1, got {kernel_size!r}')
+    return tuple(min(k, s) for k, s in zip(ks, shape))
 
 
 def _tile_grid(shape, ks):
@@ -453,22 +582,17 @@ def _tile_grid(shape, ks):
     return [-(-s // k) for s, k in zip(shape, ks)]
 
 
-def _tile_hist_u8_numpy(img, ks):
-    """(n_tiles, 256) int64 histograms of origin-anchored tiles, C order.
-
-    Trailing partial tiles are completed by reflection (numpy 'reflect', i.e.
-    OpenCV's BORDER_REFLECT_101).
-    """
-    ndim = img.ndim
-    nt = _tile_grid(img.shape, ks)
-    pad = [(0, n * k - s) for n, k, s in zip(nt, ks, img.shape)]
+def _tile_hist_u8_block(arr, nt, ks):
+    """Histogram a tile-aligned or boundary-padded uint8 array (or slab)."""
+    ndim = arr.ndim
+    pad = [(0, n * k - s) for n, k, s in zip(nt, ks, arr.shape)]
     if any(p for _, p in pad):
-        img = np.pad(img, pad, mode='reflect')
+        arr = np.pad(arr, pad, mode='reflect')
 
     # (n0, k0, n1, k1, ...) -> (n0, n1, ..., k0, k1, ...) -> (T, K); uint8 copy
     split = [d for n, k in zip(nt, ks) for d in (n, k)]
     order = list(range(0, 2 * ndim, 2)) + list(range(1, 2 * ndim, 2))
-    blocks = img.reshape(split).transpose(order).reshape(int(np.prod(nt)), -1)
+    blocks = arr.reshape(split).transpose(order).reshape(int(np.prod(nt)), -1)
     n_tiles, n_px = blocks.shape
 
     hist = np.empty((n_tiles, _NBINS_U8), np.int64)
@@ -485,6 +609,35 @@ def _tile_hist_u8_numpy(img, ks):
             hist[t0:t0 + b.shape[0]] = np.bincount(
                 idx.ravel(), minlength=b.shape[0] * _NBINS_U8
             ).reshape(-1, _NBINS_U8)
+    return hist
+
+
+def _tile_hist_u8_numpy(img, ks):
+    """(n_tiles, 256) int64 histograms of origin-anchored tiles, C order.
+
+    Trailing partial tiles are completed by reflection (numpy 'reflect', i.e.
+    OpenCV's BORDER_REFLECT_101). For 3D+ volumes with multiple leading tiles,
+    slabs along axis 0 are processed one at a time so padding and block
+    rearrangement never copy the whole volume.
+    """
+    nt = _tile_grid(img.shape, ks)
+    if img.ndim < 3 or nt[0] == 1:
+        return _tile_hist_u8_block(img, nt, ks)
+
+    k0 = ks[0]
+    s0 = img.shape[0]
+    sub_nt = [1] + nt[1:]
+    per_slab = int(np.prod(nt[1:]))
+    hist = np.empty((nt[0] * per_slab, _NBINS_U8), np.int64)
+    for i0 in range(nt[0]):
+        z0 = i0 * k0
+        z1 = z0 + k0
+        if z1 <= s0:
+            slab = img[z0:z1]
+        else:
+            z_idx = [z if z < s0 else 2 * (s0 - 1) - z for z in range(z0, z1)]
+            slab = img[z_idx]
+        hist[i0 * per_slab:(i0 + 1) * per_slab] = _tile_hist_u8_block(slab, sub_nt, ks)
     return hist
 
 
@@ -626,11 +779,11 @@ def _clahe_u8_numba(img, ks, clip_limit, kernels, centred=True):
     """Fused, multithreaded equivalent of `_clahe_u8_numpy` for ndim <= 3."""
     # Treat 1D/2D as (1, ..., N) volumes with unit kernels on the added axes
     lead = 3 - img.ndim
-    vol = img.reshape((1,) * lead + img.shape)
+    vol = np.ascontiguousarray(img.reshape((1,) * lead + img.shape))
     ks3 = (1,) * lead + tuple(ks)
     nt = _tile_grid(vol.shape, ks3)
 
-    hist = kernels.tile_hist(np.ascontiguousarray(vol), *ks3, *nt)
+    hist = kernels.tile_hist(vol, *ks3, *nt)
     lut = _hist_to_lut(hist, nt, int(np.prod(ks3)), clip_limit)
 
     # One tile-centre convention on every axis (D20)
@@ -685,6 +838,13 @@ def clahe_u8(image, kernel_size=None, clip_limit=0.01,
     Changed (C-07 / R6-15, 2026-11): a UserWarning is now emitted for a
     trailing axis of length 3 or 4 (a likely channel-last colour axis) and
     for NaN input (mapped to 0, as before); the output is unchanged.
+    Changed (2026-11): ``clip_limit=0`` now returns the exact 8-bit identity
+    (after percentile rescaling for non-uint8 input) instead of clamping the
+    histogram limit to 1 pixel, which stretched contrast on small tiles
+    (``prod(kernel_size) < 256``). Float-to-uint8 conversion now uses
+    round-half-to-even (``np.rint``), matching the integer LUT path, and
+    invalid ``clip_limit``, ``percentiles``, or ``kernel_size`` values raise
+    ``ValueError`` upfront.
 
     Two backends give bit-identical results:
 
@@ -707,12 +867,12 @@ def clahe_u8(image, kernel_size=None, clip_limit=0.01,
         tile histograms and come out as equalised grey levels, so mask them
         afterwards if needed (uint8 cannot hold NaN).
     kernel_size : int or sequence of int, optional
-        Tile shape. Default 1/8 of each dimension (at least 1).
+        Tile shape (positive integers). Default 1/8 of each dimension (at least 1).
     clip_limit : float or None
-        Normalised clip limit as in ``_my_clahe_``: 1 or None = AHE (maximum
-        contrast), equivalent to OpenCV's ``clipLimit = 256 * clip_limit``.
-        **0 means identity (minimum contrast) here, unlike skimage and
-        OpenCV, where 0 disables clipping and gives AHE.** Use None for AHE;
+        Normalised clip limit in [0, 1] as in ``_my_clahe_``: 1 or None = AHE
+        (maximum contrast), equivalent to OpenCV's ``clipLimit = 256 * clip_limit``.
+        **0 returns the exact 8-bit identity here, unlike skimage and OpenCV,
+        where 0 disables clipping and gives AHE.** Use None for AHE;
         ``surface_extraction`` relies on 0 meaning "off".
     percentiles : (float, float)
         Input range for non-uint8 images, default (0.1, 99.9): the processing
@@ -739,10 +899,27 @@ def clahe_u8(image, kernel_size=None, clip_limit=0.01,
     check_zyx_input(image, "clahe_u8")
     if backend not in ('auto', 'numba', 'numpy'):
         raise ValueError(f'Unknown backend: {backend!r}')
-    if tile_centres not in _TILE_CENTRES:
-        raise ValueError(f"tile_centres must be one of {_TILE_CENTRES}, got {tile_centres!r}")
-    centred = tile_centres == 'pixel'
+    clip_limit = _parse_clip_limit(clip_limit)
+    percentiles = _parse_percentiles(percentiles)
     image = np.asarray(image)
+    if image.ndim == 0:
+        raise ValueError('`image` must have at least one dimension')
+    ks = _parse_kernel_size(kernel_size, image.shape)
+
+    kernels = None
+    if backend != 'numpy':
+        kernels = _numba_kernels()
+        if backend == 'numba':
+            if kernels is None:
+                raise ImportError("backend='numba' requires numba")
+            if image.ndim > 3:
+                raise ValueError("backend='numba' supports up to 3 dimensions")
+
+    if image.size == 0:
+        # A size-0 axis gives a 0-wide tile (no tile grid); pass empty input
+        # through, as median_filter_fast does
+        return np.zeros(image.shape, np.uint8)
+
     if image.ndim >= 3 and image.shape[-1] in (3, 4):
         warnings.warn(
             f"clahe_u8 tiles every axis, including the trailing axis of length "
@@ -750,31 +927,19 @@ def clahe_u8(image, kernel_size=None, clip_limit=0.01,
             "channels (RGB/RGBA), they are mixed. Put channels first and use "
             "kernel_size=(1, ky, kx), or equalise each channel separately.",
             UserWarning, stacklevel=2)
-    if image.dtype.kind == 'f':
-        n_nan = int(np.count_nonzero(np.isnan(image)))
-        if n_nan:
-            warnings.warn(
-                f"clahe_u8: {n_nan} NaN pixels are mapped to 0 and equalised with "
-                "the rest (uint8 output cannot hold NaN); mask them afterwards "
-                "if needed.", UserWarning, stacklevel=2)
-    img = _to_uint8(image, percentiles)
-    if img.ndim == 0:
-        raise ValueError('`image` must have at least one dimension')
-    ks = _parse_kernel_size(kernel_size, img.shape)
-    if img.size == 0:
-        # A size-0 axis gives a 0-wide tile (no tile grid); pass empty input
-        # through, as median_filter_fast does
-        return np.zeros(img.shape, np.uint8)
 
-    if backend != 'numpy':
-        kernels = _numba_kernels()
-        if backend == 'numba':
-            if kernels is None:
-                raise ImportError("backend='numba' requires numba")
-            if img.ndim > 3:
-                raise ValueError("backend='numba' supports up to 3 dimensions")
-        if kernels is not None and img.ndim <= 3:
-            return _clahe_u8_numba(img, ks, clip_limit, kernels, centred)
+    img, n_nan = _to_uint8(image, percentiles, kernels=kernels, _return_nan_count=True)
+    if n_nan:
+        warnings.warn(
+            f"clahe_u8: {n_nan} NaN pixels are mapped to 0 and equalised with "
+            "the rest (uint8 output cannot hold NaN); mask them afterwards "
+            "if needed.", UserWarning, stacklevel=2)
+
+    if clip_limit == 0.0:
+        return img.copy() if img is image else img
+
+    if kernels is not None and img.ndim <= 3:
+        return _clahe_u8_numba(img, ks, clip_limit, kernels)
 
     if img.ndim == 1:
         return _clahe_u8_numpy(img[None], (1,) + ks, clip_limit, centred=centred)[0]

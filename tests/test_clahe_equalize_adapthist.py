@@ -266,10 +266,10 @@ def test_clahe_u8_numpy_matches_opencv():
     """
     cv2 = pytest.importorskip("cv2")
     image = _camera()
-    for clip in (0.0, 0.01, None):
+    for clip in (0.001, 0.01, None):
         for ks in ((64, 64), (128, 32)):
-            a = clahe_u8(image, kernel_size=ks, clip_limit=clip, backend="numpy", tile_centres="opencv")
-            cv_clip = 0.0 if clip is None else max(256 * clip, 1e-6)
+            a = clahe_u8(image, kernel_size=ks, clip_limit=clip, backend="numpy")
+            cv_clip = 0.0 if clip is None else 256 * clip
             tiles = (image.shape[1] // ks[1], image.shape[0] // ks[0])
             b = cv2.createCLAHE(clipLimit=cv_clip, tileGridSize=tiles).apply(image)
             d = np.abs(a.astype(int) - b.astype(int))
@@ -455,10 +455,11 @@ def test_clahe_u8_sparse_signal_and_column_patterns():
 
 
 def test_clahe_u8_identity_and_edge_cases():
-    """Low clip ~ identity; constant images, 1D, oversized kernels, and size-1 axes do not fail."""
+    """clip_limit=0 returns an exact copy; constant images, 1D, oversized kernels, and size-1 axes do not fail."""
     image = _camera()
     out0 = clahe_u8(image, clip_limit=0.0, backend="numpy")
-    assert np.corrcoef(out0.ravel().astype(float), image.ravel())[0, 1] > 0.99
+    np.testing.assert_array_equal(out0, image)
+    assert out0 is not image
 
     const = np.full((40, 30), 77, np.uint8)
     out = clahe_u8(const, kernel_size=8)
@@ -755,3 +756,143 @@ def test_clahe_u8_nan_policy():
         warnings.simplefilter("error")
         ref = clahe_u8(ref_img, kernel_size=16, backend="numpy")
     np.testing.assert_array_equal(out, ref)
+
+
+@pytest.mark.parametrize("backend", _d20_backends())
+def test_clahe_u8_clip_limit_zero_exact_identity(backend):
+    """clip_limit=0 returns the exact 8-bit identity even on small tiles (n_px < 256).
+
+    Strategy: run clahe_u8(..., clip_limit=0.0) on a low-contrast [0, 63] uint8
+    image with 8x8 tiles (n_px=64, where clim=1 used to stretch contrast by up
+    to 33 levels), and on uint16 and float32 inputs with NaN.
+    Expected outcome: uint8 output equals input bit-for-bit (as a fresh copy);
+    uint16/float32 outputs equal _to_uint8 bit-for-bit; NaN warning still fires.
+    """
+    from eigenp_utils.clahe_equalize_adapthist import _to_uint8
+
+    img_u8 = np.tile(np.arange(64, dtype=np.uint8), (64, 1))
+    out_u8 = clahe_u8(img_u8, kernel_size=8, clip_limit=0.0, backend=backend)
+    np.testing.assert_array_equal(out_u8, img_u8)
+    assert out_u8 is not img_u8
+
+    img_u16 = (img_u8.astype(np.uint16) * 257)
+    out_u16 = clahe_u8(img_u16, kernel_size=8, clip_limit=0.0, backend=backend)
+    np.testing.assert_array_equal(out_u16, _to_uint8(img_u16, (0.1, 99.9)))
+
+    img_f32 = img_u8.astype(np.float32) / 63.0
+    img_f32[0, 0] = np.nan
+    with pytest.warns(UserWarning, match="1 NaN"):
+        out_f32 = clahe_u8(img_f32, kernel_size=8, clip_limit=0.0, backend=backend)
+    np.testing.assert_array_equal(out_f32, _to_uint8(img_f32, (0.1, 99.9)))
+
+
+def test_clahe_u8_numba_numpy_bit_identical_all_dtypes_and_layouts():
+    """Numba and NumPy backends are bit-identical across dtypes, special floats, and non-contiguous layouts.
+
+    Strategy: test uint8, uint16, int16 (including extremes min/max/0/-1), int8,
+    bool, int32, float32, and float64 (including exact .5 ties, NaN, +/-inf),
+    plus reversed, strided, transposed, and Fortran-ordered 3D non-divisible
+    volumes (exercising slab-by-slab histograms and contiguous reuse).
+    Expected outcome: exact byte equality between backend='numba' and 'numpy'.
+    """
+    pytest.importorskip("numba")
+    import warnings
+
+    rng = np.random.default_rng(17)
+    base_f = rng.random((19, 35, 41))
+    cases = [
+        (rng.integers(0, 256, (19, 35, 41), dtype=np.uint8), (5, 11, 13)),
+        (rng.integers(0, 65536, (19, 35, 41), dtype=np.uint16), (5, 11, 13)),
+        (rng.integers(-32768, 32768, (19, 35, 41), dtype=np.int16), (5, 11, 13)),
+        (rng.integers(-128, 128, (19, 35, 41), dtype=np.int8), (5, 11, 13)),
+        ((base_f > 0.5), (5, 11, 13)),
+        (rng.integers(-100000, 100000, (19, 35, 41), dtype=np.int32), (5, 11, 13)),
+        (base_f.astype(np.float32), (5, 11, 13)),
+        (base_f.astype(np.float64), (5, 11, 13)),
+    ]
+    # Inject signed extremes, exact half-integer ties, NaN, and +/-inf
+    cases[2][0][0, 0, :4] = [-32768, -1, 0, 32767]
+    cases[3][0][0, 0, :4] = [-128, -1, 0, 127]
+    f_special = np.linspace(0.0, 255.0, 16 * 32 * 32, dtype=np.float32).reshape(16, 32, 32)
+    f_special[0, 0, :6] = [0.5, 1.5, 2.5, np.nan, np.inf, -np.inf]
+    cases.append((f_special, (4, 12, 12)))
+
+    for arr, ks in cases:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            a = clahe_u8(arr, kernel_size=ks, clip_limit=0.01, backend="numba")
+            b = clahe_u8(arr, kernel_size=ks, clip_limit=0.01, backend="numpy")
+        np.testing.assert_array_equal(a, b, err_msg=f"dtype={arr.dtype}")
+
+    vol_u8 = cases[0][0]
+    vol_i16 = cases[2][0]
+    vol_f32 = cases[6][0]
+    for arr in (vol_u8, vol_i16, vol_f32):
+        for name, view in (
+            ("reversed", arr[::-1, ::-1, ::-1]),
+            ("strided", arr[::2, ::2, ::2]),
+            ("transposed", arr.transpose(0, 2, 1)),
+            ("fortran", np.asfortranarray(arr)),
+        ):
+            a = clahe_u8(view, kernel_size=(4, 9, 11), clip_limit=0.01, backend="numba")
+            b = clahe_u8(view, kernel_size=(4, 9, 11), clip_limit=0.01, backend="numpy")
+            np.testing.assert_array_equal(a, b, err_msg=f"{arr.dtype} {name}")
+
+
+@pytest.mark.parametrize("backend", _d20_backends())
+def test_clahe_u8_float64_tiny_range_no_overflow_warning(backend):
+    """float64 data with dynamic range < 1e-37 scales cleanly without float32 overflow warnings.
+
+    Strategy: build a 32x32 float64 ramp spanning [0, 1e-40] (where 255/(hi-lo)
+    exceeds float32 max) and run clahe_u8 with warnings promoted to errors.
+    Expected outcome: no RuntimeWarning, full dynamic range in output, and
+    bit-identical results across backends.
+    """
+    import warnings
+
+    arr = np.linspace(0.0, 1e-40, 32 * 32, dtype=np.float64).reshape(32, 32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = clahe_u8(arr, kernel_size=8, clip_limit=0.01, backend=backend)
+    assert out.dtype == np.uint8 and out.shape == arr.shape
+    assert int(out.max()) - int(out.min()) > 200
+    np.testing.assert_array_equal(
+        out, clahe_u8(arr, kernel_size=8, clip_limit=0.01, backend="numpy")
+    )
+
+
+def test_clahe_u8_validates_clip_limit_percentiles_and_kernel_size():
+    """Invalid clip_limit, percentiles, kernel_size, and 0-D inputs raise ValueError upfront.
+
+    Strategy: pass out-of-range, inverted, wrong-length, non-finite, non-integer,
+    and boolean arguments for each parameter.
+    Expected outcome: every invalid call raises ValueError naming the parameter.
+    """
+    img = np.arange(64, dtype=np.uint8).reshape(8, 8)
+    img_f = img.astype(np.float32)
+
+    with pytest.raises(ValueError, match="at least one dimension"):
+        clahe_u8(np.array(5, dtype=np.uint8))
+
+    for bad_clip in (-0.1, 1.5, np.nan, np.inf, -np.inf, True, "0.01"):
+        with pytest.raises(ValueError, match="clip_limit"):
+            clahe_u8(img, clip_limit=bad_clip, backend="numpy")
+
+    for bad_pct in (
+        (0.1,),
+        (0.1, 50.0, 99.9),
+        (99.9, 0.1),
+        (-1.0, 99.9),
+        (0.1, 100.1),
+        (np.nan, 99.9),
+        (0.1, np.inf),
+        (True, 99.9),
+        50.0,
+    ):
+        with pytest.raises(ValueError, match="percentiles"):
+            clahe_u8(img_f, percentiles=bad_pct, backend="numpy")
+
+    for bad_ks in (0, -4, (4, 0), (4, -1), 3.5, (4.0, 4.0), np.nan, True, (True, 4)):
+        with pytest.raises(ValueError, match="kernel_size"):
+            clahe_u8(img, kernel_size=bad_ks, backend="numpy")
+

@@ -106,3 +106,40 @@ def interp(img, lut, tz, wz, ty, wy, tx, wx, w_bits):
     else:
         _interp_by_row(img, lut, tz, wz, ty, wy, tx, wx, w_bits, out)
     return out
+
+
+@numba.njit(parallel=True, cache=True)
+def lut_gather(flat_codes, lut):
+    """Parallel LUT gather for a contiguous 1D unsigned integer array."""
+    n = flat_codes.size
+    out = np.empty(n, np.uint8)
+    for i in numba.prange(n):
+        out[i] = lut[flat_codes[i]]
+    return out
+
+
+@numba.njit(parallel=True, cache=True)
+def float_to_u8(flat, lo, scale):
+    """Fused parallel float -> uint8 scaling with round-half-even and NaN count.
+
+    Mirrors the NumPy chunked path in ``_to_uint8`` operation by operation:
+    NaN -> 0 (counted), -inf -> 0, +inf -> 255, finite values clamped to
+    [0, 255] and rounded with ``np.rint``.
+    """
+    n = flat.size
+    out = np.empty(n, np.uint8)
+    n_nan = 0
+    for i in numba.prange(n):
+        v = flat[i]
+        if np.isnan(v):
+            n_nan += 1
+            out[i] = 0
+        else:
+            x = (v - lo) * scale
+            if np.isnan(x) or x <= 0.0:
+                out[i] = 0
+            elif x >= 255.0:
+                out[i] = 255
+            else:
+                out[i] = np.uint8(np.rint(x))
+    return out, n_nan

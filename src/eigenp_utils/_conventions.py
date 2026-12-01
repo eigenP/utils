@@ -357,7 +357,10 @@ def _sample_and_extremes(a, n=1_000_000, seed=0):
     arr = np.asarray(a)
     if arr.size > n:
         idx = rng.integers(0, arr.size, n)
-        flat = arr[np.unravel_index(idx, arr.shape)] if arr.ndim > 1 else arr.reshape(-1)[idx]
+        if arr.flags.c_contiguous or arr.ndim <= 1:
+            flat = arr.ravel()[idx]
+        else:
+            flat = arr[np.unravel_index(idx, arr.shape)]
     else:
         flat = arr.reshape(-1)
     sample = _finite_flat(flat)
@@ -627,6 +630,9 @@ def starts_at_white(c, threshold=0.88) -> bool:
 
     The exported I-series ('I Blue', ...) and matplotlib's light sequential
     maps ('Blues', 'Greys', 'binary', ...) start at white; plain colours never do.
+
+    Changed (2026-11 Testr): returns a Python ``bool`` as annotated (it returned
+    ``numpy.bool_``, so ``starts_at_white(c) is False`` was always False).
     """
     try:
         spec = channel_spec(c)
@@ -635,7 +641,7 @@ def starts_at_white(c, threshold=0.88) -> bool:
     if not is_colormap_name(spec):
         return False
     r, g, b = _colormaps()[spec](0.0)[:3]
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b > threshold
+    return bool(0.2126 * r + 0.7152 * g + 0.0722 * b > threshold)
 
 
 def _check_blending(blending):
