@@ -114,6 +114,7 @@ def test_assets_are_utf8():
         path.read_bytes().decode("utf-8")  # raises UnicodeDecodeError if not UTF-8
 
 
+@pytest.mark.skipif(sys.platform == "emscripten", reason="no subprocesses in Pyodide")
 def test_widgets_import_under_non_utf8_locale():
     """Reproduces the Windows failure on any OS: import with a non-UTF-8 locale.
 
