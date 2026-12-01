@@ -2022,8 +2022,8 @@ def _export_figure(widget, render, filename, default="figure.svg"):
 
 
 class TNIAWidgetBase(anywidget.AnyWidget):
-    _esm = _ASSET_DIR.joinpath("tnia_plotting_anywidgets.js").read_text()
-    _css = _ASSET_DIR.joinpath("tnia_plotting_anywidgets.css").read_text()
+    _esm = _ASSET_DIR.joinpath("tnia_plotting_anywidgets.js").read_text(encoding="utf-8")
+    _css = _ASSET_DIR.joinpath("tnia_plotting_anywidgets.css").read_text(encoding="utf-8")
 
 
     # Data traits
@@ -3317,7 +3317,7 @@ class TNIAAnnotatorWidget(TNIASliceWidget):
             filename = _unique_path(self.save_csv_filename, "points.csv")
             suffix = 'um' if self._pixel_sizes_given else 'px'
             steps = (self.sz, self.sy, self.sx)
-            with open(filename, 'w') as f:
+            with open(filename, 'w', encoding="utf-8") as f:
                 f.write(f"z,y,x,z_{suffix},y_{suffix},x_{suffix}\n")
                 for p in self.points:
                     phys = [float(i) * float(s) for i, s in zip(p, steps)]
@@ -4815,9 +4815,9 @@ def show_zyx_max_scatter_interactive(
     return w
 
 class IsoScatterWidget(anywidget.AnyWidget):
-    _esm = _ASSET_DIR.joinpath("iso_scatter.js").read_text()
+    _esm = _ASSET_DIR.joinpath("iso_scatter.js").read_text(encoding="utf-8")
     # The dark viewer theme shared with the ortho viewers (D14)
-    _css = _ASSET_DIR.joinpath("tnia_plotting_anywidgets.css").read_text()
+    _css = _ASSET_DIR.joinpath("tnia_plotting_anywidgets.css").read_text(encoding="utf-8")
 
     image_data = traitlets.Unicode().tag(sync=True)
     elev = traitlets.Float(30).tag(sync=True)

@@ -232,14 +232,14 @@ def write_bonsai_input(
         filenames += ",standard_deviations.txt"
 
     cell_ids = [f"{_CELL_PREFIX}{i}" for i in range(n_cells)]
-    (folder / "cellID.txt").write_text("\n".join(cell_ids) + "\n")
+    (folder / "cellID.txt").write_text("\n".join(cell_ids) + "\n", encoding="utf-8")
     if feature_ids is not None:
         feature_ids = [str(g) for g in feature_ids]
         if len(feature_ids) != n_features:
             raise ValueError(
                 f"{len(feature_ids)} feature_ids for {n_features} features."
             )
-        (folder / "geneID.txt").write_text("\n".join(feature_ids) + "\n")
+        (folder / "geneID.txt").write_text("\n".join(feature_ids) + "\n", encoding="utf-8")
     return {
         "filenames_data": filenames,
         "cell_ids": cell_ids,
@@ -439,7 +439,7 @@ class BonsaiTree:
         cell_vertices = np.array([name_to_vert[c] for c in cell_ids], dtype=np.int64)
 
         nwk_path = folder / "tree.nwk"
-        newick = nwk_path.read_text().strip() if nwk_path.is_file() else ""
+        newick = nwk_path.read_text(encoding="utf-8").strip() if nwk_path.is_file() else ""
         return cls(
             edges=edge_df.iloc[:, :2].to_numpy(dtype=np.int64),
             lengths=edge_df.iloc[:, 2].to_numpy(dtype=np.float64),
@@ -528,7 +528,7 @@ def _bool(x: bool) -> str:
 
 def _tail(path: Path, n_lines: int = 40) -> str:
     try:
-        lines = path.read_text(errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return ""
     return "\n".join(lines[-n_lines:])
@@ -621,6 +621,10 @@ def run_bonsai(
         is imported, which has no effect.)
     env
         Extra environment variables for the Bonsai processes.
+        Changed (2026-12): the Bonsai processes run in Python UTF-8 mode
+        (``PYTHONUTF8=1`` unless ``env`` or the environment sets it), and the
+        input / log files are written as UTF-8, so non-ASCII cell and feature
+        names survive the round trip on Windows.
 
     Returns
     -------
@@ -655,7 +659,7 @@ def run_bonsai(
         filenames_data = "delta.txt,d_delta.txt"  # ignored by Bonsai for Sanity input
         cell_file = data_folder / "cellID.txt"
         cell_ids = (
-            [line.split("\t")[0] for line in cell_file.read_text().splitlines() if line]
+            [line.split("\t")[0] for line in cell_file.read_text(encoding="utf-8").splitlines() if line]
             if cell_file.is_file()
             else None
         )
@@ -701,11 +705,14 @@ def run_bonsai(
     env = {**os.environ, **(env or {})}
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("MPLBACKEND", "Agg")
+    # Bonsai reads and writes its text files with the locale encoding (cp1252 on
+    # Windows); UTF-8 mode makes it match our UTF-8 input files and pandas readers.
+    env.setdefault("PYTHONUTF8", "1")
     if n_threads is not None:
         for var in _THREAD_ENV_VARS:
             env[var] = str(int(n_threads))
     t0 = time.perf_counter()
-    with open(log_path, "w") as log:
+    with open(log_path, "w", encoding="utf-8") as log:
         for cmd in (config_cmd, run_cmd):
             log.write("$ " + " ".join(cmd) + "\n")
             log.flush()
