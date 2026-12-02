@@ -468,8 +468,10 @@ class LabelAnnotator(anywidget.AnyWidget):
         Show the labels layer (default True). False hides the labels, the
         background hatching and the z±1 outlines, so the image can be inspected
         unobstructed (the ``opacity`` slider at 0 still draws background and,
-        in the outlined display, black borders). Toolbar box ``labels`` or key
-        ``v``. While hidden, pointer edits on the image (brush, eraser, fill,
+        in the outlined display, black borders). Toolbar box ``labels``, key
+        ``v``, or the ``labels`` row at the bottom of the channel panel (its
+        box is ``show_labels``, its α slider ``opacity``: the same traits as
+        the toolbar's, so all controls agree). While hidden, pointer edits on the image (brush, eraser, fill,
         background, delete, merge, split) are refused with a status message;
         the picker, undo and ``clear slice`` still work. Display only: the
         label data and the Python API are unaffected.

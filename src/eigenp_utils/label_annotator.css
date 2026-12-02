@@ -36,3 +36,7 @@
 /* a requested stack's slice has not arrived yet: the shown slice is stale and edits are refused */
 .lbl-annot.lbl-loading .lbl-viewport { cursor: progress; }
 .lbl-annot.lbl-loading .lbl-stage { opacity: 0.5; }
+/* the labels layer's row in the channel panel (show_labels, opacity) */
+.lbl-chan-labels { border-top: 1px solid #444; }
+.lbl-chan-labels.lbl-off .lbl-sl, .lbl-chan-labels.lbl-off .lbl-cname { opacity: 0.5; }
+.lbl-swatch-labels { width: 26px; height: 14px; border-radius: 2px; background: linear-gradient(90deg, #e6194b, #3cb44b, #4363d8, #f58231); }

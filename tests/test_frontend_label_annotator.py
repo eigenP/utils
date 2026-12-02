@@ -619,6 +619,69 @@ def test_labels_toggle_hides_the_labels_layer_and_refuses_blind_edits(page, serv
     assert sent[3, 20] != 0, "edits work again once the labels are shown"
 
 
+def test_labels_row_in_channel_panel_shares_show_labels_and_opacity(page, serve):
+    """The channel panel's ``labels`` row is the labels layer: its box is ``show_labels``, its α is ``opacity``.
+
+    Strategy: two 2D stacks with a mask on stack 0. Uncheck the row's box,
+    then press ``v``, then click the toolbar box, then set ``show_labels``
+    from Python (mirrored into the page); after each step read the row box,
+    the toolbar box, the model and the label canvas' visibility. While
+    hidden via the row, draw a stroke. Move the row's α slider, then the
+    toolbar α, then set ``opacity`` from Python. Switch stack while hidden.
+    Expected outcome: the row box, the toolbar box and ``show_labels`` agree
+    after every step whichever control acted, and the label canvas is
+    hidden exactly when ``show_labels`` is False; the stroke is refused (no
+    label message); both α sliders show the one ``opacity`` value (no second
+    opacity); the row is the last panel row, after the image channels, and
+    the hidden state survives a stack switch.
+    """
+    img = np.random.default_rng(6).random((2, H, W)).astype(np.float32)
+    lab = np.zeros((H, W), np.uint32)
+    lab[5:15, 5:15] = 3
+    w = LabelAnnotator([img, img.copy()], axes="CYX", labels=[lab, None], brush_radius=0)
+    w.auto_fill = False
+    _open(page, serve(w))
+    names = page.evaluate("[...document.querySelectorAll('.lbl-channels .lbl-chan .lbl-cname')].map((e) => e.textContent)")
+    assert names == ["ch0", "ch1", "labels"], "one row per image channel, then the labels row"
+    row, bar = page.locator("input.lbl-labels-vis"), page.locator("input.lbl-show_labels")
+
+    def state():
+        canvas = page.evaluate("document.querySelector('canvas.lbl-lab').style.visibility")
+        return _get(page, "show_labels"), row.is_checked(), bar.is_checked(), canvas != "hidden"
+
+    assert state() == (True, True, True, True)
+    row.uncheck()
+    assert state() == (False, False, False, False)
+    _stroke(page, [(20, 20), (25, 20)])
+    assert page.evaluate("window.lastLabelsB64()") is None, "no edit while hidden via the row"
+    page.locator(".lbl-viewport").focus()
+    page.keyboard.press("v")
+    assert state() == (True, True, True, True)
+    bar.uncheck()
+    assert state() == (False, False, False, False)
+    w.show_labels = True
+    _push(page, w, ["show_labels"])
+    assert state() == (True, True, True, True)
+
+    op_row, op_bar = page.locator("input.lbl-labels-opacity"), page.locator("input.lbl-opacity")
+    op_row.fill("20")  # sets the value and fires input
+    assert _get(page, "opacity") == pytest.approx(0.2) and op_bar.input_value() == "20"
+    op_bar.fill("70")
+    assert _get(page, "opacity") == pytest.approx(0.7) and op_row.input_value() == "70"
+    w.opacity = 0.35
+    _push(page, w, ["opacity"])
+    assert op_row.input_value() == op_bar.input_value() == "35"
+    assert page.locator(".lbl-chan-labels .lbl-val").inner_text() == "0.35"
+
+    row.uncheck()
+    w.show_labels = False
+    w.stack = 1
+    _push(page, w, _STACK_SWITCH)
+    assert state() == (False, False, False, False), "the hidden state survives a stack switch"
+    row.check()
+    assert state() == (True, True, True, True)
+
+
 def test_stack_keys_and_z_buttons(page, serve):
     """PageDown/PageUp step ``stack`` (wrapping); the z ‹ › buttons step ``z``."""
     img = np.random.default_rng(2).random((3, H, W)).astype(np.float32)
@@ -1045,7 +1108,7 @@ def test_channel_rows_follow_python_changes_in_data_units(page, serve):
     img[1, ::2] = 4095
     w = LabelAnnotator(img, axes="CYX")
     _open(page, serve(w))
-    rows = page.locator(".lbl-chan")
+    rows = page.locator(".lbl-chan:not(.lbl-chan-labels)")  # image channels (the labels row is last)
     assert rows.count() == 2
     hi0 = page.locator("input.lbl-vmax").first
     assert hi0.get_attribute("max") == "3900" and hi0.get_attribute("step") == "1"

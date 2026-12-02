@@ -288,7 +288,33 @@ function render({ model, el: root }) {
       ]));
       rows.push({ vis, col, lo, hi, ga, loTxt, hiTxt, gaTxt });
     });
+    buildLabelsRow();
     refreshChannels();
+  }
+  // The labels layer as the last row of the channel panel: its box is
+  // show_labels and its α slider is opacity, the same traits as the toolbar's
+  // "labels" box / α slider and the v key, so all of them always agree.
+  const labRow = {};
+  function buildLabelsRow() {
+    labRow.vis = el("input", { type: "checkbox", class: "lbl-labels-vis", "aria-label": "show the labels layer" });
+    labRow.vis.addEventListener("change", () => { model.set("show_labels", labRow.vis.checked); model.save_changes(); });
+    labRow.op = el("input", { type: "range", min: "0", max: "100", class: "lbl-labels-opacity", title: "label opacity (same as the toolbar α)", "aria-label": "label opacity" });
+    labRow.op.addEventListener("input", () => { model.set("opacity", parseInt(labRow.op.value) / 100); model.save_changes(); });
+    labRow.opTxt = el("span", { class: "lbl-val" });
+    labRow.row = el("div", { class: "lbl-chan lbl-chan-labels", title: "labels layer (v); while hidden, edits on the image are refused" }, [
+      el("div", { class: "lbl-chan-head" }, [labRow.vis, el("span", { class: "lbl-swatch-labels" }), el("span", { class: "lbl-cname", text: "labels" })]),
+      el("label", { class: "lbl-sl" }, [el("span", { text: "α" }), labRow.op, labRow.opTxt]),
+    ]);
+    chanPanel.appendChild(labRow.row);
+    refreshLabelsRow();
+  }
+  function refreshLabelsRow() {
+    if (!labRow.row) return;
+    const on = model.get("show_labels") !== false, a = model.get("opacity") ?? 0.45;
+    labRow.vis.checked = on;
+    labRow.row.classList.toggle("lbl-off", !on);
+    labRow.op.value = String(Math.round(100 * a));
+    labRow.opTxt.textContent = a.toFixed(2);
   }
   function refreshChannels() {
     const vis = model.get("channel_visible") || [], cols = model.get("channel_colors") || [];
@@ -1006,6 +1032,7 @@ function render({ model, el: root }) {
     olCb.checked = model.get("display") === "outlined";
     adjCb.checked = !!model.get("show_adjacent");
     showCb.checked = labelsShown();
+    refreshLabelsRow();
     keepCb.checked = !model.get("auto_increment");
     extentSpan.textContent = model.get("active_label_extent") || "";
     const shp = model.get("shape_zyx") || [1, 1, 1];
