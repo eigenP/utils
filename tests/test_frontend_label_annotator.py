@@ -552,6 +552,73 @@ def test_outlined_display_draws_coloured_boundary_over_black_border(page, serve)
     assert _get(page, "display") == "outlined"
 
 
+def _viewport_png(page):
+    return page.locator(".lbl-viewport").screenshot()
+
+
+def test_labels_toggle_hides_the_labels_layer_and_refuses_blind_edits(page, serve):
+    """``show_labels`` (box ``labels``, key ``v``) hides labels, background hatching and z±1 outlines.
+
+    Strategy: ``background=True`` 3D widget at opacity 0 with z±1 outlines on
+    and a background scribble on the shown slice (hatching is drawn at alpha
+    >= 140 whatever the opacity, so the opacity slider cannot hide it).
+    Screenshot the viewport (a) as rendered, (b) after ``v``, (c) with the
+    label canvases removed (image only), (d) after ``v`` again. While hidden,
+    draw a stroke, then pick an id.
+    Expected outcome: (+) b == c (nothing of the labels reaches the screen)
+    and d == a (showing again restores the same pixels without a redraw);
+    (−) a != c (the control: labels are visible when shown). The stroke is
+    refused (no labels sent, the readout says why) while the picker still
+    sets the active id; the box mirrors the model; a Python-side change of
+    ``show_labels`` hides / shows the layer too; ``v`` during a stroke is
+    ignored.
+    """
+    w, lab = _widget3d(background=True, show_adjacent=True, opacity=0.0)
+    w.set_labels(np.where(np.arange(W)[None, None, :] == 2, 65535, lab).astype(np.uint32))
+    _open(page, serve(w))
+    box = page.locator("input.lbl-show_labels")
+    assert box.is_checked()
+    shown = _viewport_png(page)
+    page.locator(".lbl-viewport").focus()
+    page.keyboard.press("v")
+    assert _get(page, "show_labels") is False and not box.is_checked()
+    vis = page.evaluate("['lbl-lab', 'lbl-adj'].map((c) => document.querySelector('canvas.' + c).style.visibility)")
+    assert vis == ["hidden", "hidden"]
+    hidden = _viewport_png(page)
+    page.evaluate("for (const c of ['lbl-lab', 'lbl-adj']) document.querySelector('canvas.' + c).style.display = 'none'")
+    image_only = _viewport_png(page)
+    page.evaluate("for (const c of ['lbl-lab', 'lbl-adj']) document.querySelector('canvas.' + c).style.display = ''")
+    assert shown != image_only, "control: the labels (hatched background, masks, z±1 outlines) are on screen"
+    assert hidden == image_only, "hidden labels leave only the image on screen"
+
+    _stroke(page, [(10, 10), (30, 10), (30, 30), (10, 30), (10, 10)])
+    assert page.evaluate("window.lastLabelsB64()") is None, "no edit while the labels are hidden"
+    assert "labels hidden (v): edits refused" in page.locator(".lbl-status").text_content()
+    page.keyboard.press("p")
+    page.mouse.click(*_client_xy(page, 30, 30))
+    assert _get(page, "active_label") == 6, "the picker works on hidden labels"
+
+    page.keyboard.press("v")
+    assert _get(page, "show_labels") is True and box.is_checked()
+    assert _viewport_png(page) == shown
+    box.uncheck()
+    assert _get(page, "show_labels") is False
+    page.evaluate("window.mockModel.set('show_labels', true)")
+    assert box.is_checked()
+    assert page.evaluate("document.querySelector('canvas.lbl-lab').style.visibility") == ""
+    page.locator(".lbl-viewport").focus()
+    page.keyboard.press("b")
+    assert _get(page, "tool") == "brush"
+    page.mouse.move(*_client_xy(page, 20, 2))
+    page.mouse.down()
+    page.keyboard.press("v")
+    assert _get(page, "show_labels") is True, "v is ignored mid-stroke (the rest would be painted blind)"
+    page.mouse.move(*_client_xy(page, 20, 4), steps=4)
+    page.mouse.up()
+    _, sent = _last_labels(page)
+    assert sent[3, 20] != 0, "edits work again once the labels are shown"
+
+
 def test_stack_keys_and_z_buttons(page, serve):
     """PageDown/PageUp step ``stack`` (wrapping); the z ‹ › buttons step ``z``."""
     img = np.random.default_rng(2).random((3, H, W)).astype(np.float32)
@@ -1027,7 +1094,7 @@ def test_handled_keys_do_not_reach_the_host(page, serve):
     page.evaluate("window.hostKeys = []; document.addEventListener('keydown', (e) => window.hostKeys.push(e.key))")
     page.locator(".lbl-viewport").focus()
     for key in ("b", "x", "m", "s", "f", "e", "p", "o", "n", "0", "[", "]", "ArrowUp", "ArrowDown",
-                "Alt+ArrowRight", "PageDown", "Control+z", "o"):
+                "Alt+ArrowRight", "PageDown", "Control+z", "o", "v", "v"):
         page.keyboard.press(key)
     assert [k for k in page.evaluate("window.hostKeys") if k not in ("Control", "Alt", "Shift", "Meta")] == []
     assert _get(page, "tool") == "picker"

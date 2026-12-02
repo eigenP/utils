@@ -15,7 +15,7 @@ const BG_ID = 65535;
 const BG_RGB_A = [112, 112, 112], BG_RGB_B = [48, 48, 48]; // hatched neutral greys, not in the cell palette
 const KEY_HELP = "keys (click the image first; they then stay in the widget): " +
   "b/e/f/p brush/eraser/fill/picker, g background brush (if enabled), " +
-  "x delete mask (shift+click: all z), m/s merge/split track, n new id, [ ] radius, o filled/outlined, " +
+  "x delete mask (shift+click: all z), m/s merge/split track, n new id, [ ] radius, o filled/outlined, v show/hide labels, " +
   "ArrowUp/Down or Alt+ArrowRight/Left z+1/z-1, PageUp/PageDown previous/next stack, 0 fit, ctrl+z undo, " +
   "space/right/middle drag pan, wheel zoom (after a click; ctrl+wheel or pinch always), 1-9 class (semantic)";
 
@@ -161,6 +161,9 @@ function render({ model, el: root }) {
   const olCb = el("input", { type: "checkbox", class: "lbl-display" });
   olCb.addEventListener("change", () => { model.set("display", olCb.checked ? "outlined" : "filled"); model.save_changes(); });
   const olLbl = el("label", { class: "lbl-toggle", title: "outlined labels: coloured boundary with a black border, no fill (o)" }, [olCb, document.createTextNode("outlined")]);
+  // labels layer visibility (key v): hides the labels, background hatching and
+  // z±1 outlines (opacity 0 does not hide background or outline borders)
+  const [showCb, showLbl] = mkToggle("show_labels", "labels", "show the labels (v); while hidden, edits on the image are refused");
   const [adjCb, adjLbl] = mkToggle("show_adjacent", "z±1", "outlines of slice z-1 (dotted) and z+1 (faint), in each id's colour");
   // keep label = auto_increment off: the active id is not advanced after strokes / fills
   const keepCb = el("input", { type: "checkbox", class: "lbl-keep_label" });
@@ -178,7 +181,7 @@ function render({ model, el: root }) {
   } });
   toolbar.append(
     el("span", { class: "lbl-sep" }), labelInput, classSelect, newBtn, keepLbl, extentSpan,
-    el("span", { class: "lbl-sep" }), el("span", { text: "r" }), radius, el("span", { text: "α" }), opacity,
+    el("span", { class: "lbl-sep" }), el("span", { text: "r" }), radius, showLbl, el("span", { text: "α" }), opacity,
     fillLbl, owLbl, olLbl, adjLbl, undoBtn, clearBtn, fitBtn, chanBtn,
     el("span", { class: "lbl-help", text: "?", title: KEY_HELP }),
   );
@@ -468,6 +471,15 @@ function render({ model, el: root }) {
       });
     }
     ctx.putImageData(out, x0, y0);
+  }
+
+  // show_labels toggles the layers' visibility only: they stay drawn (and up
+  // to date) while hidden, so showing them again needs no redraw
+  const labelsShown = () => model.get("show_labels") !== false;
+  function applyLabelVisibility() {
+    const v = labelsShown() ? "" : "hidden";
+    labCanvas.style.visibility = v;
+    adjCanvas.style.visibility = v;
   }
 
   function drawCursor() {
@@ -779,6 +791,8 @@ function render({ model, el: root }) {
       model.save_changes();
       return;
     }
+    // edits on hidden labels would be blind: refused (the picker above still works)
+    if (!labelsShown()) { setStatus(`${t} refused: labels are hidden (v or the labels box shows them)`); return; }
     if (t === "delete") {
       const id = state.lab.data[y * state.lab.x + x];
       if (id === 0) { setStatus("delete: click on a mask"); return; }
@@ -835,7 +849,9 @@ function render({ model, el: root }) {
     }
     drawCursor();
     const inside = x >= 0 && y >= 0 && x < state.lab.x && y < state.lab.y;
-    if (inside) setStatus(`z=${state.lab.z} y=${y} x=${x} label=${state.lab.data[y * state.lab.x + x]}`);
+    // the readout replaces any refusal message: it says itself that the labels are hidden
+    if (inside) setStatus(`z=${state.lab.z} y=${y} x=${x} label=${state.lab.data[y * state.lab.x + x]}` +
+      (labelsShown() ? "" : " | labels hidden (v): edits refused"));
   });
   const endStroke = () => {
     if (state.panning) { state.panning = false; return; }
@@ -894,6 +910,8 @@ function render({ model, el: root }) {
     // everything else only without modifiers: ctrl+s / ctrl+f / ctrl+p belong to
     // the host (saving the notebook must not silently arm the split tool)
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+    // not mid-stroke: the rest of the stroke would be painted blind
+    if (k === "v") { if (!state.painting) { model.set("show_labels", !labelsShown()); model.save_changes(); } return true; }
     if (k === "o") { model.set("display", model.get("display") === "outlined" ? "filled" : "outlined"); model.save_changes(); return true; }
     const map = { b: "brush", e: "eraser", f: "fill", p: "picker", x: "delete" };
     if (model.get("mode") !== "semantic") Object.assign(map, { m: "merge", s: "split" });
@@ -950,6 +968,7 @@ function render({ model, el: root }) {
     owCb.checked = !!model.get("overwrite");
     olCb.checked = model.get("display") === "outlined";
     adjCb.checked = !!model.get("show_adjacent");
+    showCb.checked = labelsShown();
     keepCb.checked = !model.get("auto_increment");
     extentSpan.textContent = model.get("active_label_extent") || "";
     const shp = model.get("shape_zyx") || [1, 1, 1];
@@ -1002,6 +1021,7 @@ function render({ model, el: root }) {
     ["change:labels_prev_to_js change:labels_next_to_js", onAdjacent],
     ["change:opacity change:outline_only change:display change:outline_px change:outline_border_px change:class_colors change:instance_palette change:mode change:background", () => { drawLabels(); drawAdjacent(); syncControls(); }],
     ["change:show_adjacent", () => { drawAdjacent(); syncControls(); }],
+    ["change:show_labels", () => { applyLabelVisibility(); syncControls(); }],
     ["change:track_undo_ids", () => { if (!checkEpoch()) syncTrackUndo(); }],
     ["change:undo_epoch", checkEpoch],
     // a stack switch requested here (PageDown, stack selector) reaches Python
@@ -1022,6 +1042,7 @@ function render({ model, el: root }) {
   for (const [evt, fn] of handlers) for (const e of evt.split(" ")) model.on(e, fn);
 
   buildChannels();
+  applyLabelVisibility();
   syncControls();
   onImage();
   onLabels();
