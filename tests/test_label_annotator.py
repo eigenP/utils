@@ -1969,3 +1969,173 @@ def test_range_change_requantises_only_the_changed_channel():
     Spy.reads.clear()
     w.z = (w.z + 1) % 4
     assert set(Spy.reads) == {0, 1, 2}
+
+
+# ------------------------------------------------- samples mode (2026-12)
+def _samples():
+    """Three 2-channel samples of different sizes with distinct labels (ids 1, none, 2)."""
+    rng = np.random.default_rng(8)
+    imgs = [rng.random((2, 5, 7)).astype(np.float32), rng.random((2, 9, 4)).astype(np.float32),
+            rng.random((2, 3, 3)).astype(np.float32)]
+    lab0 = np.zeros((5, 7), np.uint32)
+    lab0[1:4, 2:6] = 1
+    lab2 = np.full((3, 3), 2, np.uint32)
+    return imgs, [lab0, None, lab2]
+
+
+def test_samples_round_trip_of_differently_sized_samples(tmp_path):
+    """Samples of different sizes are centred on one z axis and come back cut to their own shapes.
+
+    Strategy: three (C, y, x) samples of shapes (5, 7), (9, 4), (3, 3) with
+    labels on samples 0 and 2; read the geometry, ``sample_labels``, the
+    shown slice, the readout traits; replace sample 1's labels; save.
+    Expected outcome: shape (3, 9, 7) with each sample centred
+    (``sample_regions``), the padded image is 0 outside the regions and equal
+    to the sample inside; ``sample_labels`` returns the input exactly (uint32,
+    input shapes) and the signed variant matches; ``counts`` fractions are
+    over the samples' pixels; z starts at 0 and
+    ``sample_name`` follows z; ``set_sample_labels`` replaces only its sample;
+    ``save`` writes ``<name>_<sample name>`` pairs cut to each sample.
+    """
+    imgs, labs = _samples()
+    w = LabelAnnotator(samples=imgs, axes="CYX", labels=labs, sample_names=["a 1", "b", "c"])
+    assert w.shape_zyx == [3, 9, 7] and w.z == 0 and w.sample_name == "a 1"
+    assert w.sample_regions == [[2, 7, 0, 7], [0, 9, 1, 5], [3, 6, 2, 5]]
+    for k, (y0, y1, x0, x1) in enumerate(w.sample_regions):
+        np.testing.assert_array_equal(w._image[:, k, y0:y1, x0:x1], imgs[k])
+        pad = np.ones((9, 7), bool)
+        pad[y0:y1, x0:x1] = False
+        assert not w._image[:, k][:, pad].any()
+    out = w.sample_labels
+    assert [o.shape for o in out] == [(5, 7), (9, 4), (3, 3)] and out[0].dtype == np.uint32
+    np.testing.assert_array_equal(out[0], labs[0])
+    assert not out[1].any()
+    np.testing.assert_array_equal(out[2], labs[2])
+    assert [o.dtype for o in w.sample_labels_signed()] == [np.int32] * 3
+    # the annotated fraction counts the samples' pixels, not the padding
+    assert w.counts(2)["annotated_fraction"] == 1.0
+    assert w.counts()["annotated_fraction"] == pytest.approx((12 + 9) / (35 + 36 + 9))
+    w.z = 2
+    assert w.sample_name == "c"
+    z, sl = decode_label_slice(w.labels_to_js)
+    assert z == 2 and (sl == 2).sum() == 9
+    new = np.zeros((9, 4), np.uint32)
+    new[0, 0] = 7
+    w.set_sample_labels(1, new)
+    out = w.sample_labels
+    np.testing.assert_array_equal(out[1], new)
+    np.testing.assert_array_equal(out[0], labs[0])
+    tifffile = pytest.importorskip("tifffile")  # last: the rest also runs without it (Pyodide)
+    paths = w.save(tmp_path, "t", slices="all")
+    assert sorted(p.name for p in paths) == sorted(
+        f"t_{s}_{k}.tif" for s in ("a_1", "b", "c") for k in ("img", "masks"))
+    np.testing.assert_array_equal(tifffile.imread(tmp_path / "t_b_masks.tif"), new)
+    np.testing.assert_array_equal(tifffile.imread(tmp_path / "t_c_img.tif"), imgs[2])
+
+
+def test_samples_padding_never_holds_labels():
+    """Labels in the padding are dropped on every path into the widget.
+
+    Strategy: on sample 2 (3x3 in a 9x7 slice) send a browser message that
+    labels the whole slice; then ``set_labels`` with a full volume of ones;
+    then a background-mode widget with signed input.
+    Expected outcome: only the 3x3 region is stored, the status reports the
+    dropped pixels and the shown slice is re-sent without them (the browser
+    must not keep showing them); ``set_labels`` leaves the padding 0; the
+    signed variant gives -1 inside the sample only.
+    """
+    imgs, labs = _samples()
+    w = LabelAnnotator(samples=imgs, axes="CYX", labels=labs, sample_names=["a", "b", "c"], z=2)
+    rev = w.labels_rev
+    w.labels_from_js = encode_label_slice(np.full((9, 7), 5, np.uint16), 2)
+    assert (w.labels[2] == 5).sum() == 9 and (w.labels[2] != 0).sum() == 9
+    assert "dropped 54" in w.status and "c" in w.status
+    assert w.labels_rev == rev + 1
+    _, sl = decode_label_slice(w.labels_to_js)
+    assert (sl != 0).sum() == 9
+    w.set_labels(np.ones((3, 9, 7), np.uint32))
+    assert [int(o.sum()) for o in w.sample_labels] == [35, 36, 9]
+    assert int(w.labels.sum()) == 35 + 36 + 9
+    wb = LabelAnnotator(samples=imgs, axes="CYX", background=True,
+                        labels=[np.full((5, 7), -1), None, np.ones((3, 3), int)])
+    signed = wb.sample_labels_signed()
+    assert (signed[0] == -1).all() and not signed[1].any() and (signed[2] == 1).all()
+    assert int((wb.labels == wb.BACKGROUND_ID).sum()) == 35
+
+
+def test_samples_instance_ids_stay_unique_across_samples():
+    """Instance ids never repeat across samples.
+
+    Strategy: (a) construct with ids that are already unique; (b) with id 1
+    on two samples; (c) keep label (``auto_increment`` off) and move z to a
+    sample without the active id; (d) merge a mask of sample 0 into an id of
+    sample 2; (e) ``set_sample_labels`` with an id of another sample;
+    (f) semantic mode with the same class on two samples.
+    Expected outcome: (a) ids kept, the next id is 3; (b) a warning, sample 2
+    shifted to 2; (c) the active id becomes a new id; (d) refused; (e)
+    shifted, with a warning; (f) class ids unchanged, no warning.
+    """
+    imgs, labs = _samples()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        w = LabelAnnotator(samples=imgs, axes="CYX", labels=labs)
+    assert w.active_label == 3
+    with pytest.warns(UserWarning, match="shifted"):
+        w2 = LabelAnnotator(samples=imgs, axes="CYX", labels=[labs[0], None, np.ones((3, 3), int)])
+    assert [sorted(np.unique(o).tolist()) for o in w2.sample_labels] == [[0, 1], [0], [2]]
+    w.auto_increment = False
+    w.active_label = 1
+    w.z = 1
+    assert w.active_label == 3, "an id of sample 0 is not reused on sample 1"
+    w.active_label = 2
+    assert not w.merge_ids(1, 2) and "different samples" in w.status
+    with pytest.warns(UserWarning, match="shifted by 2"):
+        w.set_sample_labels(1, np.ones((9, 4), int))
+    assert sorted(np.unique(w.sample_labels[1]).tolist()) == [3]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ws = LabelAnnotator(samples=imgs, axes="CYX", mode="semantic", classes=["x"],
+                            labels=[np.ones((5, 7), int), None, np.ones((3, 3), int)])
+    assert [int(o.max()) for o in ws.sample_labels] == [1, 0, 1]
+
+
+def test_samples_display_range_uses_sample_pixels_and_input_validation():
+    """The automatic range ignores the padding; malformed samples input raises.
+
+    Strategy: one tiny bright sample and one large one (so most of sample
+    0's slice is padding); compare the automatic range with the package
+    default over the samples' own pixels. Then pass image and samples, a
+    stack with samples, a 3D sample, mismatched channels, a wrong label
+    shape, a wrong number of names, and use the per-sample API without
+    samples.
+    Expected outcome: ``vmin`` / ``vmax`` equal ``default_display_range`` of
+    the concatenated sample pixels; each malformed input raises
+    ``TypeError`` / ``ValueError``; the z±1 outlines stay empty in samples
+    mode even with ``show_adjacent=True``.
+    """
+    from eigenp_utils._conventions import default_display_range
+
+    a = np.full((2, 2), 1000.0, np.float32)
+    b = np.random.default_rng(9).random((40, 40)).astype(np.float32) * 10
+    w = LabelAnnotator(samples=[a, b], show_adjacent=True)
+    lo, hi = default_display_range(np.concatenate([a.ravel(), b.ravel()]))
+    assert (w.vmin[0], w.vmax[0]) == pytest.approx((lo, hi))
+    assert w.labels_prev_to_js == b"" and w.labels_next_to_js == b""
+    w.z = 1
+    assert w.labels_prev_to_js == b""
+    with pytest.raises(TypeError):
+        LabelAnnotator(a, samples=[a])
+    with pytest.raises(TypeError):
+        LabelAnnotator(samples=[a, b], stack=1)
+    with pytest.raises(TypeError):
+        LabelAnnotator()
+    with pytest.raises(ValueError, match="2D"):
+        LabelAnnotator(samples=[np.zeros((3, 4, 4))], axes="ZYX")
+    with pytest.raises(ValueError, match="channels"):
+        LabelAnnotator(samples=[np.zeros((2, 4, 4)), np.zeros((3, 4, 4))], axes="CYX")
+    with pytest.raises(ValueError, match="labels shape"):
+        LabelAnnotator(samples=[a, b], labels=[np.zeros((3, 3)), None])
+    with pytest.raises(ValueError):
+        LabelAnnotator(samples=[a, b], sample_names=["x"])
+    with pytest.raises(ValueError, match="samples mode"):
+        _ = LabelAnnotator(a).sample_labels

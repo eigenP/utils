@@ -3,6 +3,9 @@
 //   image : uint32[4] (z, C, Y, X) + C*Y*X uint8
 //   labels: uint32[3] (z, Y, X) [+ uint32[2] (stack, labels version) tag] + Y*X uint16
 //           (also labels_prev/next_to_js: slices z-1 / z+1, untagged)
+// Samples mode (sample_regions non-empty): each z is an unrelated 2D sample
+// centred in the common (Y, X); the padding is drawn striped and edits there
+// are refused (clicks) or clipped (brush, fill); Python zeroes it too.
 // The shown slice (labels_to_js) is tagged; every edit echoes the tag of the
 // slice it was painted on (labels_from_js, track_request stack / epoch), and
 // Python ignores edits whose tag is not the shown stack's (R4-01). Edits are
@@ -18,6 +21,7 @@ const MAX_LABEL = 65535; // labels travel as uint16: larger ids would wrap (6553
 // reserved annotated-background id when the model's `background` is on (Python BACKGROUND_ID)
 const BG_ID = 65535;
 const BG_RGB_A = [112, 112, 112], BG_RGB_B = [48, 48, 48]; // hatched neutral greys, not in the cell palette
+const PAD_RGB_A = [52, 40, 64], PAD_RGB_B = [24, 18, 32]; // samples mode: padding stripes (dark violet)
 const KEY_HELP = "keys (click the image first; they then stay in the widget): " +
   "b/e/f/p brush/eraser/fill/picker, g background brush (if enabled), " +
   "x delete mask (shift+click: all z), m/s merge/split track, n new id, [ ] radius, o filled/outlined, v show/hide labels, " +
@@ -203,7 +207,8 @@ function render({ model, el: root }) {
   zSlider.addEventListener("input", () => { model.set("z", parseInt(zSlider.value)); model.save_changes(); });
   const zPrev = el("button", { class: "lbl-btn lbl-step", text: "‹", title: "previous slice (ArrowDown)", onclick: () => stepZ(-1) });
   const zNext = el("button", { class: "lbl-btn lbl-step", text: "›", title: "next slice (ArrowUp)", onclick: () => stepZ(1) });
-  const zGroup = el("span", { class: "lbl-group" }, [el("span", { text: "z" }), zPrev, zSlider, zNext, zLabel]);
+  const zName = el("span", { text: "z" }); // "sample" in samples mode
+  const zGroup = el("span", { class: "lbl-group" }, [zName, zPrev, zSlider, zNext, zLabel]);
   // stack selector (several 3D stacks, e.g. one per cage / field of view)
   const stackSel = el("select", { class: "lbl-stack", title: "stack (PageUp / PageDown)", "aria-label": "stack" });
   stackSel.addEventListener("change", () => { model.set("stack", parseInt(stackSel.value)); model.save_changes(); });
@@ -374,6 +379,15 @@ function render({ model, el: root }) {
       out.data[4 * p + 2] = Math.min(255, acc[3 * p + 2]);
       out.data[4 * p + 3] = 255;
     }
+    // samples mode: the padding around the sample is drawn as diagonal stripes
+    const reg = regionOf(im.z);
+    if (reg) {
+      for (let y = 0; y < im.y; y++) for (let x = 0; x < im.x; x++) {
+        if (y >= reg[0] && y < reg[1] && x >= reg[2] && x < reg[3]) continue;
+        const o = 4 * (y * im.x + x), c = ((x + y) >> 2) & 1 ? PAD_RGB_A : PAD_RGB_B;
+        out.data[o] = c[0]; out.data[o + 1] = c[1]; out.data[o + 2] = c[2];
+      }
+    }
     ctx.putImageData(out, 0, 0);
   }
 
@@ -514,6 +528,12 @@ function render({ model, el: root }) {
   // show_labels toggles the layers' visibility only: they stay drawn (and up
   // to date) while hidden, so showing them again needs no redraw
   const labelsShown = () => model.get("show_labels") !== false;
+  // samples mode: [y0, y1, x0, x1] of slice z's sample (null otherwise); edits
+  // outside it (the padding) are refused or clipped, and Python drops them too
+  const samplesMode = () => (model.get("sample_regions") || []).length > 0;
+  const regionOf = (z) => (model.get("sample_regions") || [])[z] || null;
+  const inRegion = (r, x, y) => !r || (y >= r[0] && y < r[1] && x >= r[2] && x < r[3]);
+  const sampleName = (z) => (model.get("sample_names") || [])[z] ?? `sample ${z}`;
   function applyLabelVisibility() {
     const v = labelsShown() ? "" : "hidden";
     labCanvas.style.visibility = v;
@@ -574,6 +594,7 @@ function render({ model, el: root }) {
 
   function stamp(cx, cy) {
     const lb = state.lab;
+    const reg = regionOf(lb.z);
     const r = model.get("brush_radius") ?? 2;
     state.dirty = grow(state.dirty, cx - r, cy - r, cx + r, cy + r);
     const tool = model.get("tool");
@@ -586,7 +607,7 @@ function render({ model, el: root }) {
       if (y < 0 || y >= lb.y) continue;
       for (let dx = -r; dx <= r; dx++) {
         const x = cx + dx;
-        if (x < 0 || x >= lb.x || dx * dx + dy * dy > r2) continue;
+        if (x < 0 || x >= lb.x || dx * dx + dy * dy > r2 || !inRegion(reg, x, y)) continue;
         const p = y * lb.x + x;
         state.stroke[p] = 1;
         if (eraser) {
@@ -643,9 +664,10 @@ function render({ model, el: root }) {
     }
     const active = model.get("active_label") ?? 1;
     const ow = !!model.get("overwrite");
+    const reg = regionOf(lb.z);
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
       const q = (y - y0) * bw + (x - x0), p = y * W + x;
-      if (!seen[q] && !s[p] && (ow || lb.data[p] === 0)) lb.data[p] = active;
+      if (!seen[q] && !s[p] && (ow || lb.data[p] === 0) && inRegion(reg, x, y)) lb.data[p] = active;
     }
   }
 
@@ -653,12 +675,13 @@ function render({ model, el: root }) {
     const lb = state.lab, W = lb.x, H = lb.y;
     const target = lb.data[y * W + x], active = model.get("active_label") ?? 1;
     if (target === active) return false;
+    const reg = regionOf(lb.z); // the padding is a wall: a fill of 0 must not leak into it
     const stack = [x, y];
     lb.data[y * W + x] = active;
     while (stack.length) {
       const cy = stack.pop(), cx = stack.pop();
       for (const [nx, ny] of [[cx - 1, cy], [cx + 1, cy], [cx, cy - 1], [cx, cy + 1]]) {
-        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+        if (nx < 0 || ny < 0 || nx >= W || ny >= H || !inRegion(reg, nx, ny)) continue;
         const p = ny * W + nx;
         if (lb.data[p] !== target) continue;
         lb.data[p] = active;
@@ -844,6 +867,14 @@ function render({ model, el: root }) {
     // the shown slice is the previous stack's: every tool (the picker too) would act on it
     if (loading()) { setStatus(loadingMsg()); return; }
     const t = model.get("tool");
+    // samples mode: a click tool (fill, picker, delete, merge, split) in the
+    // padding is refused; a brush / eraser / background stroke may start
+    // there and is clipped to the sample (stamp)
+    const strokeTool = t === "brush" || t === "eraser" || t === "background";
+    if (!strokeTool && !inRegion(regionOf(state.lab.z), x, y)) {
+      setStatus(`${t} refused: padding, outside ${sampleName(state.lab.z)}`);
+      return;
+    }
     if (t === "picker") {
       const id = state.lab.data[y * state.lab.x + x];
       // the background id is never an active (cell) id: pick the background brush instead
@@ -912,6 +943,7 @@ function render({ model, el: root }) {
     const inside = x >= 0 && y >= 0 && x < state.lab.x && y < state.lab.y;
     // the readout replaces any refusal message: it says itself that the labels are hidden
     if (loading()) setStatus(loadingMsg());
+    else if (inside && !inRegion(regionOf(state.lab.z), x, y)) setStatus(`${sampleName(state.lab.z)}: padding (outside the sample)`);
     else if (inside) setStatus(`z=${state.lab.z} y=${y} x=${x} label=${state.lab.data[y * state.lab.x + x]}` +
       (labelsShown() ? "" : " | labels hidden (v): edits refused"));
   });
@@ -1038,7 +1070,11 @@ function render({ model, el: root }) {
     const shp = model.get("shape_zyx") || [1, 1, 1];
     zSlider.max = String(Math.max(0, shp[0] - 1));
     zSlider.value = String(model.get("z") ?? 0);
-    zLabel.textContent = `${model.get("z") ?? 0} / ${Math.max(0, shp[0] - 1)}`;
+    const zc = model.get("z") ?? 0, sm = samplesMode();
+    zLabel.textContent = `${zc} / ${Math.max(0, shp[0] - 1)}` + (sm ? `: ${sampleName(zc)}` : "");
+    zName.textContent = sm ? "sample" : "z";
+    zPrev.title = sm ? "previous sample (ArrowDown)" : "previous slice (ArrowDown)";
+    zNext.title = sm ? "next sample (ArrowUp)" : "next slice (ArrowUp)";
     zGroup.style.display = shp[0] > 1 ? "" : "none";
     const sn = model.get("stack_names") || [];
     stackGroup.style.display = sn.length > 1 ? "" : "none";
@@ -1048,7 +1084,7 @@ function render({ model, el: root }) {
       sn.forEach((n, i) => stackSel.appendChild(el("option", { value: String(i), text: `${i + 1}/${sn.length} ${n}` })));
     }
     stackSel.value = String(model.get("stack") ?? 0);
-    adjLbl.style.display = shp[0] > 1 ? "" : "none";
+    adjLbl.style.display = shp[0] > 1 && !sm ? "" : "none"; // samples are unrelated: no z±1
     const st = model.get("status");
     if (st) setStatus(st);
   }
@@ -1106,6 +1142,7 @@ function render({ model, el: root }) {
     ["change:labels_from_js", onForeignLabels],
     ["change:tool change:active_label change:brush_radius change:auto_fill change:auto_increment change:overwrite change:z change:stack change:stack_names change:shape_zyx change:class_names change:status change:active_label_extent change:counts_text", () => { syncControls(); drawCursor(); }],
     ["change:channel_names", buildChannels],
+    ["change:sample_regions change:sample_names", () => { compose(); syncControls(); }],
   ];
   for (const [evt, fn] of handlers) for (const e of evt.split(" ")) model.on(e, fn);
 
