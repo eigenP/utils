@@ -22,8 +22,17 @@ Design
   the authoritative label volume (stored as ``uint16``, returned as ``uint32``).
 - Wire format (little-endian):
   image : ``uint32[4] = (z, C, Y, X)`` header, then ``C*Y*X`` ``uint8``
-  labels: ``uint32[3] = (z, Y, X)`` header, then ``Y*X`` ``uint16``
+  labels: ``uint32[3] = (z, Y, X)`` header, optionally followed by the tag
+  ``uint32[2] = (stack, labels version)``, then ``Y*X`` ``uint16``
   Labels > 65535 cannot be edited in the widget (checked on input).
+- Stale edits (R4-01): Python tags the shown slice (``labels_to_js``) with
+  the stack index and that stack's labels version (bumped by ``set_labels``);
+  the browser echoes the tag of the slice it painted on in every edit
+  (``labels_from_js``, and ``stack`` / ``epoch`` in ``track_request``), and
+  Python ignores an edit whose tag is not the shown stack's current one
+  (status message) instead of writing it into the shown stack. The browser
+  also refuses edits from a stack request until the new slice has arrived.
+  Untagged messages (Python API, tests) are applied as before.
 - Display scaling (8-bit conversion) is for viewing only; exported images are
   the original, unscaled array. The 8-bit slice spans each channel's
   ``vmin``..``vmax`` in data units (default: the package's default display
@@ -85,6 +94,7 @@ from .labels_cmap_data import LABELS_CMAP_COLORS
 _ASSETS = Path(__file__).parent
 _IMG_HDR = struct.Struct("<4I")
 _LBL_HDR = struct.Struct("<3I")
+_LBL_TAG = struct.Struct("<2I")  # optional (stack, labels version) after _LBL_HDR (R4-01)
 _MAX_WIRE_LABEL = np.iinfo(np.uint16).max
 BACKGROUND_ID = _MAX_WIRE_LABEL  # reserved id for annotated background (background=True)
 _TRACK_UNDO_MAX = 20  # whole-volume operations kept for undo
@@ -319,20 +329,41 @@ def encode_image_slice(slice_cyx_u8: np.ndarray, z: int) -> bytes:
     return _IMG_HDR.pack(z, c, y, x) + np.ascontiguousarray(slice_cyx_u8, dtype=np.uint8).tobytes()
 
 
-def encode_label_slice(labels_yx: np.ndarray, z: int) -> bytes:
+def encode_label_slice(labels_yx: np.ndarray, z: int, stack: int | None = None, epoch: int | None = None) -> bytes:
+    """Wire message of one label slice: ``(z, Y, X)`` header, optional ``(stack, epoch)`` tag, uint16 body.
+
+    ``stack`` and ``epoch`` (the stack's labels version) are given together or
+    not at all; tagged edits from a stack or labels version that is no longer
+    shown are ignored by the widget (R4-01).
+    """
     if labels_yx.size and int(labels_yx.max()) > _MAX_WIRE_LABEL:
         raise ValueError(f"labels above {_MAX_WIRE_LABEL} cannot be edited in the widget; relabel first")
+    if (stack is None) != (epoch is None):
+        raise ValueError("pass both stack and epoch (the label message tag), or neither")
     y, x = labels_yx.shape
-    return _LBL_HDR.pack(z, y, x) + np.ascontiguousarray(labels_yx, dtype="<u2").tobytes()
+    tag = b"" if stack is None else _LBL_TAG.pack(int(stack), int(epoch))
+    return _LBL_HDR.pack(z, y, x) + tag + np.ascontiguousarray(labels_yx, dtype="<u2").tobytes()
+
+
+def _decode_label_message(buf) -> tuple[int, tuple[int, int] | None, np.ndarray]:
+    """``(z, (stack, epoch) or None, labels)`` of a label message, tagged or not."""
+    data = bytes(buf)
+    z, y, x = _LBL_HDR.unpack_from(data, 0)
+    n = len(data) - _LBL_HDR.size
+    tag = None
+    if n == 2 * y * x + _LBL_TAG.size:  # unambiguous: the body is Y*X uint16
+        tag = _LBL_TAG.unpack_from(data, _LBL_HDR.size)
+        n -= _LBL_TAG.size
+    if n != 2 * y * x:
+        raise ValueError(f"label message has {n / 2:g} values, expected {y * x}")
+    body = np.frombuffer(data, dtype="<u2", offset=len(data) - n)
+    return int(z), tag, body.reshape(y, x)
 
 
 def decode_label_slice(buf) -> tuple[int, np.ndarray]:
-    data = bytes(buf)
-    z, y, x = _LBL_HDR.unpack_from(data, 0)
-    body = np.frombuffer(data, dtype="<u2", offset=_LBL_HDR.size)
-    if body.size != y * x:
-        raise ValueError(f"label message has {body.size} values, expected {y * x}")
-    return int(z), body.reshape(y, x)
+    """``(z, labels)`` of a label message (the optional stack tag is skipped)."""
+    z, _, lab = _decode_label_message(buf)
+    return z, lab
 
 
 class LabelAnnotator(anywidget.AnyWidget):
@@ -356,7 +387,9 @@ class LabelAnnotator(anywidget.AnyWidget):
         labels, z position, display range, pixel sizes and track-op undo
         history; ``labels`` returns the shown stack, :attr:`stack_labels` all
         of them, ``save(..., stacks="all")`` writes all. ``axes`` applies to
-        every stack.
+        every stack. After a stack is requested, edits on the image are refused
+        (status "loading ...", dimmed image) until its slice has arrived, and
+        Python ignores any edit made on another stack's slice.
     axes : str, optional
         Axis letters of ``image`` (e.g. ``"CYX"``, ``"ZYX"``, ``"CZYX"``);
         required for ndarrays with ndim > 2.
@@ -507,6 +540,13 @@ class LabelAnnotator(anywidget.AnyWidget):
     viewport was clicked (focused), otherwise scrolls the page; ctrl+wheel and
     trackpad pinch always zoom.
 
+    Changed (R4-01, 2026-12): an edit made right after a stack switch, on the
+    previous stack's slice still shown, was written into the new stack (at
+    the browser's stale z). Label messages now carry the stack and its labels
+    version: the browser refuses edits until the new slice arrives, and Python
+    ignores edits (and merge / split / delete requests) tagged with another
+    stack, or made on labels that ``set_labels`` replaced.
+
     Changed (D17, 2026-11): handled keys used to bubble to the host, and the
     plain wheel always zoomed (the page could not be scrolled past the widget).
 
@@ -547,6 +587,8 @@ class LabelAnnotator(anywidget.AnyWidget):
     # the last labels_to_js (track ops, set_labels): the browser then reloads
     # labels_to_js even if its bytes did not change (hosts drop equal values)
     labels_rev = traitlets.Int(0).tag(sync=True)
+    # (the shown stack's labels version, bumped by set_labels, tags labels_to_js:
+    # see _label_tag; it is not a trait)
     # bumped when the browser's per-slice undo snapshots stop matching the shown
     # labels (stack switch, set_labels; not track ops, which keep their markers):
     # the browser then drops them and rebuilds its track-op markers
@@ -756,6 +798,9 @@ class LabelAnnotator(anywidget.AnyWidget):
         self._spatial_axes = "".join(a for a in input_axes if a in "ZYX")
         # every stack's state; the shown one is unparked into self._image & co below
         self._stack_idx = 0
+        # labels version per stack, bumped by set_labels; with the stack index it
+        # tags the slices sent to the browser and its edits (R4-01, _label_tag)
+        self._lab_version = [0] * len(stacks)
         self._parked: list[dict | None] = []
         for k, ((s_img, ps), s_lab) in enumerate(zip(stacks, labs)):
             sz, sy, sx = s_img.shape[1:]
@@ -898,11 +943,37 @@ class LabelAnnotator(anywidget.AnyWidget):
             raise traitlets.TraitError(f"tool must be one of {', '.join(self._TOOLS)}; got {v!r}")
         return v
 
+    def _label_tag(self) -> tuple[int, int]:
+        """``(stack, labels version)`` of the shown labels: the tag of ``labels_to_js`` and of current edits."""
+        return self._stack_idx, self._lab_version[self._stack_idx]
+
+    def _encode_shown(self) -> bytes:
+        """``labels_to_js`` for the shown slice: its labels, tagged with :meth:`_label_tag`."""
+        return encode_label_slice(self._labels[self.z], self.z, *self._label_tag())
+
+    def _stale(self, tag, what: str) -> bool:
+        """True (and a status message) when an edit's tag is not the shown labels' (R4-01).
+
+        The browser tags every edit with the slice it was made on; a tag from
+        another stack (a click right after a stack switch, before the new
+        slice arrived) or from labels that ``set_labels`` replaced must not be
+        applied to the shown stack. Untagged edits (Python API) pass.
+        """
+        if tag is None or tuple(int(t) for t in tag) == self._label_tag():
+            return False
+        s = int(tag[0])
+        if s != self._stack_idx:
+            name = self.stack_names[s] if 0 <= s < len(self.stack_names) else f"stack {s}"
+            self.status = f"ignored {what} made on {name} after switching away from it; nothing was changed"
+        else:
+            self.status = f"ignored {what} made before the labels were replaced (set_labels); nothing was changed"
+        return True
+
     def _send_slice(self):
         z = self.z
         with self.hold_sync():
             self.image_to_js = encode_image_slice(self._slice_u8(z), z)
-            self.labels_to_js = encode_label_slice(self._labels[z], z)
+            self.labels_to_js = self._encode_shown()
             self._send_adjacent()
 
     def _send_labels(self):
@@ -915,7 +986,7 @@ class LabelAnnotator(anywidget.AnyWidget):
         and later send back, its stale slice.
         """
         with self.hold_sync():
-            self.labels_to_js = encode_label_slice(self._labels[self.z], self.z)
+            self.labels_to_js = self._encode_shown()
             self._send_adjacent()
             self.labels_rev += 1
 
@@ -1024,7 +1095,9 @@ class LabelAnnotator(anywidget.AnyWidget):
         try:
             if len(bytes(buf)) == 0:
                 return
-            z, lab = decode_label_slice(buf)
+            z, tag, lab = _decode_label_message(buf)
+            if self._stale(tag, f"an edit of z={z}"):
+                return
             if lab.shape != self._labels.shape[1:] or not 0 <= z < self._labels.shape[0]:
                 self.status = f"ignored label message for z={z} with shape {lab.shape}"
                 return
@@ -1043,7 +1116,7 @@ class LabelAnnotator(anywidget.AnyWidget):
     @traitlets.observe("labels_resync")
     def _on_labels_resync(self, change):
         """A newly rendered view starts from ``labels_to_js``: re-send it if browser strokes made it stale."""
-        if hasattr(self, "_image") and bytes(self.labels_to_js) != encode_label_slice(self._labels[self.z], self.z):
+        if hasattr(self, "_image") and bytes(self.labels_to_js) != self._encode_shown():
             self._send_labels()
 
     @traitlets.observe("new_label_trigger")
@@ -1184,6 +1257,9 @@ class LabelAnnotator(anywidget.AnyWidget):
     def _on_track_request(self, change):
         req = change["new"] or {}
         op = req.get("op")
+        tag = (req["stack"], req["epoch"]) if "stack" in req and "epoch" in req else None
+        if op in ("merge", "split", "delete", "undo") and self._stale(tag, f"a {op} request"):
+            return
         if op == "merge":
             self.merge_ids(int(req["src"]), int(req["dst"]))
         elif op == "split":
@@ -1402,6 +1478,8 @@ class LabelAnnotator(anywidget.AnyWidget):
         the signed convention of :meth:`labels_signed` (negative values become
         ``BACKGROUND_ID``). Clears the track undo history and the browser's
         per-slice undo history (ctrl+z cannot bring back the replaced labels).
+        Browser edits made on the replaced labels that arrive afterwards are
+        ignored (status message), not written over the new labels.
         """
         lab = np.asarray(labels)
         lab = lab[np.newaxis] if lab.ndim == 2 else lab
@@ -1411,6 +1489,7 @@ class LabelAnnotator(anywidget.AnyWidget):
         self._slice_hist = [None] * self._labels.shape[0]
         self._track_undo.clear()
         self.track_undo_ids = []
+        self._lab_version[self._stack_idx] += 1  # edits painted on the old labels are now stale
         with self.hold_sync():
             self._send_slice()
             self.labels_rev += 1  # reload even if the bytes equal the last labels_to_js

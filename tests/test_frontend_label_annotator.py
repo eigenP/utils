@@ -739,6 +739,57 @@ def test_undo_right_after_pagedown_does_not_send_the_previous_stack(page, serve)
     assert z == 0 and not lab.any(), "negative control: ctrl+z undoes the stroke"
 
 
+@pytest.mark.parametrize("via", ["button", "PageDown", "select"])
+def test_click_right_after_a_stack_switch_is_not_written_into_the_new_stack(page, serve, via):
+    """A click between a stack request and the new slice's arrival edits nothing (R4-01).
+
+    Strategy: the reported case: stack 0 has 1 z, stack 1 has 2 z and its
+    saved z is 1. Paint a stroke on stack 0 and apply it; request the next
+    stack (toolbar ›, PageDown or the stack selector) and click on the image
+    at once, before Python's answer. Then Python switches and receives
+    whatever the page sent (as a kernel would, in that order); then the page
+    receives the switch and a stroke is painted on the new slice.
+    Expected outcome: the early click sends nothing and the status says the
+    stack is loading (before the fix the page sent stack 0's slice plus the
+    dot, and Python wrote it into stack 1's z0); stack 1 stays empty and
+    stack 0 keeps its stroke; once the new slice has arrived, painting works
+    again and lands on stack 1 at z=1 only.
+    """
+    rng = np.random.default_rng(5)
+    a = rng.random((1, H, W)).astype(np.float32)
+    b = rng.random((2, H, W)).astype(np.float32)
+    w = LabelAnnotator([a, b], axes="ZYX", stack_names=["s0", "s1"], brush_radius=0)
+    w.auto_fill = False
+    w.stack, w.z, w.stack = 1, 1, 0  # stack 1 remembers z=1
+    _open(page, serve(w))
+    _stroke(page, [(5, 30), (35, 30)])
+    _apply_last(page, w)
+    first = w.stack_labels[0].copy()
+    sent = page.evaluate("window.lastLabelsB64()")
+    if via == "button":
+        page.locator(".lbl-zrow .lbl-step").nth(1).click()  # stack ›
+    elif via == "PageDown":
+        page.locator(".lbl-viewport").focus()
+        page.keyboard.press("PageDown")
+    else:
+        page.locator(".lbl-stack").select_option("1")
+    assert _get(page, "stack") == 1
+    _stroke(page, [(20, 20), (20, 20)])
+    w.stack = 1
+    if page.evaluate("window.lastLabelsB64()") != sent:
+        _apply_last(page, w)  # the host delivers the page's edit after the switch
+    assert not w.stack_labels[1].any(), "the early click wrote into stack 1"
+    np.testing.assert_array_equal(w.stack_labels[0], first)
+    assert page.evaluate("window.lastLabelsB64()") == sent, "the early click sent a label message"
+    assert "loading" in page.locator(".lbl-status").inner_text()
+    _push(page, w, _STACK_SWITCH)
+    assert "loading" not in page.locator(".lbl-status").inner_text()
+    _stroke(page, [(20, 20), (20, 20)])
+    _apply_last(page, w)
+    assert w.z == 1 and w.labels[1, 20, 20] and w.labels[1].sum() == w.labels[1, 20, 20]
+    assert not w.labels[0].any()
+
+
 def test_undo_after_set_labels_does_not_revert_it(page, serve):
     """ctrl+z after ``set_labels`` must not restore a slice snapshot taken before it (R4-01).
 
