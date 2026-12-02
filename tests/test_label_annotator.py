@@ -1115,6 +1115,32 @@ def test_display_defaults_and_outline_traits():
     assert LabelAnnotator(np.zeros((8, 8), np.float32), display="outlined", outline_px=3).outline_px == 3
 
 
+def test_show_labels_trait_defaults_on_and_is_display_only():
+    """``show_labels`` defaults True, is a synced constructor kwarg and does not touch the labels.
+
+    Strategy: construct with defaults and with ``show_labels=False``; paint
+    via the Python API while hidden; pass a non-bool; check the JS binds the
+    trait, the box and key ``v``.
+    Expected outcome: True by default, False kept from the kwarg; the label
+    edit and the counts go through unchanged (the flag is display only);
+    a non-bool raises ``TraitError``; the JS names the trait and the key.
+    """
+    img = np.zeros((2, 8, 8), np.float32)
+    assert LabelAnnotator(img, axes="ZYX").show_labels is True
+    w = LabelAnnotator(img, axes="ZYX", show_labels=False)
+    assert w.show_labels is False
+    assert "show_labels" in w.trait_names(sync=True)
+    lab = np.zeros((2, 8, 8), np.uint32)
+    lab[0, 2:4, 2:4] = 3
+    w.set_labels(lab)
+    np.testing.assert_array_equal(w.labels, lab)
+    assert w.counts()["n_cells"] == 1
+    with pytest.raises(Exception, match="show_labels"):
+        LabelAnnotator(img, axes="ZYX", show_labels="no")
+    js = LabelAnnotator._esm
+    assert 'mkToggle("show_labels"' in js and 'k === "v"' in js and "change:show_labels" in js
+
+
 def test_multiple_stacks_keep_separate_labels_and_state(tmp_path):
     """A list of stacks keeps labels, z and geometry per stack, and saves every stack.
 

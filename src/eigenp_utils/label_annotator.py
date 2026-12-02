@@ -431,6 +431,15 @@ class LabelAnnotator(anywidget.AnyWidget):
     outline_px, outline_border_px : int
         Widths in pixels of the coloured outline (default 2) and of the black
         border band around it (default 1) in the outlined display.
+    show_labels : bool, optional, keyword only
+        Show the labels layer (default True). False hides the labels, the
+        background hatching and the z±1 outlines, so the image can be inspected
+        unobstructed (the ``opacity`` slider at 0 still draws background and,
+        in the outlined display, black borders). Toolbar box ``labels`` or key
+        ``v``. While hidden, pointer edits on the image (brush, eraser, fill,
+        background, delete, merge, split) are refused with a status message;
+        the picker, undo and ``clear slice`` still work. Display only: the
+        label data and the Python API are unaffected.
     background : bool
         Instance mode only: reserve ``BACKGROUND_ID`` (65535) for annotated
         background and add a ``background`` brush (key ``g``) that paints it
@@ -441,7 +450,7 @@ class LabelAnnotator(anywidget.AnyWidget):
         is an ordinary id and nothing changes. ``mode`` and ``background``
         cannot be changed after construction (``TraitError``).
     **kwargs
-        Any other trait, e.g. ``opacity`` (0..1), ``display``,
+        Any other trait, e.g. ``opacity`` (0..1), ``display``, ``show_labels``,
         ``outline_px``, ``tool`` (one of the toolbar's tools),
         ``active_label``, ``channel_visible`` (bool or list of bools),
         ``class_colors`` / ``instance_palette`` (lists of colours),
@@ -487,7 +496,7 @@ class LabelAnnotator(anywidget.AnyWidget):
     (e.g. mask out 0); Cellpose itself does not interpret -1.
 
     Keyboard (only while the image viewport has focus: click it first): o
-    toggle filled/outlined display, b/e/f/p brush/eraser/fill/picker, g
+    toggle filled/outlined display, v show/hide the labels, b/e/f/p brush/eraser/fill/picker, g
     background brush (``background=True``), x delete mask (shift+click: all
     slices), m/s merge/split track, n new id, [ / ] brush radius,
     ArrowUp/ArrowDown or Alt+ArrowRight/Alt+ArrowLeft z+1/z-1,
@@ -568,6 +577,10 @@ class LabelAnnotator(anywidget.AnyWidget):
     # legacy: thin 1-px outlines in the filled style; kept for old code (prefer ``display``)
     outline_only = traitlets.Bool(False).tag(sync=True)
     show_adjacent = traitlets.Bool(False).tag(sync=True)
+    # labels layer visibility (toolbar "labels" box, key v): False hides the
+    # labels and the z±1 outlines (background hatching too, which the opacity
+    # slider cannot hide) and the browser refuses edits on the image until shown
+    show_labels = traitlets.Bool(True).tag(sync=True)
 
     # labelling
     mode = traitlets.Unicode("instance").tag(sync=True)
