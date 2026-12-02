@@ -2139,3 +2139,200 @@ def test_samples_display_range_uses_sample_pixels_and_input_validation():
         LabelAnnotator(samples=[a, b], sample_names=["x"])
     with pytest.raises(ValueError, match="samples mode"):
         _ = LabelAnnotator(a).sample_labels
+
+
+# ------------------------------------------------- one STCZYX axes vocabulary (2026-12)
+def _logical(nz=1, ragged=False):
+    """Two S entries, 2 channels: [(C, Z, Y, X)] with labels [(Z, Y, X)]; entry 1 is (4, 5) in Y/X when ragged."""
+    rng = np.random.default_rng(11)
+    shapes = [(6, 7), (4, 5) if ragged else (6, 7)]
+    imgs = [rng.random((2, nz, *yx)).astype(np.float32) for yx in shapes]
+    labs = []
+    for k, (y, x) in enumerate(shapes):
+        lab = np.zeros((nz, y, x), np.uint32)
+        lab[:, 1:3, 1:3] = k + 1
+        labs.append(lab)
+    return imgs, labs
+
+
+def _signature(w):
+    """What the widget shows and returns: geometry, regions, labels per entry, every displayed slice."""
+    out = [tuple(w.shape_zyx), [list(r) for r in w.sample_regions], len(w.stack_names)]
+    out.append([lab.tolist() for lab in (w.sample_labels if w.sample_regions else w.stack_labels)])
+    for k in range(max(1, len(w.stack_names))):
+        if w.stack_names:
+            w.stack = k
+        for z in range(w.shape_zyx[0]):
+            w.z = z
+            out.append((k, z, bytes(w.image_to_js), decode_label_slice(w.labels_to_js)[1].tobytes()))
+    return out
+
+
+def _as(arr, src: str, dst: str):
+    """``arr`` with axes ``src`` reordered to ``dst`` (same letters)."""
+    return np.transpose(arr, [src.index(a) for a in dst])
+
+
+@pytest.mark.parametrize("nz", [1, 3])
+@pytest.mark.parametrize("layout", ["array SCZYX", "array CSZYX", "array ZYXSC", "list S of CZYX", "list S of ZYXC",
+                                    "nested S, C of ZYX", "list C of SZYX", "nested C, S of ZYX"])
+def test_axes_layouts_give_the_same_widget(layout, nz):
+    """The same S, C, Z, Y, X data passed in any layout gives the same widget (one axes vocabulary).
+
+    Strategy: two S entries of 2 channels (Z = 1: samples; Z = 3: stacks)
+    and their labels. Pass them as one array in several letter orders, as a
+    list over S, as nested lists (S then C, C then S) and as a list over C,
+    each with the ``axes`` string of the full data; labels as a list over S.
+    Compare with the reference built from the older forms (``samples=`` /
+    list of stacks with per-item ``axes``).
+    Expected outcome: geometry, samples regions / stacks, per-entry labels,
+    and every displayed image and label slice are identical; Z = 1 gives
+    samples mode, Z = 3 stacks mode.
+    """
+    imgs, labs = _logical(nz)
+    if nz == 1:
+        ref = LabelAnnotator(samples=imgs, axes="CZYX", labels=[lab[0] for lab in labs])
+    else:
+        ref = LabelAnnotator(imgs, axes="CZYX", labels=labs)
+    full = np.stack(imgs)  # S, C, Z, Y, X
+    kind, how = layout.split(" ", 1)
+    if kind == "array":
+        data, axes = _as(full, "SCZYX", how), how
+    elif layout == "list S of CZYX":
+        data, axes = list(imgs), "SCZYX"
+    elif layout == "list S of ZYXC":
+        data, axes = [_as(a, "CZYX", "ZYXC") for a in imgs], "SZYXC"
+    elif layout == "nested S, C of ZYX":
+        data, axes = [list(a) for a in imgs], "SCZYX"
+    elif layout == "list C of SZYX":
+        data, axes = list(np.moveaxis(full, 1, 0)), "CSZYX"
+    else:  # nested C, S of ZYX
+        data, axes = [[full[s, c] for s in range(2)] for c in range(2)], "CSZYX"
+    w = LabelAnnotator(data, axes=axes, labels=list(labs) if nz > 1 else [lab[0] for lab in labs])
+    assert bool(w.sample_regions) == (nz == 1) and len(w.stack_names) == (0 if nz == 1 else 2)
+    assert _signature(w) == _signature(ref)
+
+
+@pytest.mark.parametrize("axes, order", [("YX", "YX"), ("CYX", "CYX"), ("ZYX", "ZYX"), ("CZYX", "CZYX"),
+                                         ("YXC", "YXC"), ("XYZC", "XYZC"), ("TCZYX", "TCZYX")])
+def test_axes_without_s_match_the_canonical_input(axes, order):
+    """Without S the widget shows one image; any letter order (and a size-1 T) gives the canonical result.
+
+    Strategy: one (C=2, Z=3, Y, X) image cut to the letters of ``axes`` and
+    reordered; compare with the same data passed as canonical CZYX letters.
+    Expected outcome: identical shape, displayed slices and labels; ``labels``
+    keep the canonical (Z)YX order.
+    """
+    rng = np.random.default_rng(12)
+    full = rng.random((2, 3, 6, 7)).astype(np.float32)  # C, Z, Y, X
+    canon = "".join(a for a in "CZYX" if a in axes)
+    ref_arr = full[tuple(slice(None) if a in axes else 0 for a in "CZYX")]
+    data = _as(ref_arr, canon, order.replace("T", ""))
+    if "T" in axes:
+        data = data[np.newaxis]
+    lab = np.zeros((3, 6, 7) if "Z" in axes else (6, 7), np.uint32)
+    lab[..., 1:3, 2:4] = 4
+    w = LabelAnnotator(data, axes=axes, labels=lab)
+    ref = LabelAnnotator(ref_arr, axes=canon, labels=lab)
+    assert _signature(w) == _signature(ref)
+    np.testing.assert_array_equal(w.labels, lab)
+
+
+def test_axes_ragged_samples_and_dataarray_stczyx():
+    """Ragged Y/X across S entries; a DataArray's dims are its axes.
+
+    Strategy: (a) two samples of (6, 7) and (4, 5) as a list with
+    ``axes="SCYX"`` and as nested lists (S, C); (b) the same homogeneous data
+    as an STCZYX DataArray (T = 1, S = 2), with and without a matching
+    ``axes``; (c) Z = 3 in the DataArray.
+    Expected outcome: (a) samples mode with the padded regions, identical in
+    both layouts; (b) samples mode equal to the list form, channel names from
+    the C coordinate (also for a single channel); (c) stacks mode with the
+    stack selector.
+    """
+    imgs, labs = _logical(1, ragged=True)
+    cyx = [a[:, 0] for a in imgs]
+    w = LabelAnnotator(cyx, axes="SCYX", labels=[lab[0] for lab in labs], sample_names=["a", "b"])
+    assert w.sample_regions == [[0, 6, 0, 7], [1, 5, 1, 6]] and w.sample_names == ["a", "b"]
+    w2 = LabelAnnotator([list(a) for a in cyx], axes="SCYX", labels=[lab[0] for lab in labs])
+    assert _signature(w2) == _signature(w)
+    np.testing.assert_array_equal(w.sample_labels[1], labs[1][0])
+
+    xr = pytest.importorskip("xarray")
+    from eigenp_utils.image_io import array_to_stczyx_xarray
+
+    imgs, labs = _logical(1)
+    arr = np.stack(imgs)[:, np.newaxis]  # S, T, C, Z, Y, X
+    da = array_to_stczyx_xarray(arr, input_axes="STCZYX")
+    da = da.assign_coords(C=["mem", "dna"])
+    ref = LabelAnnotator([a[:, 0] for a in imgs], axes="SCYX", labels=[lab[0] for lab in labs])
+    for ax in (None, "STCZYX", "SCZYX"):
+        wd = LabelAnnotator(da, axes=ax, labels=[lab[0] for lab in labs])
+        assert wd.channel_names == ["mem", "dna"]
+        assert _signature(wd) == _signature(ref)
+    imgs3, labs3 = _logical(3)
+    da3 = array_to_stczyx_xarray(np.stack(imgs3)[:, np.newaxis], input_axes="STCZYX")
+    w3 = LabelAnnotator(da3, labels=labs3, stack_names=["p", "q"])
+    assert w3.stack_names == ["p", "q"] and w3.shape_zyx == [3, 6, 7] and not w3.sample_regions
+    # a single channel keeps its name from the C coordinate
+    da1 = array_to_stczyx_xarray(np.stack(imgs)[:, np.newaxis, :1], input_axes="STCZYX").assign_coords(C=["mem"])
+    w1 = LabelAnnotator(da1)
+    assert w1.channel_names == ["mem"] and len(w1.sample_regions) == 2
+
+
+@pytest.mark.parametrize("data, axes, match", [
+    (lambda a: [a, a], "SZCYX", r"image\[0\]: shape \(2, 6, 7\) has 3 dims, expected 4"),
+    (lambda a: [a, a[:1]], "SCYX", "same channels"),
+    (lambda a: [[a[0], a[0, :5]]], "SCYX", r"image\[0\]: the C items have different shapes"),
+    (lambda a: [a[0], a[0, :5]], "CYX", "the C items have different shapes"),
+    (lambda a: [[a[0], a[0]], [a[0]]], "CSYX", "different lengths"),
+    (lambda a: [[a[0]], a], "SCYX", "different depths"),
+    (lambda a: a[np.newaxis, np.newaxis].repeat(2, 1), "STCYX", "dimension 'T' has size 2"),
+    (lambda a: a, "CYXY", "at most once"),
+    (lambda a: a, "CQX", "at most once"),
+    (lambda a: a[0, 0], "SX", "at most once"),
+    (lambda a: [[a]], "SYX", "fewer than Y, X"),
+    (lambda a: a, None, "pass axes"),
+])
+def test_axes_mismatches_raise_with_the_item_path(data, axes, match):
+    """Inputs that do not match the ``axes`` letters raise ``ValueError`` naming the item and the expected letters.
+
+    Strategy: a (2, 6, 7) CYX array assembled into wrong layouts: a leaf with
+    too few dims, different channel counts across samples, ragged channels
+    inside a sample, ragged items of a non-S list, S lists of different
+    lengths, mixed nesting depths, T > 1, repeated / unknown / missing
+    letters, lists nested deeper than the letters allow, a 3D array without
+    axes.
+    Expected outcome: ``ValueError`` with a message naming the problem (and
+    the item path such as ``image[0]`` where there is one).
+    """
+    a = np.zeros((2, 6, 7), np.float32)
+    with pytest.raises(ValueError, match=match):
+        LabelAnnotator(data(a), axes=axes)
+
+
+def test_axes_dataarray_must_match_and_names_and_labels_as_array():
+    """A given ``axes`` must name a DataArray's dims; S entries take either name list; labels may be an S array.
+
+    Strategy: (a) a CYX DataArray with ``axes="ZYX"``; (b) an S array with
+    ``stack_names`` and labels as one (S, Y, X) array; (c) both name lists;
+    (d) labels of the wrong shape for a sample.
+    Expected outcome: (a) ``ValueError``; (b) samples named by
+    ``stack_names`` and the labels split along S; (c) ``TypeError``;
+    (d) ``ValueError`` naming the sample.
+    """
+    xr = pytest.importorskip("xarray")
+    da = xr.DataArray(np.zeros((2, 6, 7), np.float32), dims=("C", "Y", "X"))
+    with pytest.raises(ValueError, match="does not match the DataArray"):
+        LabelAnnotator(da, axes="ZYX")
+    LabelAnnotator(da, axes="CYX")  # matching axes are fine
+    imgs, labs = _logical(1)
+    arr = np.stack([a[:, 0] for a in imgs])  # S, C, Y, X
+    lab = np.stack([x[0] for x in labs])  # S, Y, X
+    w = LabelAnnotator(arr, axes="SCYX", labels=lab, stack_names=["u", "v"])
+    assert w.sample_names == ["u", "v"]
+    np.testing.assert_array_equal(np.stack(w.sample_labels), lab)
+    with pytest.raises(TypeError, match="not both"):
+        LabelAnnotator(arr, axes="SCYX", stack_names=["u", "v"], sample_names=["u", "v"])
+    with pytest.raises(ValueError, match="sample 1: labels shape"):
+        LabelAnnotator(arr, axes="SCYX", labels=[lab[0], lab[1, :3]])
