@@ -33,3 +33,6 @@
 .lbl-counts { color: #8c8; min-height: 16px; font-family: ui-monospace, monospace; }
 .lbl-btn[data-tool="background"].lbl-active { background: #666; border-color: #888; }
 .lbl-val { min-width: 38px; text-align: right; font: 10px/1 ui-monospace, monospace; color: #9cf; }
+/* a requested stack's slice has not arrived yet: the shown slice is stale and edits are refused */
+.lbl-annot.lbl-loading .lbl-viewport { cursor: progress; }
+.lbl-annot.lbl-loading .lbl-stage { opacity: 0.5; }

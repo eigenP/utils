@@ -1,5 +1,6 @@
 """LabelAnnotator: Python-side invariants (no browser needed; also runs in Pyodide)."""
 
+import struct
 import warnings
 
 import numpy as np
@@ -1424,6 +1425,150 @@ def test_bool_image_is_accepted_and_saved_unchanged(tmp_path):
     two = LabelAnnotator([mask, mask.copy()], axes="ZYX")
     two.stack = 1
     np.testing.assert_array_equal(np.frombuffer(bytes(two.image_to_js), np.uint8, offset=_IMG_HDR.size).reshape(6, 7), data)
+
+
+def _edit_on(shown, edit) -> bytes:
+    """A browser edit message: the header of the slice Python sent (``shown``, i.e. ``labels_to_js``), new values.
+
+    The front end echoes the header of the slice it painted on (z, shape and,
+    since R4-01, the stack and its labels version), as ``label_annotator.js``
+    ``send()`` does.
+    """
+    shown = bytes(shown)
+    body = np.ascontiguousarray(edit, dtype="<u2").tobytes()
+    return shown[: len(shown) - len(body)] + body
+
+
+def test_edit_painted_before_a_stack_switch_is_not_written_into_the_new_stack():
+    """An edit that reaches Python after a stack switch is dropped, not written into the shown stack (R4-01).
+
+    Strategy: the reported case: stack 0 has 1 z, stack 1 has 2 z and its
+    saved z is 1. The browser paints a stroke on stack 0 (applied), the user
+    clicks "next stack" and paints again on the still-shown stack-0 slice
+    before the new one arrives; Python handles the switch first, then the
+    second edit (same header: z=0, stack 0).
+    Expected outcome: stack 1 stays empty (before the fix its z0 received
+    stack 0's stroke plus the new dot), stack 0 keeps only the first stroke,
+    the status says the edit was ignored, and an edit on the new stack's
+    slice is applied at Python's z (1).
+    """
+    rng = np.random.default_rng(4)
+    a = rng.random((1, 6, 7)).astype(np.float32)
+    b = rng.random((2, 6, 7)).astype(np.float32)
+    w = LabelAnnotator([a, b], axes="ZYX", stack_names=["s0", "s1"])
+    w.stack, w.z, w.stack = 1, 1, 0  # stack 1 remembers z=1
+    shown = bytes(w.labels_to_js)
+    first = np.zeros((6, 7), np.uint16)
+    first[1:3, 1:3] = 1
+    w.labels_from_js = _edit_on(shown, first)
+    np.testing.assert_array_equal(w.stack_labels[0][0], first)
+    late = first.copy()
+    late[4, 4] = 2
+    w.stack = 1
+    assert w.z == 1
+    w.labels_from_js = _edit_on(shown, late)
+    assert not w.stack_labels[1].any(), "an edit of stack 0 was written into stack 1"
+    np.testing.assert_array_equal(w.stack_labels[0][0], first)
+    assert "ignored" in w.status and "s0" in w.status
+    dot = np.zeros((6, 7), np.uint16)
+    dot[2, 2] = 3
+    w.labels_from_js = _edit_on(w.labels_to_js, dot)
+    np.testing.assert_array_equal(w.stack_labels[1][1], dot)
+    assert not w.stack_labels[1][0].any()
+
+
+def test_edit_survives_a_round_trip_through_another_stack():
+    """A stack's edits stay valid across a switch away and back; ``set_labels`` invalidates them (R4-01).
+
+    Strategy: two 2D stacks. Keep stack 0's slice message, switch to stack 1
+    and back (e.g. PageDown pressed twice quickly, the stroke landing in
+    between), then send an edit on the kept slice; then ``set_labels`` and
+    send another edit on the same kept slice.
+    Expected outcome: the first edit is applied (stack 0's labels did not
+    change meanwhile: the tag is the stack and its labels version, not a
+    widget-wide counter); the second is ignored (it was painted on labels
+    that ``set_labels`` replaced) and the replaced labels stay.
+    """
+    a = np.zeros((6, 7), np.float32)
+    w = LabelAnnotator([a, a.copy()])
+    shown = bytes(w.labels_to_js)
+    w.stack, w.stack = 1, 0
+    edit = np.zeros((6, 7), np.uint16)
+    edit[1:3, 1:3] = 4
+    w.labels_from_js = _edit_on(shown, edit)
+    np.testing.assert_array_equal(w.labels, edit)
+    w.set_labels(np.full((6, 7), 2, np.uint32))
+    w.labels_from_js = _edit_on(shown, edit)
+    assert (w.labels == 2).all() and "ignored" in w.status
+    w.labels_from_js = _edit_on(w.labels_to_js, edit)  # painted on the new labels: applied
+    np.testing.assert_array_equal(w.labels, edit)
+
+
+def test_track_request_from_another_stack_is_refused():
+    """A delete / merge / split requested on a stack that is no longer shown does not run on the shown one (R4-01).
+
+    Strategy: two 2D stacks with id 5 in both. Switch to stack 1, then send
+    ``delete`` and ``split`` requests tagged with stack 0 (as the browser
+    tags them with the slice it clicked on); then the same delete tagged
+    with stack 1's current tag; then an untagged request (Python API, old
+    front ends).
+    Expected outcome: the stale requests change nothing and set a status
+    saying so; the current-tag request deletes the mask; untagged requests
+    still run.
+    """
+    lab = np.zeros((6, 7), np.uint32)
+    lab[1:3, 1:3] = 5
+    a = np.zeros((6, 7), np.float32)
+    w = LabelAnnotator([a, a.copy()], labels=[lab, lab.copy()])
+    w.stack = 1
+    w.track_request = {"op": "delete", "id": 5, "z": 0, "stack": 0, "epoch": 0, "n": 1}
+    assert (w.labels == 5).sum() == 4 and "ignored" in w.status
+    w.track_request = {"op": "split", "id": 5, "z": 0, "stack": 0, "epoch": 0, "n": 2}
+    assert (w.labels == 5).sum() == 4 and w.track_undo_ids == []
+    w.track_request = {"op": "delete", "id": 5, "z": 0, "stack": 1, "epoch": 0, "n": 3}
+    assert not w.labels.any()
+    w.set_labels(lab)
+    w.track_request = {"op": "delete", "id": 5, "z": 0, "stack": 1, "epoch": 0, "n": 4}  # predates set_labels
+    assert (w.labels == 5).sum() == 4
+    w.track_request = {"op": "delete", "id": 5, "z": 0, "n": 5}
+    assert not w.labels.any()
+
+
+def test_label_wire_tag_roundtrip_and_untagged_messages():
+    """Label messages carry an optional (stack, labels version) tag after the (z, Y, X) header (R4-01).
+
+    Strategy: encode a slice with and without a tag; decode both with
+    ``decode_label_slice``; pass only one of ``stack`` / ``epoch``; read the
+    tag of the shown slice of a widget before and after ``set_labels`` and a
+    stack switch.
+    Expected outcome: both decode to the same (z, labels) (the tag adds 8
+    bytes); a half tag raises ``ValueError``; ``labels_to_js`` is tagged with
+    the shown stack and its labels version (bumped by ``set_labels`` of that
+    stack only); the z±1 slices stay untagged.
+    """
+    lab = np.arange(12, dtype=np.uint16).reshape(3, 4)
+    plain, tagged = encode_label_slice(lab, 2), encode_label_slice(lab, 2, stack=1, epoch=7)
+    assert len(tagged) == len(plain) + 8
+    for buf in (plain, tagged):
+        z, back = decode_label_slice(buf)
+        assert z == 2
+        np.testing.assert_array_equal(back, lab)
+    with pytest.raises(ValueError):
+        encode_label_slice(lab, 0, stack=1)
+    a = np.zeros((3, 6, 7), np.float32)
+    w = LabelAnnotator([a, a.copy()], axes="ZYX", show_adjacent=True)
+
+    def tag(buf):
+        return struct.unpack_from("<2I", bytes(buf), _LBL_HDR.size)
+
+    assert tag(w.labels_to_js) == (0, 0)
+    w.set_labels(np.zeros((3, 6, 7), np.uint32))
+    assert tag(w.labels_to_js) == (0, 1)
+    w.stack = 1
+    assert tag(w.labels_to_js) == (1, 0)
+    w.stack = 0
+    assert tag(w.labels_to_js) == (0, 1)
+    assert len(bytes(w.labels_prev_to_js)) == _LBL_HDR.size + 6 * 7 * 2
 
 
 def test_rendered_view_resync_resends_stale_slice_only():

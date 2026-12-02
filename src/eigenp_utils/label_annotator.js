@@ -1,7 +1,12 @@
 // eigenp_utils LabelAnnotator front end (anywidget ESM).
 // Wire format (little-endian):
 //   image : uint32[4] (z, C, Y, X) + C*Y*X uint8
-//   labels: uint32[3] (z, Y, X)    + Y*X uint16 (also labels_prev/next_to_js: slices z-1 / z+1)
+//   labels: uint32[3] (z, Y, X) [+ uint32[2] (stack, labels version) tag] + Y*X uint16
+//           (also labels_prev/next_to_js: slices z-1 / z+1, untagged)
+// The shown slice (labels_to_js) is tagged; every edit echoes the tag of the
+// slice it was painted on (labels_from_js, track_request stack / epoch), and
+// Python ignores edits whose tag is not the shown stack's (R4-01). Edits are
+// also refused here from a stack request until the new stack's slice arrives.
 // All compositing, painting and per-slice undo happen here; edited slice labels
 // are sent back to Python after every stroke. Whole-track operations (merge /
 // split an id across z, delete a whole mask) run in Python on the full volume (track_request); the
@@ -40,16 +45,23 @@ function decodeLabels(v) {
   const b = asBytes(v);
   if (!b || b.byteLength < 12) return null;
   const copy = b.slice();
-  const h = new Uint32Array(copy.buffer, 0, 3);
-  const [z, y, x] = h;
-  // header is 12 bytes, uint16 body needs 2-byte alignment: 12 is fine
-  return { z, y, x, data: new Uint16Array(copy.buffer, 12, y * x) };
+  const [z, y, x] = new Uint32Array(copy.buffer, 0, 3);
+  // tagged when 8 bytes longer than (z, Y, X) + body; headers are 12 or 20
+  // bytes, both fine for the uint16 body's 2-byte alignment
+  const tagged = copy.byteLength === 20 + 2 * y * x;
+  const [stack, epoch] = tagged ? new Uint32Array(copy.buffer, 12, 2) : [null, null];
+  return { z, y, x, stack, epoch, data: new Uint16Array(copy.buffer, tagged ? 20 : 12, y * x) };
 }
 
-function encodeLabels(z, y, x, data) {
-  const buf = new ArrayBuffer(12 + 2 * y * x);
+// lb: {z, y, x, stack, epoch, data}; the tag is written when the slice had one
+function encodeLabels(lb) {
+  const { z, y, x, data } = lb;
+  const tagged = lb.stack !== null && lb.stack !== undefined;
+  const off = tagged ? 20 : 12;
+  const buf = new ArrayBuffer(off + 2 * y * x);
   new Uint32Array(buf, 0, 3).set([z, y, x]);
-  new Uint16Array(buf, 12, y * x).set(data);
+  if (tagged) new Uint32Array(buf, 12, 2).set([lb.stack, lb.epoch]);
+  new Uint16Array(buf, off, y * x).set(data);
   return new DataView(buf);
 }
 
@@ -666,9 +678,25 @@ function render({ model, el: root }) {
     return [x0, y0, x1, y1];
   }
 
+  // A stack was requested (toolbar, PageUp / PageDown, selector, or Python)
+  // but its slice has not arrived: the shown slice belongs to another stack,
+  // so edits on it are refused (R4-01). Untagged slices cannot tell.
+  const loading = () => !!state.lab && state.lab.stack !== null && state.lab.stack !== (model.get("stack") ?? 0);
+  function loadingMsg() {
+    const k = model.get("stack") ?? 0;
+    const name = (model.get("stack_names") || [])[k] ?? `stack ${k}`;
+    return `loading ${name}: edits paused until its slice arrives`;
+  }
+  function syncLoading() {
+    const on = loading();
+    if (on === root.classList.contains("lbl-loading")) return;
+    root.classList.toggle("lbl-loading", on);
+    setStatus(on ? loadingMsg() : `${(model.get("stack_names") || [])[model.get("stack") ?? 0] ?? "stack"} loaded`);
+  }
+
   function send() {
     const lb = state.lab;
-    state.lastSent = encodeLabels(lb.z, lb.y, lb.x, lb.data);
+    state.lastSent = encodeLabels(lb);
     model.set("labels_from_js", state.lastSent);
     model.save_changes();
   }
@@ -682,6 +710,7 @@ function render({ model, el: root }) {
     if (!v || v === state.lastSent || !state.lab) return;
     const lb = decodeLabels(v);
     if (!lb || lb.z !== state.lab.z || lb.x !== state.lab.x || lb.y !== state.lab.y) return;
+    if (lb.stack !== state.lab.stack || lb.epoch !== state.lab.epoch) return; // another stack / labels version
     const d = state.lab.data, s = state.painting ? state.stroke : null;
     for (let p = 0; p < d.length; p++) if (!s || !s[p]) d[p] = lb.data[p];
     drawLabels();
@@ -705,7 +734,10 @@ function render({ model, el: root }) {
     // repeat an identical dict (which the host would not deliver as a change)
     const n = Math.max(state.trackN || 0, (model.get("track_request") || {}).n || 0) + 1;
     state.trackN = n;
-    model.set("track_request", { ...req, n });
+    // the tag of the shown slice: Python refuses a request made on another stack
+    const lb = state.lab;
+    const tag = lb && lb.stack !== null ? { stack: lb.stack, epoch: lb.epoch } : {};
+    model.set("track_request", { ...req, ...tag, n });
     model.save_changes();
   }
 
@@ -762,6 +794,7 @@ function render({ model, el: root }) {
 
   function clearSlice() {
     if (!state.lab) return;
+    if (loading()) { setStatus(loadingMsg()); return; }
     const entry = pushUndo();
     state.lab.data.fill(0);
     compactUndo(entry);
@@ -782,6 +815,8 @@ function render({ model, el: root }) {
     if (ev.button !== 0) return;
     const [x, y] = toPixel(ev);
     if (x < 0 || y < 0 || x >= state.lab.x || y >= state.lab.y) return;
+    // the shown slice is the previous stack's: every tool (the picker too) would act on it
+    if (loading()) { setStatus(loadingMsg()); return; }
     const t = model.get("tool");
     if (t === "picker") {
       const id = state.lab.data[y * state.lab.x + x];
@@ -850,12 +885,14 @@ function render({ model, el: root }) {
     drawCursor();
     const inside = x >= 0 && y >= 0 && x < state.lab.x && y < state.lab.y;
     // the readout replaces any refusal message: it says itself that the labels are hidden
-    if (inside) setStatus(`z=${state.lab.z} y=${y} x=${x} label=${state.lab.data[y * state.lab.x + x]}` +
+    if (loading()) setStatus(loadingMsg());
+    else if (inside) setStatus(`z=${state.lab.z} y=${y} x=${x} label=${state.lab.data[y * state.lab.x + x]}` +
       (labelsShown() ? "" : " | labels hidden (v): edits refused"));
   });
   const endStroke = () => {
     if (state.panning) { state.panning = false; return; }
     if (!state.painting) return;
+    if (loading()) { cancelStroke("the stack changed"); return; }
     state.painting = false;
     // only the cell brush closes and fills strokes; background strokes stay open scribbles
     if (model.get("tool") === "brush" && model.get("auto_fill")) fillEnclosed();
@@ -1005,6 +1042,7 @@ function render({ model, el: root }) {
     state.lab = lb;
     drawLabels();
     drawAdjacent();
+    syncLoading();
   }
   function onAdjacent() {
     state.prev = decodeLabels(model.get("labels_prev_to_js"));
@@ -1034,6 +1072,9 @@ function render({ model, el: root }) {
       for (const k of Object.keys(pendingRange)) delete pendingRange[k];
       if (rangeTimer !== null) { clearTimeout(rangeTimer); rangeTimer = null; }
       refreshChannels();
+      // edits wait for the new stack's slice (R4-01); a stroke in progress belonged to the old one
+      if (loading()) cancelStroke("the stack changed");
+      syncLoading();
     }],
     ["change:labels_from_js", onForeignLabels],
     ["change:tool change:active_label change:brush_radius change:auto_fill change:auto_increment change:overwrite change:z change:stack change:stack_names change:shape_zyx change:class_names change:status change:active_label_extent change:counts_text", () => { syncControls(); drawCursor(); }],
