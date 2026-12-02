@@ -51,6 +51,11 @@ Design
   the browser through ``track_request``; they keep their own undo stack
   (``track_undo_ids`` mirrors it so the browser's undo can route to it).
   Deleting a whole mask (``delete_id``) is a track operation too.
+- Samples mode (``samples=``): unrelated 2D samples of different sizes on one
+  z slider. They are centred in one common (Y, X) and stacked along Z; each
+  slice's valid region is ``sample_regions[z] = [y0, y1, x0, x1]``. Padding
+  is drawn hatched, the browser clips edits to the region, and Python zeroes
+  any label value outside it (``sample_labels`` cuts each sample back out).
 - Annotated background (``background=True``, instance mode): the reserved id
   ``BACKGROUND_ID`` (65535, the largest wire id) marks pixels annotated as
   "not a cell", so a label volume has three states: 0 unannotated, 65535
@@ -183,16 +188,19 @@ def _parse_pixel_sizes(ps, has_z: bool = True) -> dict:
     return {"Z": values[0], "Y": values[1], "X": values[2], "unit": unit}
 
 
-def _channel_ranges(czyx: np.ndarray, percentiles, vmin, vmax):
+def _channel_ranges(czyx: np.ndarray, percentiles, vmin, vmax, values=None):
     """Per channel: the automatic range, the start range and the slider range.
 
     Returns ``(auto, vmin, vmax, data_range)``: ``auto`` the default display
     limits (data units), ``vmin``/``vmax`` the given values (None entries take
     ``auto``), and ``data_range`` ``[lo, hi, step, auto_lo, auto_hi]`` for the
     browser's sliders (the finite data extent, widened to hold the range).
+    ``values`` (one array per channel) replaces ``czyx[i]`` for the statistics,
+    e.g. the samples' own pixels without the padding.
     """
     c = czyx.shape[0]
-    auto = [_display_limits(czyx[i], percentiles) for i in range(c)]
+    src = czyx if values is None else values
+    auto = [_display_limits(src[i], percentiles) for i in range(c)]
     lo_in, hi_in = per_channel(vmin, c, "vmin"), per_channel(vmax, c, "vmax")
     vmin_out, vmax_out, ranges = [], [], []
     integer = czyx.dtype.kind in "iub"
@@ -202,7 +210,7 @@ def _channel_ranges(czyx: np.ndarray, percentiles, vmin, vmax):
         hi = a_hi if hi_in[i] is None else _finite(hi_in[i], "vmax")
         if hi <= lo:
             raise ValueError(f"channel {i}: vmax ({hi}) must exceed vmin ({lo})")
-        _, mn, mx = _sample_and_extremes(czyx[i], n=1)
+        _, mn, mx = _sample_and_extremes(src[i], n=1)
         vmin_out.append(lo)
         vmax_out.append(hi)
         ranges.append(_slider_range(mn, mx, lo, hi, a_lo, a_hi, integer))
@@ -324,6 +332,82 @@ def _coerce_label_values(lab: np.ndarray, background: bool) -> np.ndarray:
     return lab.astype(_STORE, copy=True)
 
 
+def _pack_samples(samples, axes, colors, names, pixel_sizes):
+    """Centre 2D samples of different sizes in one ``(C, N, Y, X)`` array (samples mode).
+
+    Each sample goes through :func:`_unpack` (arrays or DataArrays; names,
+    colours and pixel sizes from the first unless given) and must be 2D
+    (``(C, y, x)`` or ``(y, x)``, same C). Padding is 0. Returns
+    ``(cnyx, regions, colors, names, pixel_sizes, input axes, values)``:
+    ``regions[i] = [y0, y1, x0, x1]`` where sample i sits, ``values`` per
+    channel the samples' pixels (no padding) for the display range.
+    """
+    if isinstance(samples, (str, bytes)) or not isinstance(samples, (Sequence, np.ndarray)) or len(samples) == 0:
+        raise ValueError("samples must be a non-empty list of 2D samples ((C, y, x) or (y, x) arrays)")
+    cyx, ps0, axes0 = [], None, None
+    for k, im in enumerate(samples):
+        czyx, in_axes, colors, names, ps = _unpack(im, axes, colors, names, pixel_sizes)
+        if czyx.shape[1] != 1:
+            raise ValueError(f"sample {k}: samples are 2D, got {czyx.shape[1]} z-slices (use a list of stacks for 3D)")
+        if k == 0:
+            ps0, axes0 = ps, in_axes
+        elif czyx.shape[0] != cyx[0].shape[0]:
+            raise ValueError(f"all samples need the same channels: {cyx[0].shape[0]} vs {czyx.shape[0]} (sample {k})")
+        cyx.append(czyx[:, 0])
+    c, n = cyx[0].shape[0], len(cyx)
+    ny, nx = max(a.shape[1] for a in cyx), max(a.shape[2] for a in cyx)
+    out = np.zeros((c, n, ny, nx), dtype=np.result_type(*[a.dtype for a in cyx]))
+    regions = []
+    for i, a in enumerate(cyx):
+        y0, x0 = (ny - a.shape[1]) // 2, (nx - a.shape[2]) // 2
+        out[:, i, y0:y0 + a.shape[1], x0:x0 + a.shape[2]] = a
+        regions.append([y0, y0 + a.shape[1], x0, x0 + a.shape[2]])
+    values = [np.concatenate([a[i].ravel() for a in cyx]) for i in range(c)]
+    return out, regions, colors, names, ps0, axes0, values
+
+
+def _shift_colliding_ids(labs: list, instance: bool, background: bool, top: int) -> tuple[list, bool]:
+    """Make instance ids unique across samples (samples mode).
+
+    ``labs``: one uint16 ``(y, x)`` array (or None) per sample. If any cell id
+    occurs in two samples, every sample's cell ids are shifted by the largest
+    id of the samples before it (0 and, with ``background``, ``BACKGROUND_ID``
+    are kept); ids already unique are left alone. Returns ``(labs, shifted)``.
+    Semantic class ids are never shifted.
+    """
+    if not instance:
+        return labs, False
+
+    def cells(a):
+        u = np.unique(a)
+        u = u[u != 0]
+        return u[u != BACKGROUND_ID] if background else u
+
+    seen, clash = set(), False
+    for a in labs:
+        if a is None:
+            continue
+        ids = set(cells(a).tolist())
+        clash |= bool(ids & seen)
+        seen |= ids
+    if not clash:
+        return labs, False
+    out, offset = [], 0
+    for k, a in enumerate(labs):
+        if a is None:
+            out.append(None)
+            continue
+        cell = (a != 0) & ((a != BACKGROUND_ID) if background else True)
+        b = a.astype(np.int64)
+        b[cell] += offset
+        if b[cell].size and b[cell].max() > top:
+            raise ValueError(f"sample {k}: shifting ids to keep them unique across samples exceeds id {top}; "
+                             "relabel the samples first")
+        offset = max(offset, int(b[cell].max()) if b[cell].size else 0)
+        out.append(b.astype(_STORE))
+    return out, True
+
+
 def encode_image_slice(slice_cyx_u8: np.ndarray, z: int) -> bytes:
     c, y, x = slice_cyx_u8.shape
     return _IMG_HDR.pack(z, c, y, x) + np.ascontiguousarray(slice_cyx_u8, dtype=np.uint8).tobytes()
@@ -390,6 +474,26 @@ class LabelAnnotator(anywidget.AnyWidget):
         every stack. After a stack is requested, edits on the image are refused
         (status "loading ...", dimmed image) until its slice has arrived, and
         Python ignores any edit made on another stack's slice.
+    samples : list of array-like or xarray.DataArray, optional, keyword only
+        **Samples mode**, instead of ``image``: unrelated 2D samples of
+        different sizes (``(C, y_i, x_i)`` with ``axes="CYX"``, or
+        ``(y_i, x_i)``; same channels; e.g. z slices from several crops, or
+        one crop per cell) shown one at a time on the z slider (slider,
+        ArrowUp / ArrowDown). Each is centred in one common (Y, X); the
+        padding is drawn hatched, edits there are refused or clipped and
+        never stored. ``labels`` is then one ``(y_i, x_i)`` array or None per
+        sample, ``sample_names`` the names (readout "z / n: name"; the
+        ``sample_name`` trait). Read per-sample labels with
+        :attr:`sample_labels` / :meth:`sample_labels_signed`, replace one with
+        :meth:`set_sample_labels`; :meth:`save` writes each sample cut to its
+        own shape. The display range is computed over the samples' pixels
+        only. Instance ids are unique across samples: the widget keeps them
+        so (new ids continue after the largest in use, ``keep label`` takes a
+        new id when the active one belongs to another sample, merges across
+        samples are refused), and input ids that occur in more than one
+        sample are shifted (each sample by the largest id of the samples
+        before it, with a warning); unique input ids are kept. Does not
+        compose with a list of stacks (``stack``); the z±1 outlines are off.
     axes : str, optional
         Axis letters of ``image`` (e.g. ``"CYX"``, ``"ZYX"``, ``"CZYX"``);
         required for ndarrays with ndim > 2.
@@ -640,6 +744,11 @@ class LabelAnnotator(anywidget.AnyWidget):
     # several stacks (list input): index of the shown stack and the stacks' names
     stack = traitlets.Int(0).tag(sync=True)
     stack_names = traitlets.List(traitlets.Unicode()).tag(sync=True)
+    # samples mode (Python -> JS): per z [y0, y1, x0, x1] of the sample (empty otherwise),
+    # the samples' names and the shown sample's name
+    sample_regions = traitlets.List(traitlets.List(traitlets.Int())).tag(sync=True)
+    sample_names = traitlets.List(traitlets.Unicode()).tag(sync=True)
+    sample_name = traitlets.Unicode("").tag(sync=True)
     brush_radius = traitlets.Int(2).tag(sync=True)
     overwrite = traitlets.Bool(False).tag(sync=True)
     auto_fill = traitlets.Bool(True).tag(sync=True)
@@ -663,11 +772,12 @@ class LabelAnnotator(anywidget.AnyWidget):
         "shape_zyx", "image_to_js", "labels_to_js", "labels_prev_to_js", "labels_next_to_js", "labels_rev",
         "undo_epoch", "labels_from_js", "labels_resync", "data_range", "class_names", "counts_text", "status",
         "active_label_extent", "track_request", "track_undo_ids", "new_label_trigger",
+        "sample_regions", "sample_name",
     })
 
     def __init__(
         self,
-        image,
+        image=None,
         axes: str | None = None,
         labels=None,
         mode: str = "instance",
@@ -689,6 +799,8 @@ class LabelAnnotator(anywidget.AnyWidget):
         gamma=None,
         z: int | None = None,
         auto_fill: bool | None = None,
+        samples=None,
+        sample_names: list[str] | None = None,
         **kwargs,
     ):
         if mode not in ("instance", "semantic"):
@@ -718,6 +830,42 @@ class LabelAnnotator(anywidget.AnyWidget):
                    if k in kwargs}
 
         given_ps = pixel_sizes
+        regions, values, sample_ps = [], None, None
+        if samples is not None:
+            if image is not None:
+                raise TypeError("pass image or samples, not both")
+            if stack_names is not None or "stack" in kwargs or "stack" in managed:
+                raise TypeError("samples mode does not compose with a list of stacks (stack / stack_names)")
+            n = len(samples) if isinstance(samples, (Sequence, np.ndarray)) else 0
+            if sample_names is not None and len(sample_names) != n:
+                raise ValueError(f"{n} samples but {len(sample_names)} sample_names")
+            if labels is not None and (isinstance(labels, (str, bytes)) or len(labels) != n):
+                raise ValueError(f"labels for samples must be a list with one (y, x) array or None per sample ({n})")
+            image, regions, channel_colors, channel_names, ps, in_axes, values = _pack_samples(
+                samples, axes, channel_colors, channel_names, given_ps)
+            sample_ps = _parse_pixel_sizes(ps, has_z="Z" in in_axes)
+            sample_labs = []
+            for k, (lab, (y0, y1, x0, x1)) in enumerate(zip(labels if labels is not None else [None] * n, regions)):
+                if lab is None:
+                    sample_labs.append(None)
+                    continue
+                lab = np.asarray(lab)
+                if lab.shape != (y1 - y0, x1 - x0):
+                    raise ValueError(f"sample {k}: labels shape {lab.shape} does not match the sample {(y1 - y0, x1 - x0)}")
+                sample_labs.append(_coerce_label_values(lab, background))
+            top = BACKGROUND_ID - 1 if background else _MAX_WIRE_LABEL
+            sample_labs, shifted = _shift_colliding_ids(sample_labs, mode == "instance", background, top)
+            if shifted:
+                warnings.warn("samples share instance ids; each sample's ids were shifted by the largest id of the "
+                              "samples before it (ids are unique across samples)", UserWarning, stacklevel=2)
+            labels = np.zeros(image.shape[1:], dtype=_STORE)
+            for k, (lab, (y0, y1, x0, x1)) in enumerate(zip(sample_labs, regions)):
+                if lab is not None:
+                    labels[k, y0:y1, x0:x1] = lab
+            axes, given_ps = "CZYX", None
+            names_s = list(sample_names) if sample_names is not None else [f"sample {i}" for i in range(n)]
+        elif image is None:
+            raise TypeError("pass image (an array, DataArray or list of stacks) or samples")
         if isinstance(image, (list, tuple)):
             if not image:
                 raise ValueError("image: empty list of stacks")
@@ -815,17 +963,22 @@ class LabelAnnotator(anywidget.AnyWidget):
                     where = "image spatial shape" if len(stacks) == 1 else f"stack {k}: image"
                     raise ValueError(f"labels shape {np.asarray(s_lab).shape} does not match {where} {(sz, sy, sx)}")
                 sl = _coerce_label_values(sl, background)
-            auto, lo, hi, drange = _channel_ranges(s_img, percentiles, vmin, vmax)
+            auto, lo, hi, drange = _channel_ranges(s_img, percentiles, vmin, vmax, values=values)
             self._parked.append(dict(
-                image=s_img, labels=sl, limits=auto, vmin=lo, vmax=hi, data_range=drange, ps=ps,
-                hist=[None] * sz, undo=[], z=sz // 2,
+                image=s_img, labels=sl, limits=auto, vmin=lo, vmax=hi, data_range=drange,
+                ps=ps if sample_ps is None else sample_ps,
+                hist=[None] * sz, undo=[], z=0 if regions else sz // 2,
             ))
+        # samples mode: [y0, y1, x0, x1] per z (empty otherwise)
+        self._regions = [list(map(int, r)) for r in regions]
         st = self._unpark(0)
 
         super().__init__(**kwargs)
         nz, ny, nx = self._labels.shape
         with self.hold_sync():
             self.stack_names = names_in
+            self.sample_regions = self._regions
+            self.sample_names = names_s if regions else []
             self.shape_zyx = [nz, ny, nx]
             self.channel_names = names
             self.channel_colors = colors
@@ -845,6 +998,7 @@ class LabelAnnotator(anywidget.AnyWidget):
             self.background = background
             self.active_label = self._next_label() if mode == "instance" else 1
             self.z = st["z"]
+            self._update_sample_name()
             self._ready = True
             self._frozen = True  # mode / background are fixed from here on
             self._send_slice()
@@ -996,7 +1150,9 @@ class LabelAnnotator(anywidget.AnyWidget):
         nz = self._labels.shape[0]
 
         def enc(k):
-            return encode_label_slice(self._labels[k], k) if self.show_adjacent and 0 <= k < nz else b""
+            # samples mode: neighbouring slices are unrelated samples, no onion skin
+            on = self.show_adjacent and not self._regions
+            return encode_label_slice(self._labels[k], k) if on and 0 <= k < nz else b""
 
         self.labels_prev_to_js = enc(self.z - 1)
         self.labels_next_to_js = enc(self.z + 1)
@@ -1082,6 +1238,85 @@ class LabelAnnotator(anywidget.AnyWidget):
         if hasattr(self, "_image"):
             self._send_slice()
             self._update_counts()
+            self._update_sample_name()
+            if self._regions and self.mode == "instance" and getattr(self, "_ready", False):
+                # ids are unique across samples: an active id used by another sample is not reused
+                a = int(self.active_label)
+                if a and any(k != self.z for k in self.label_extent(a)):
+                    self.active_label = self._next_label()
+
+    # ------------------------------------------------------------ samples mode
+    def _update_sample_name(self) -> None:
+        names = self.sample_names
+        self.sample_name = names[self.z] if self._regions and self.z < len(names) else ""
+
+    def _pad_mask(self, z: int) -> np.ndarray | None:
+        """``(Y, X)`` bool, True in slice ``z``'s padding (samples mode); None otherwise."""
+        if not self._regions:
+            return None
+        y0, y1, x0, x1 = self._regions[z]
+        pad = np.ones(self._labels.shape[1:], dtype=bool)
+        pad[y0:y1, x0:x1] = False
+        return pad
+
+    def _clip_padding(self, vol: np.ndarray) -> int:
+        """Zero ``vol`` ((Z, Y, X) labels) outside the samples' regions, in place; returns the pixels cleared."""
+        n = 0
+        for z in range(vol.shape[0]) if self._regions else ():
+            pad = self._pad_mask(z)
+            n += int(np.count_nonzero(vol[z][pad]))
+            vol[z][pad] = 0
+        return n
+
+    def _need_samples(self, what: str) -> None:
+        if not self._regions:
+            raise ValueError(f"{what} is for samples mode (LabelAnnotator(samples=[...]))")
+
+    @property
+    def sample_labels(self) -> list[np.ndarray]:
+        """Labels of every sample cut to its own ``(y_i, x_i)`` shape (copies, ``uint32``; samples mode)."""
+        self._need_samples("sample_labels")
+        return [self._labels[k, y0:y1, x0:x1].astype(np.uint32) for k, (y0, y1, x0, x1) in enumerate(self._regions)]
+
+    def sample_labels_signed(self) -> list[np.ndarray]:
+        """:attr:`sample_labels` as ``int32`` with ``BACKGROUND_ID`` -> -1 (signed convention, see :meth:`labels_signed`)."""
+        self._need_samples("sample_labels_signed")
+        return [self._signed(self._labels[k, y0:y1, x0:x1]) for k, (y0, y1, x0, x1) in enumerate(self._regions)]
+
+    def set_sample_labels(self, i: int, labels) -> None:
+        """Replace the labels of sample ``i`` (a ``(y_i, x_i)`` array; samples mode).
+
+        Values as for :meth:`set_labels` (signed input with ``background``).
+        Instance ids that also occur in another sample are shifted above the
+        largest id of the other samples (with a warning), so ids stay unique.
+        Like :meth:`set_labels`, this clears the undo histories.
+        """
+        self._need_samples("set_sample_labels")
+        i = int(i)
+        if not 0 <= i < len(self._regions):
+            raise ValueError(f"sample {i} out of range [0, {len(self._regions) - 1}]")
+        y0, y1, x0, x1 = self._regions[i]
+        lab = np.asarray(labels)
+        if lab.shape != (y1 - y0, x1 - x0):
+            raise ValueError(f"sample {i}: labels shape {lab.shape} does not match the sample {(y1 - y0, x1 - x0)}")
+        lab = _coerce_label_values(lab, self.background)
+        vol = self._labels.copy()
+        vol[i] = 0
+        if self.mode == "instance":
+            others = np.unique(vol)
+            others = others[(others != 0) & ((others != BACKGROUND_ID) if self.background else True)]
+            cell = (lab != 0) & ((lab != BACKGROUND_ID) if self.background else True)
+            if np.isin(lab[cell], others).any():
+                off = int(others.max())
+                if lab[cell].size and int(lab[cell].max()) + off > self._max_cell_id():
+                    raise ValueError(f"sample {i}: shifting ids above {off} exceeds id {self._max_cell_id()}; relabel first")
+                lab = lab.astype(np.int64)
+                lab[cell] += off
+                lab = lab.astype(_STORE)
+                warnings.warn(f"sample {i}: ids also used by other samples were shifted by {off} "
+                              "(ids are unique across samples)", UserWarning, stacklevel=2)
+        vol[i, y0:y1, x0:x1] = lab
+        self.set_labels(vol)
 
     @traitlets.observe("background")
     def _on_background(self, change):
@@ -1104,11 +1339,19 @@ class LabelAnnotator(anywidget.AnyWidget):
                 self.status = f"ignored label message for z={z} with shape {lab.shape}"
                 return
             self._labels[z] = lab
+            pad = self._pad_mask(z)
+            dropped = int(np.count_nonzero(self._labels[z][pad])) if pad is not None else 0
+            if dropped:  # never stored: the browser clips edits, this is the guarantee
+                self._labels[z][pad] = 0
             self._slice_hist[z] = None
             if self.mode == "instance" and self.auto_increment:
                 self.active_label = self._next_label()
             self._update_extent()
             self._update_counts()
+            if dropped:
+                self.status = f"dropped {dropped} labelled px in the padding of {self.sample_names[z]} (outside the sample)"
+                if z == self.z:
+                    self._send_labels()  # the browser must not keep showing them
         finally:
             # traitlets (and the hosts) drop a value equal to the current one, so a
             # second identical message (e.g. "clear slice" again after set_labels or
@@ -1211,7 +1454,8 @@ class LabelAnnotator(anywidget.AnyWidget):
             an id; ``background_px``: pixels with ``BACKGROUND_ID`` (0 unless
             ``background``); ``annotated_px``: ``cell_px + background_px``
             (all nonzero pixels); ``annotated_fraction``: ``annotated_px`` /
-            pixels in the slice or volume. In semantic mode "cells" are the
+            pixels in the slice or volume (samples mode: in the samples,
+            without the padding). In semantic mode "cells" are the
             class ids.
         """
         nz = self._labels.shape[0]
@@ -1231,7 +1475,10 @@ class LabelAnnotator(anywidget.AnyWidget):
             cell_px += int(c[~bg].sum())
             ids.append(i[~bg])
         n_cells = int(np.unique(np.concatenate(ids)).size) if ids else 0
-        total = len(zs) * self._labels.shape[1] * self._labels.shape[2]
+        if self._regions:  # samples mode: the samples' own pixels, not the padding
+            total = sum((self._regions[k][1] - self._regions[k][0]) * (self._regions[k][3] - self._regions[k][2]) for k in zs)
+        else:
+            total = len(zs) * self._labels.shape[1] * self._labels.shape[2]
         annotated = cell_px + bg_px
         return {
             "n_cells": n_cells,
@@ -1341,6 +1588,11 @@ class LabelAnnotator(anywidget.AnyWidget):
         if idx.size == 0:
             self.status = f"merge refused: label {src} not present"
             return False
+        if self._regions:
+            ext_d = self.label_extent(dst)
+            if ext_d and set(ext_d) != set(self.label_extent(src)):
+                self.status = f"merge refused: labels {src} and {dst} belong to different samples"
+                return False
         both = sorted(set(self.label_extent(src)) & set(self.label_extent(dst)))
         what = f"merged label {src} into {dst} ({len(np.unique(idx // (self._labels.shape[1] * self._labels.shape[2])))} slices)"
         if both:
@@ -1488,6 +1740,7 @@ class LabelAnnotator(anywidget.AnyWidget):
         if lab.shape != self._labels.shape:
             raise ValueError(f"expected labels of shape {self._labels.shape}, got {lab.shape}")
         self._labels = _coerce_label_values(lab, self.background)
+        self._clip_padding(self._labels)  # samples mode: the padding never holds labels
         self._slice_hist = [None] * self._labels.shape[0]
         self._track_undo.clear()
         self.track_undo_ids = []
@@ -1530,6 +1783,10 @@ class LabelAnnotator(anywidget.AnyWidget):
             With several stacks, ``"all"`` saves every stack as
             ``<name>_<stack name>...``. Stack names that map to the same file
             names raise ``ValueError`` before anything is written.
+
+        Samples mode: each selected sample is written as
+        ``<name>_<sample name>_img.tif`` / ``..._masks.tif``, cut to its own
+        ``(y_i, x_i)`` (no padding); duplicate sample names raise.
 
         Warns (and returns ``[]``) when no slice is selected, e.g. nothing is
         annotated yet.
@@ -1575,13 +1832,19 @@ class LabelAnnotator(anywidget.AnyWidget):
             else:
                 zs = list(range(nz)) if slices == "all" else [zc]
             for z in zs:
-                stem = stem0 if nz == 1 else f"{stem0}_z{z:03d}"
-                targets.append((image, labels, z, ps, out / f"{stem}_img.tif", out / f"{stem}_masks.tif"))
+                reg = self._regions[z] if self._regions else None
+                if reg is not None:  # samples mode: <name>_<sample name>, cut to the sample
+                    tag = re.sub(r"[^\w.-]+", "_", self.sample_names[z]).strip("_") or f"s{z:03d}"
+                    stem = f"{stem0}_{tag}"
+                else:
+                    stem = stem0 if nz == 1 else f"{stem0}_z{z:03d}"
+                targets.append((image, labels, z, ps, reg, out / f"{stem}_img.tif", out / f"{stem}_masks.tif"))
         # check everything first so a refused save writes nothing
         paths = [p for *_, pi, pm in targets for p in (pi, pm)]
         dup = sorted(str(p) for p, n in Counter(paths).items() if n > 1)
         if dup:
-            raise ValueError(f"several stacks would write {dup}: give the stacks distinct stack_names")
+            what = "samples" if self._regions else "stacks"
+            raise ValueError(f"several {what} would write {dup}: give the {what} distinct {what[:-1]}_names")
         if not overwrite:
             clash = [str(p) for p in paths if p.exists()]
             if clash:
@@ -1590,8 +1853,10 @@ class LabelAnnotator(anywidget.AnyWidget):
             warnings.warn(f"save: no {slices} slices to write; nothing written", UserWarning, stacklevel=2)
             return []
         written = []
-        for image, labels, z, ps, pi, pm in targets:
-            img = image[:, z]
+        for image, labels, z, ps, reg, pi, pm in targets:
+            img, lab = image[:, z], labels[z]
+            if reg is not None:
+                img, lab = img[:, reg[0]:reg[1], reg[2]:reg[3]], lab[reg[0]:reg[1], reg[2]:reg[3]]
             # axes (tifffile's shaped metadata) and the Y/X calibration (resolution tags in
             # pixels per cm), so image_io.load_image reads the pair back; Cellpose ignores both
             cal = {}
@@ -1601,7 +1866,7 @@ class LabelAnnotator(anywidget.AnyWidget):
             # minisblack: 3 or 4 channels are channels, not an RGB(A) picture
             tifffile.imwrite(pi, img[0] if one else img, compression="zlib", photometric="minisblack",
                              metadata={"axes": "YX" if one else "CYX"}, **cal)
-            tifffile.imwrite(pm, self._signed(labels[z]) if signed else labels[z].astype(np.uint32),
+            tifffile.imwrite(pm, self._signed(lab) if signed else lab.astype(np.uint32),
                              compression="zlib", metadata={"axes": "YX"}, **cal)
             written += [pi, pm]
         return written

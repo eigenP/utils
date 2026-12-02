@@ -1369,3 +1369,110 @@ def test_partial_redraw_matches_a_full_redraw(page, serve, display):
     full = np.asarray(page.evaluate(read))
     assert (full.reshape(H, W, 4)[..., 3] > 0).any()
     np.testing.assert_array_equal(partial, full)
+
+
+# ------------------------------------------------- samples mode (2026-12)
+_Z_MOVE = ["z", "image_to_js", "labels_to_js", "labels_prev_to_js", "labels_next_to_js", "sample_name", "active_label"]
+
+
+def _samples_widget(**kw):
+    """Two samples on a 40x40 grid: 'big' (40x40, no padding) and 'small' (20x10 at y 10-29, x 15-24)."""
+    rng = np.random.default_rng(10)
+    big, small = rng.random((H, W)).astype(np.float32), rng.random((20, 10)).astype(np.float32)
+    w = LabelAnnotator(samples=[big, small], sample_names=["big", "small"], brush_radius=0, **kw)
+    assert w.sample_regions[1] == [10, 30, 15, 25]
+    return w
+
+
+def test_samples_padding_is_drawn_and_never_painted(page, serve):
+    """In samples mode the padding is striped, clicks there are refused and strokes / fills are clipped.
+
+    Strategy: show the 20x10 sample 'small' in its 40x40 slice. Read image
+    canvas pixels in the padding and inside; put a brush dot and a fill
+    click in the padding; draw a row across the whole slice (starting in
+    the padding); then flood-fill the empty sample (fill of 0,
+    which would flood the padding if it were not a wall).
+    Expected outcome: padding pixels have the stripe colours, sample pixels
+    do not; the brush dot labels nothing and the fill click is refused with
+    a status naming the padding; the stroke's message labels only the 10 row
+    pixels inside the sample; the fill labels the sample's rows above the
+    stroke and nothing in the padding; Python stores both unchanged; the
+    readout says "1 / 1: small" and the z±1 box is hidden.
+    """
+    w = _samples_widget(z=1)
+    w.auto_fill = False
+    _open(page, serve(w))
+    px = page.evaluate("""([pts]) => { const c = document.querySelector('canvas.lbl-img').getContext('2d');
+        return pts.map(([x, y]) => [...c.getImageData(x, y, 1, 1).data.slice(0, 3)]); }""", [[[2, 2], [5, 33], [20, 20]]])
+    stripes = ([52, 40, 64], [24, 18, 32])
+    assert px[0] in stripes and px[1] in stripes, "padding is drawn as stripes"
+    assert px[2] not in stripes, "the sample itself shows the image"
+    assert page.locator(".lbl-zrow .lbl-zlabel").inner_text() == "1 / 1: small"
+    assert page.locator("input.lbl-show_adjacent").locator("xpath=..").is_hidden()
+
+    _stroke(page, [(2, 2), (2, 2)])
+    _, lab = _last_labels(page)
+    assert not lab.any(), "a brush dot in the padding paints nothing"
+    page.locator(".lbl-viewport").focus()
+    page.keyboard.press("f")
+    page.mouse.click(*_client_xy(page, 2, 2))
+    assert "fill refused: padding" in page.locator(".lbl-status").inner_text()
+    page.keyboard.press("b")
+    _stroke(page, [(0, 20), (39, 20)])  # starts in the padding: clipped, not refused
+    z, lab = _last_labels(page)
+    assert z == 1 and (lab != 0).sum() == 10 and lab[20, 15:25].all(), "the stroke is clipped to the sample"
+    _apply_last(page, w)
+    assert w.status == "" or "dropped" not in w.status
+    page.locator(".lbl-viewport").focus()
+    page.keyboard.press("f")
+    page.mouse.click(*_client_xy(page, 20, 12))
+    z, lab = _last_labels(page)
+    region = np.zeros((H, W), bool)
+    region[10:30, 15:25] = True
+    assert (lab[~region] == 0).all(), "the fill did not leak into the padding"
+    # the stroke on row 20 walls off the lower half: rows 10-19 filled, 21-29 empty
+    assert (lab[10:21, 15:25] != 0).all() and not lab[21:30].any()
+    _apply_last(page, w)
+    out = w.sample_labels[1]
+    assert out.shape == (20, 10) and (out[:11] != 0).all() and not out[11:].any()
+    assert not w.sample_labels[0].any()
+
+
+def test_samples_slider_and_arrows_move_between_samples(page, serve):
+    """ArrowUp / ArrowDown and the slider step through the samples; labels stay with their sample.
+
+    Strategy: start on 'big' (z 0); ArrowUp, Python follows, paint a row on
+    'small'; ArrowDown, Python follows, paint a row on 'big'; move the
+    slider to 1 and back to 0.
+    Expected outcome: ``z`` and the readout ("0 / 1: big", "1 / 1: small")
+    follow each move, the label caption reads "sample", and each sample's
+    ``sample_labels`` holds only its own stroke, with distinct ids.
+    """
+    w = _samples_widget()
+    w.auto_fill = False
+    _open(page, serve(w))
+    zl = page.locator(".lbl-zrow .lbl-zlabel")
+    assert _get(page, "z") == 0 and zl.inner_text() == "0 / 1: big"
+    assert page.locator(".lbl-zrow .lbl-group").nth(1).inner_text().startswith("sample")
+    page.locator(".lbl-viewport").focus()
+    page.keyboard.press("ArrowUp")
+    assert _get(page, "z") == 1
+    w.z = 1
+    _push(page, w, _Z_MOVE)
+    assert zl.inner_text() == "1 / 1: small" and w.sample_name == "small"
+    _stroke(page, [(15, 15), (24, 15)])
+    _apply_last(page, w)
+    page.keyboard.press("ArrowDown")
+    assert _get(page, "z") == 0
+    w.z = 0
+    _push(page, w, _Z_MOVE)
+    _stroke(page, [(0, 2), (39, 2)])
+    _apply_last(page, w)
+    big, small = w.sample_labels
+    assert (big != 0).sum() == 40 and big[2].all()
+    assert (small != 0).sum() == 10 and small[5].all()
+    assert set(np.unique(big)) & set(np.unique(small)) == {0}, "ids are unique across samples"
+    page.locator("input.lbl-z").fill("1")
+    assert _get(page, "z") == 1
+    page.locator("input.lbl-z").fill("0")
+    assert _get(page, "z") == 0
