@@ -141,6 +141,7 @@ function render({ model, el: root }) {
   // toolbar controls
   const tools = ["brush", "eraser", "fill", "picker", "background", "delete", "merge", "split"];
   const toolTitles = {
+    picker: "picker (p): click a mask to edit it: its id becomes the active id and stays active for brush / fill / eraser strokes until n (new)",
     background: "background brush (g): paint annotated background (open scribbles, not filled)",
     delete: "delete mask (x): click a mask to remove it on this slice; shift+click: in ALL slices",
     merge: "merge track (m): click a mask; its id becomes the active id in ALL slices",
@@ -635,7 +636,12 @@ function render({ model, el: root }) {
   function fillEnclosed() {
     // Fill pixels enclosed by this stroke: flood the stroke's padded bounding
     // box from its border through non-stroke pixels; unreached pixels are inside.
+    // Pixels of the active id are walls too, so a stroke that leaves a mask of
+    // the active id and comes back into it (extending a picked mask) closes
+    // against that mask: the bulge between the stroke and the mask is filled.
+    // A new id has no pixels yet beyond this stroke's, so nothing changes for it.
     const lb = state.lab, s = state.stroke, W = lb.x, H = lb.y;
+    const active = model.get("active_label") ?? 1;
     let x0 = W, y0 = H, x1 = -1, y1 = -1;
     // only the stroke's bounding box (state.strokeBox) can hold stroke pixels
     const sb = state.strokeBox || [0, 0, W - 1, H - 1];
@@ -652,7 +658,8 @@ function render({ model, el: root }) {
     const stack = [];
     const push = (x, y) => {
       const q = (y - y0) * bw + (x - x0);
-      if (seen[q] || s[y * W + x]) return;
+      const p = y * W + x;
+      if (seen[q] || s[p] || (active !== 0 && lb.data[p] === active)) return;
       seen[q] = 1; stack.push(x, y);
     };
     for (let x = x0; x <= x1; x++) { push(x, y0); push(x, y1); }
@@ -662,7 +669,6 @@ function render({ model, el: root }) {
       if (x > x0) push(x - 1, y); if (x < x1) push(x + 1, y);
       if (y > y0) push(x, y - 1); if (y < y1) push(x, y + 1);
     }
-    const active = model.get("active_label") ?? 1;
     const ow = !!model.get("overwrite");
     const reg = regionOf(lb.z);
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {

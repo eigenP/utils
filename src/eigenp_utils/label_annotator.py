@@ -757,7 +757,10 @@ class LabelAnnotator(anywidget.AnyWidget):
         ``(1, y_i, x_i)``), stacks ``(z_i, y_i, x_i)``.
     mode : {"instance", "semantic"}
         ``"instance"``: every new object gets a new id (Cellpose training
-        masks); strokes are closed and filled by default.
+        masks); strokes are closed and filled by default. After a stroke or
+        fill that created a new object (an id absent from the volume before
+        it) the active id advances to the next free id; an edit of an
+        existing object keeps it (see *Editing an existing mask* below).
         ``"semantic"``: paint class ids ``1..len(classes)`` (pixel-classifier
         scribbles); 0 means unlabelled.
     classes : list of str, optional
@@ -799,13 +802,17 @@ class LabelAnnotator(anywidget.AnyWidget):
         First z-slice shown (default: the middle one); of stack ``stack``.
     auto_fill : bool, optional, keyword only
         Close and fill each brush stroke (default True in instance mode,
-        False in semantic mode).
+        False in semantic mode). The stroke is closed against the pixels of
+        the active id as well as against itself: a stroke that leaves a mask
+        of the active id and comes back into it fills the region between
+        the stroke and the mask (extends the mask).
     brush_radius : int
         Brush radius in pixels.
     keep_label : bool
         Instance mode: keep the active id after each stroke or fill instead of
         advancing to the next free id (``auto_increment = not keep_label``).
-        Use it to paint the same object on consecutive z-slices.
+        Use it to paint the same object on consecutive z-slices. With it off
+        the id advances only after an edit that created a new object.
     show_adjacent : bool
         Show outlines of the labels on slices z-1 (dotted) and z+1 (faint) over
         the current slice, each in its id's colour ("onion skin").
@@ -886,6 +893,26 @@ class LabelAnnotator(anywidget.AnyWidget):
     annotated fraction) for the current slice and the volume. This is a
     labelling convention only: training code must map it to its own loss
     (e.g. mask out 0); Cellpose itself does not interpret -1.
+
+    Editing an existing mask (instance mode): pick it (picker, ``p``, click
+    the mask; its id becomes the active id), then switch to the brush,
+    fill or eraser. Strokes now edit that id: the brush paints it on
+    unlabelled pixels (its own pixels stay), a stroke that leaves the mask
+    and comes back into it fills the bulge in between (``fill stroke``),
+    fill and eraser act as usual. Other masks and annotated background are
+    painted over only with ``overwrite`` on. The rule: auto-increment
+    advances only after an edit that created a new object (an id absent
+    from the volume before it); edits of an existing object, eraser and
+    background strokes, and strokes that changed nothing keep the active
+    id, so it stays the picked id until ``n`` / ``new``, another pick or a
+    typed id. In samples mode a z move to another sample still replaces an
+    active id of the previous sample with a new one (ids stay unique across
+    samples).
+
+    Changed (picker, 2026-12): after a pick, the next stroke used to
+    advance the active id to a new id (whatever the stroke did), and
+    ``fill stroke`` closed a stroke only against itself, so a bulge drawn
+    out of the picked mask and back was not filled.
 
     Keyboard (only while the image viewport has focus: click it first): o
     toggle filled/outlined display, v show/hide the labels, b/e/f/p brush/eraser/fill/picker, g
@@ -1622,13 +1649,19 @@ class LabelAnnotator(anywidget.AnyWidget):
             if lab.shape != self._labels.shape[1:] or not 0 <= z < self._labels.shape[0]:
                 self.status = f"ignored label message for z={z} with shape {lab.shape}"
                 return
+            advance = self.mode == "instance" and self.auto_increment
+            before = self._cell_ids() if advance else None
             self._labels[z] = lab
             pad = self._pad_mask(z)
             dropped = int(np.count_nonzero(self._labels[z][pad])) if pad is not None else 0
             if dropped:  # never stored: the browser clips edits, this is the guarantee
                 self._labels[z][pad] = 0
             self._slice_hist[z] = None
-            if self.mode == "instance" and self.auto_increment:
+            # auto-increment advances only after an edit that created a new object
+            # (an id absent from the volume before it). An edit of an existing
+            # object (e.g. picked with the picker), an eraser or background
+            # stroke and a stroke that changed nothing keep the active id.
+            if advance and self._created_ids(z, before).size:
                 self.active_label = self._next_label()
             self._update_extent()
             self._update_counts()
@@ -1661,6 +1694,13 @@ class LabelAnnotator(anywidget.AnyWidget):
         ids = [self._hist(z)[0] for z in range(self._labels.shape[0])]
         ids = np.unique(np.concatenate(ids)) if ids else np.zeros(0, np.intp)
         return ids[ids != BACKGROUND_ID] if self.background else ids
+
+    def _created_ids(self, z: int, before: np.ndarray) -> np.ndarray:
+        """Object ids on slice ``z`` that are not in ``before`` (``_cell_ids()`` taken before an edit)."""
+        ids = self._ids_in_slice(z)
+        if self.background:
+            ids = ids[ids != BACKGROUND_ID]
+        return np.setdiff1d(ids, before, assume_unique=True)
 
     def _next_label(self) -> int:
         """``max + 1`` over the object ids; once that exceeds the largest usable id
