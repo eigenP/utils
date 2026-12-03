@@ -1476,3 +1476,125 @@ def test_samples_slider_and_arrows_move_between_samples(page, serve):
     assert _get(page, "z") == 1
     page.locator("input.lbl-z").fill("0")
     assert _get(page, "z") == 0
+
+
+# ------------------------------------------- picker -> edit the picked id (2026-12-02)
+def _pick_then_edit(page, w, x0, y0):
+    """Pick the mask at pixel (x0, y0) with ``p``, mirror the pick into Python and switch to the brush; returns the picked id."""
+    page.locator(".lbl-viewport").focus()
+    page.keyboard.press("p")
+    page.mouse.click(*_client_xy(page, x0, y0))
+    picked = _get(page, "active_label")
+    w.active_label = picked  # the host mirrors the pick into Python
+    page.keyboard.press("b")
+    return picked
+
+
+def _apply_and_mirror(page, w):
+    """Apply the page's last edit in Python and mirror Python's ``active_label`` back, as a host would."""
+    _apply_last(page, w)
+    _push(page, w, ["active_label"])
+
+
+@pytest.mark.parametrize("layout", ["stack", "stacks", "samples"])
+def test_picked_id_is_edited_by_brush_fill_and_eraser(page, serve, layout):
+    """After picking id N, brush, fill and eraser strokes edit N and the active id stays N.
+
+    Strategy: a 40x40 slice with two touching masks, A (rows 10-19, x 10-19)
+    and B (rows 10-19, x 20-29), plus a lone mask C, with the default toolbar
+    (fill stroke on, overwrite off, keep label off). Layouts: one 2D stack;
+    a list of two 2D stacks (shown: the second); samples mode with two
+    samples whose ids are offset (sample 1's ids are past sample 0's, as the
+    caller makes them unique), shown: sample 1. Pick A, then (1) brush a
+    closed loop that starts inside A and bulges into empty pixels below it;
+    (2) brush across A into B; (3) fill an empty region enclosed by A's
+    extension; (4) erase a row of A. Python applies each edit and its
+    active id is mirrored into the page. Then press ``n``.
+    Expected outcome: the picked id is A's; (1) the bulge (stroke and its
+    enclosed pixels) becomes A, A's own pixels stay A; (2) B's pixels stay B
+    (overwrite off), the empty pixels on the stroke become A; (3) the fill
+    is A; (4) the erased pixels are 0. After every step the active id is
+    still A (no jump to a new id). ``n`` then gives a new id above every id
+    in use, and ids stay unique across samples.
+    """
+    rng = np.random.default_rng(7)
+    img = rng.random((H, W)).astype(np.float32)
+    base = 0 if layout != "samples" else 50  # sample 1's ids follow sample 0's (offset by the caller)
+    A, B, C = base + 1, base + 2, base + 3
+    lab = np.zeros((H, W), np.uint32)
+    lab[10:20, 10:20] = A
+    lab[10:20, 20:30] = B
+    lab[33:36, 33:36] = C
+    if layout == "stack":
+        w = LabelAnnotator(img, labels=lab, brush_radius=0)
+    elif layout == "stacks":
+        w = LabelAnnotator([img, img.copy()], labels=[np.zeros_like(lab), lab], stack=1, brush_radius=0)
+    else:
+        other = np.zeros((H, W), np.uint32)
+        other[2:6, 2:6] = np.arange(1, 17).reshape(4, 4) + 33  # sample 0: ids 34..49
+        w = LabelAnnotator(samples=[img.copy(), img], labels=[other, lab], z=1, brush_radius=0)
+    assert w.auto_fill and not w.overwrite and w.auto_increment
+    _open(page, serve(w))
+    shown = {"stack": lambda: w.labels, "stacks": lambda: w.stack_labels[1], "samples": lambda: w.sample_labels[1]}[layout]
+    picked = _pick_then_edit(page, w, 15, 15)
+    assert picked == A, "the picker picks A"
+
+    # (1) closed loop from inside A down into empty pixels and back
+    _stroke(page, [(12, 17), (12, 24), (17, 24), (17, 17)])
+    _apply_and_mirror(page, w)
+    assert w.active_label == A and _get(page, "active_label") == A, "the active id stays the picked one"
+    out = shown()
+    assert (out[20:25, 12:18] == A).all(), "the bulge below A (stroke + enclosed pixels) becomes A"
+    assert (out[10:20, 10:20] == A).all() and (out[10:20, 20:30] == B).all()
+
+    # (2) a stroke across A into B: B is protected (overwrite off), empty pixels become A
+    _stroke(page, [(15, 27), (25, 27), (25, 28)])
+    _apply_and_mirror(page, w)
+    out = shown()
+    assert (out[10:20, 20:30] == B).all(), "overwrite off: B is not painted over"
+    assert (out[27, 15:26] == A).all()
+    assert w.active_label == A
+
+    # (3) flood fill of the empty pocket between the bulge and the row-27 stroke
+    page.keyboard.press("f")
+    page.mouse.click(*_client_xy(page, 15, 26))
+    _apply_and_mirror(page, w)
+    out = shown()
+    assert out[26, 15] == A and out[25, 18] == A
+    assert w.active_label == A
+
+    # (4) eraser across A's top row
+    page.keyboard.press("e")
+    _stroke(page, [(10, 10), (19, 10)])
+    _apply_and_mirror(page, w)
+    out = shown()
+    assert not out[10, 10:20].any() and (out[11, 10:20] == A).all()
+    assert w.active_label == A
+
+    # n: a new id, above every id in use (unique across samples)
+    page.keyboard.press("n")
+    w.new_label_trigger = _get(page, "new_label_trigger")
+    used = np.unique(np.concatenate([np.ravel(x) for x in (w.sample_labels if layout == "samples" else w.stack_labels)]))
+    assert w.active_label == int(used.max()) + 1
+    if layout == "samples":
+        s0, s1 = (set(np.unique(x).tolist()) - {0} for x in w.sample_labels)
+        assert not s0 & s1, "ids stay unique across samples"
+
+
+def test_new_object_still_advances_the_active_id(page, serve):
+    """A stroke that creates a new object still advances the active id (keep label off).
+
+    Strategy: draw a closed square with the fresh active id, apply it in
+    Python; then draw a stroke entirely over that new mask (nothing changes).
+    Expected outcome: the square gets the fresh id and the active id advances
+    to the next free one; the no-op stroke does not advance it again.
+    """
+    w = _widget()
+    _open(page, serve(w))
+    fresh = w.active_label
+    _stroke(page, [(10, 10), (30, 10), (30, 30), (10, 30), (10, 10)])
+    _apply_and_mirror(page, w)
+    assert w.labels[20, 20] == fresh and w.active_label == fresh + 1
+    _stroke(page, [(15, 15), (25, 15)])  # over the mask: overwrite off, nothing painted
+    _apply_and_mirror(page, w)
+    assert w.active_label == fresh + 1, "a stroke that changed nothing does not jump to another id"

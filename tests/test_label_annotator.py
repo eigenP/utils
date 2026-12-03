@@ -668,6 +668,63 @@ def test_keep_label_does_not_advance_active_id():
     assert w2.active_label == 2
 
 
+def _edit(w, z, fn):
+    """Send slice ``z`` of the shown labels, changed by ``fn`` in place, as the browser would."""
+    lab = w._labels[z].astype(np.uint16)
+    fn(lab)
+    w.labels_from_js = encode_label_slice(lab, z)
+
+
+def test_editing_an_existing_id_keeps_it_active():
+    """Keep label off: only an edit that creates a new object advances the active id.
+
+    Strategy: masks 3 and 7 on a 2D slice and, in samples mode, on sample 1
+    after sample 0's ids (offset past them). Make 7 active (as the picker
+    does) and send edits that (a) extend 7, (b) erase part of 7, (c) paint
+    background, (d) change nothing, (e) paint a new id 9, and (f) a
+    3D stack where the active id lives on another slice. Then, in samples
+    mode, move to sample 0.
+    Expected outcome: (a)-(d) keep 7 active; (e) advances to 10 (max + 1);
+    (f) painting the picked id on a new slice keeps it; in samples mode the
+    picked id is kept on its sample and replaced by a new id on another
+    sample (ids stay unique across samples).
+    """
+    img = np.zeros((8, 9), np.float32)
+    lab = np.zeros((8, 9), np.uint32)
+    lab[1:4, 1:4], lab[5:7, 5:8] = 3, 7
+    w = LabelAnnotator(img, labels=lab, background=True)
+    assert w.auto_increment and w.active_label == 8
+    w.active_label = 7  # the picker sets the active id to the clicked mask
+    _edit(w, 0, lambda a: a.__setitem__((slice(5, 8), 8), 7))  # (a) extend 7
+    assert w.active_label == 7 and (w.labels[5:8, 8] == 7).all()
+    _edit(w, 0, lambda a: a.__setitem__((5, 5), 0))  # (b) eraser
+    assert w.active_label == 7
+    _edit(w, 0, lambda a: a.__setitem__((0, slice(None)), w.BACKGROUND_ID))  # (c) background
+    assert w.active_label == 7
+    _edit(w, 0, lambda a: None)  # (d) a stroke that changed nothing
+    assert w.active_label == 7
+    _edit(w, 0, lambda a: a.__setitem__((7, slice(0, 3)), 9))  # (e) a new object
+    assert w.active_label == 10
+
+    # (f) a 3D stack: the picked id painted on a slice where it is absent is still an existing object
+    w3 = LabelAnnotator(np.zeros((2, 8, 9), np.float32), axes="ZYX", labels=np.stack([lab, np.zeros_like(lab)]))
+    w3.active_label = 7
+    _edit(w3, 1, lambda a: a.__setitem__((slice(5, 7), slice(5, 8)), 7))
+    assert w3.active_label == 7 and w3.label_extent(7) == [0, 1]
+
+    # samples mode, ids offset across samples
+    s0 = np.zeros((4, 5), np.uint32)
+    s0[1:3, 1:3] = 1
+    s1 = lab.copy()
+    s1[s1 > 0] += 1  # 4 and 8: past sample 0's ids
+    ws = LabelAnnotator(samples=[np.zeros((4, 5), np.float32), img], labels=[s0, s1], z=1)
+    ws.active_label = 8
+    _edit(ws, 1, lambda a: a.__setitem__((7, slice(5, 8)), 8))  # sample 1 fills the canvas: no padding
+    assert ws.active_label == 8 and (ws.sample_labels[1][7, 5:8] == 8).all()
+    ws.z = 0
+    assert ws.active_label == 9, "an id of sample 1 is not reused on sample 0"
+
+
 def test_adjacent_slice_traits_follow_z_edges_and_edits():
     """``labels_prev_to_js`` / ``labels_next_to_js`` carry slices z-1 / z+1, empty out of range or when off."""
     w, lab = _two_tracks()
