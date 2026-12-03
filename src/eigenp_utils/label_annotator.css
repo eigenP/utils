@@ -40,3 +40,10 @@
 .lbl-chan-labels { border-top: 1px solid #444; }
 .lbl-chan-labels.lbl-off .lbl-sl, .lbl-chan-labels.lbl-off .lbl-cname { opacity: 0.5; }
 .lbl-swatch-labels { width: 26px; height: 14px; border-radius: 2px; background: linear-gradient(90deg, #e6194b, #3cb44b, #4363d8, #f58231); }
+/* solo circle per channel: hollow ring in the channel colour, filled while that channel is the solo */
+.lbl-solo { flex: none; width: 13px; height: 13px; padding: 0; border-radius: 50%; border: 2px solid var(--lbl-solo-col, #ddd); background: transparent; cursor: pointer; opacity: 0.7; }
+.lbl-solo:hover { opacity: 1; box-shadow: 0 0 0 2px #555; }
+.lbl-solo.lbl-solo-on { background: var(--lbl-solo-col, #ddd); opacity: 1; box-shadow: 0 0 0 2px #2d6cdf; }
+/* the solo row stands out; rows not displayed are dimmed (their circle stays clickable at full strength) */
+.lbl-chan.lbl-chan-solo { box-shadow: inset 3px 0 0 #2d6cdf; background: #2b3240; }
+.lbl-chan.lbl-chan-off .lbl-sl, .lbl-chan.lbl-chan-off .lbl-cname, .lbl-chan.lbl-chan-off input[type="color"], .lbl-chan.lbl-chan-off input[type="checkbox"] { opacity: 0.45; }
