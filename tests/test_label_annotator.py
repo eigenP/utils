@@ -466,18 +466,16 @@ def test_xarray_stczyx_input():
 
 
 def test_xarray_rejects_non_singleton_extra_dim():
-    """Verify ``LabelAnnotator`` rejects DataArrays with a non-singleton extra dimension such as ``T=2``.
+    """Verify ``LabelAnnotator`` rejects DataArrays with a non-singleton dimension outside STCZYX.
 
-    Strategy: construct an STCZYX DataArray with ``T=2`` and pass it directly.
+    Strategy: a DataArray with an extra dim ``Q`` of size 2 next to Y, X.
     Expected outcome: raises ``ValueError`` telling the caller to select a
-    single index along ``T``.
+    single index along ``Q``. (T of size > 1 is no longer rejected: it is
+    treated like S, with a warning; see the axes tests.)
     """
-    pytest.importorskip("xarray")
-    from eigenp_utils.image_io import array_to_stczyx_xarray
-
-    arr = np.zeros((1, 2, 1, 3, 6, 7), dtype=np.float32)
-    da = array_to_stczyx_xarray(arr, input_axes="STCZYX")
-    with pytest.raises(ValueError, match="dimension 'T' has size 2"):
+    xr = pytest.importorskip("xarray")
+    da = xr.DataArray(np.zeros((2, 6, 7), dtype=np.float32), dims=("Q", "Y", "X"))
+    with pytest.raises(ValueError, match="dimension 'Q' has size 2"):
         LabelAnnotator(da)
 
 
@@ -2287,7 +2285,6 @@ def test_axes_ragged_samples_and_dataarray_stczyx():
     (lambda a: [a[0], a[0, :5]], "CYX", "the C items have different shapes"),
     (lambda a: [[a[0], a[0]], [a[0]]], "CSYX", "different lengths"),
     (lambda a: [[a[0]], a], "SCYX", "different depths"),
-    (lambda a: a[np.newaxis, np.newaxis].repeat(2, 1), "STCYX", "dimension 'T' has size 2"),
     (lambda a: a, "CYXY", "at most once"),
     (lambda a: a, "CQX", "at most once"),
     (lambda a: a[0, 0], "SX", "at most once"),
@@ -2300,7 +2297,7 @@ def test_axes_mismatches_raise_with_the_item_path(data, axes, match):
     Strategy: a (2, 6, 7) CYX array assembled into wrong layouts: a leaf with
     too few dims, different channel counts across samples, ragged channels
     inside a sample, ragged items of a non-S list, S lists of different
-    lengths, mixed nesting depths, T > 1, repeated / unknown / missing
+    lengths, mixed nesting depths, repeated / unknown / missing
     letters, lists nested deeper than the letters allow, a 3D array without
     axes.
     Expected outcome: ``ValueError`` with a message naming the problem (and
@@ -2336,3 +2333,66 @@ def test_axes_dataarray_must_match_and_names_and_labels_as_array():
         LabelAnnotator(arr, axes="SCYX", stack_names=["u", "v"], sample_names=["u", "v"])
     with pytest.raises(ValueError, match="sample 1: labels shape"):
         LabelAnnotator(arr, axes="SCYX", labels=[lab[0], lab[1, :3]])
+
+
+def test_axes_t_is_treated_like_s_with_a_warning():
+    """T is another entry axis like S (maintainer, 2026-12), with a ``UserWarning`` whenever T > 1.
+
+    Strategy: (a) T alone: a (T=3, C, Y, X) array, ``axes="TCYX"``; (b) S and
+    T: an (S=2, T=3, C, Y, X) array with ``axes="STCYX"``, labels as nested
+    lists [s][t] and as an (S, T, Y, X) array; the same data with
+    ``axes="TSCYX"`` after swapping the axes; (c) T with Z = 3: stacks;
+    (d) a size-1 T (every image_io STCZYX DataArray) and explicit names;
+    (e) an STCZYX DataArray with T = 3.
+    Expected outcome: (a) a warning, 3 samples named t0..t2; (b) a warning,
+    6 samples in the order of the letters (S-major for STCYX: s0 t0, s0 t1,
+    ..., T-major for TSCYX: t0 s0, t0 s1, ...), each entry's image and labels
+    the matching (s, t) slice, both label forms equal; (c) stacks named
+    s0 t0 ...; (d) no warning, and given names win; (e) the warning, and the
+    same entries as the flattened list.
+    """
+    rng = np.random.default_rng(13)
+    data = rng.random((2, 3, 2, 6, 7)).astype(np.float32)  # S, T, C, Y, X
+    lab = np.zeros((2, 3, 6, 7), np.uint32)
+    for s_ in range(2):
+        for t in range(3):
+            lab[s_, t, s_ + 1:s_ + 3, t:t + 2] = 1 + 3 * s_ + t  # unique ids, distinct positions
+    with pytest.warns(UserWarning, match="treats T as another sample / stack axis"):
+        w = LabelAnnotator(data[0], axes="TCYX", labels=lab[0])
+    assert w.sample_names == ["t0", "t1", "t2"]
+    np.testing.assert_array_equal(np.stack(w.sample_labels), lab[0])
+
+    with pytest.warns(UserWarning, match="T of size 3"):
+        w = LabelAnnotator(data, axes="STCYX", labels=[list(x) for x in lab])
+    assert w.sample_names == [f"s{s_} t{t}" for s_ in range(2) for t in range(3)]
+    np.testing.assert_array_equal(np.stack(w.sample_labels), lab.reshape(6, 6, 7))
+    for k in range(6):
+        w.z = k
+        np.testing.assert_array_equal(w._image[:, k], data[k // 3, k % 3])
+    with pytest.warns(UserWarning):
+        w2 = LabelAnnotator(data, axes="STCYX", labels=lab)
+    assert _signature(w2) == _signature(w)
+    with pytest.warns(UserWarning):
+        wt = LabelAnnotator(np.swapaxes(data, 0, 1), axes="TSCYX", labels=np.swapaxes(lab, 0, 1))
+    assert wt.sample_names == [f"t{t} s{s_}" for t in range(3) for s_ in range(2)]
+    np.testing.assert_array_equal(np.stack(wt.sample_labels), np.swapaxes(lab, 0, 1).reshape(6, 6, 7))
+
+    vol = rng.random((3, 3, 6, 7)).astype(np.float32)  # T, Z, Y, X
+    with pytest.warns(UserWarning):
+        ws = LabelAnnotator([vol, vol], axes="STZYX")
+    assert ws.stack_names == [f"s{s_} t{t}" for s_ in range(2) for t in range(3)] and not ws.sample_regions
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        w1 = LabelAnnotator(data[:, :1], axes="STCYX", sample_names=["a", "b"])
+    assert w1.sample_names == ["a", "b"] and w1.shape_zyx == [2, 6, 7]
+    xr = pytest.importorskip("xarray")
+    from eigenp_utils.image_io import array_to_stczyx_xarray
+
+    da = array_to_stczyx_xarray(data[:, :, :, np.newaxis], input_axes="STCZYX")  # S=2, T=3, C, Z=1, Y, X
+    assert isinstance(da, xr.DataArray)
+    with pytest.warns(UserWarning, match="T of size 3"):
+        wd = LabelAnnotator(da)
+    assert wd.sample_names == w.sample_names and _signature(wd)[3] == _signature(LabelAnnotator(
+        list(data.reshape(6, 2, 6, 7)), axes="SCYX"))[3]
+
