@@ -152,6 +152,229 @@ def _is_dataarray(x) -> bool:
     return hasattr(x, "dims") and hasattr(x, "isel") and hasattr(x, "coords")
 
 
+_AXES = "STCZYX"  # the package's axis letters (image_io's STCZYX)
+
+
+def _check_axes(axes: str) -> str:
+    """Upper-cased ``axes``; letters from STCZYX, none repeated, Y and X present."""
+    a = str(axes).upper()
+    bad = set(a) - set(_AXES)
+    if bad or len(set(a)) != len(a) or not {"Y", "X"} <= set(a):
+        raise ValueError(f"axes={axes!r}: use each of the letters {_AXES} at most once, including Y and X")
+    return a
+
+
+def _where(path, what="image") -> str:
+    return what + "".join(f"[{i}]" for i in path)
+
+
+def _nest_depth(obj, path=(), what="image") -> int:
+    """Number of list / tuple levels above the arrays; every branch must nest equally deep."""
+    if not isinstance(obj, (list, tuple)):
+        return 0
+    if len(obj) == 0:
+        raise ValueError(f"{_where(path, what)}: empty list")
+    ds = [_nest_depth(o, path + (i,), what) for i, o in enumerate(obj)]
+    if len(set(ds)) != 1:
+        raise ValueError(f"{_where(path, what)}: items nest to different depths {ds}")
+    return 1 + ds[0]
+
+
+def _leaf(x, letters: str, path, what="image"):
+    """One array of a (nested) input, checked against ``letters``: an ndarray, or a DataArray in that dim order.
+
+    A DataArray must have every letter as a dim; its other dims must have
+    size 1 (they are dropped).
+    """
+    if _is_dataarray(x):
+        dims = [str(d) for d in x.dims]
+        missing = [a for a in letters if a not in dims]
+        if missing:
+            raise ValueError(f"{_where(path, what)}: DataArray dims {tuple(dims)} lack {''.join(missing)} "
+                             f"(expected {letters!r})")
+        extra = [d for d in dims if d not in letters]
+        for d in extra:
+            if x.sizes[d] != 1:
+                raise ValueError(f"{_where(path, what)}: DataArray dim {d!r} has size {x.sizes[d]} but is not in "
+                                 f"the expected letters {letters!r}")
+        return x.isel({d: 0 for d in extra}).transpose(*letters)
+    a = np.asarray(x)
+    if a.ndim != len(letters):
+        raise ValueError(f"{_where(path, what)}: shape {a.shape} has {a.ndim} dims, expected {len(letters)} ({letters!r})")
+    return a
+
+
+def _assemble(obj, letters: str, path=(), what="image"):
+    """A (nested) list consuming the leading ``letters`` stacked into one array with dims ``letters``.
+
+    Items of one list must have equal shapes (only S entries may differ, and
+    they are split before this). A lone array or DataArray is returned as is
+    (a DataArray keeps its coordinates); stacked DataArrays become ndarrays.
+    """
+    if not isinstance(obj, (list, tuple)):
+        return _leaf(obj, letters, path, what)
+    items = [_assemble(o, letters[1:], path + (i,), what) for i, o in enumerate(obj)]
+    vals = [np.asarray(i.values) if _is_dataarray(i) else i for i in items]
+    shapes = {v.shape for v in vals}
+    if len(shapes) != 1:
+        raise ValueError(f"{_where(path, what)}: the {letters[0]} items have different shapes "
+                         f"{[v.shape for v in vals]} (only S entries, i.e. samples or stacks, may differ in size)")
+    return np.stack(vals)
+
+
+def _take(obj, k: int, s: int, path=(), what="image"):
+    """``obj`` with index ``s`` taken at list level ``k`` (the S level)."""
+    if k == 0:
+        return obj[s]
+    return [_take(o, k - 1, s, path + (i,), what) for i, o in enumerate(obj)]
+
+
+def _level_len(obj, k: int, path=(), what="image") -> int:
+    """Length of every list at level ``k`` (they must agree)."""
+    if k == 0:
+        return len(obj)
+    ns = {_level_len(o, k - 1, path + (i,), what) for i, o in enumerate(obj)}
+    if len(ns) != 1:
+        raise ValueError(f"{_where(path, what)}: the S lists have different lengths {sorted(ns)}")
+    return ns.pop()
+
+
+def _size(a, letters: str, letter: str) -> int:
+    if letter not in letters:
+        return 1
+    return int(a.sizes[letter]) if _is_dataarray(a) else int(a.shape[letters.index(letter)])
+
+
+def _split_on(obj, letters: str, depth: int, letter: str):
+    """Split ``obj`` (lists consume ``letters[:depth]``) along ``letter``: ``(parts, rest letters, rest depth)``."""
+    i, rest = letters.index(letter), letters.replace(letter, "")
+    if i < depth:  # a list level: take each index there
+        n = _level_len(obj, i)
+        return [_take(obj, i, k) for k in range(n)], rest, depth - 1
+    whole = _assemble(obj, letters)  # inside the arrays: one array, split by index
+    n, ax = _size(whole, letters, letter), letters.index(letter)
+    parts = [whole.isel({letter: k}) if _is_dataarray(whole) else np.take(whole, k, axis=ax) for k in range(n)]
+    return parts, rest, 0
+
+
+def _split_input(image, axes):
+    """The unified input rule (STCZYX ``axes`` for the full logical data, however it is passed).
+
+    ``axes`` lists the letters of the whole input. A list / tuple consumes the
+    leading letter, each nesting level the next one; the arrays at the bottom
+    must have the remaining letters (ndarrays: ``ndim``; DataArrays: those
+    dims, other dims of size 1). A DataArray's dims are its axes (``axes`` may
+    be omitted; if given, it must name the same dims).
+
+    S and T are entry axes: T is treated as another S (maintainer, 2026-12;
+    a ``UserWarning`` says so whenever T has size > 1; a size-1 T, as in every
+    ``image_io`` STCZYX DataArray, is dropped silently). The entries are the
+    S x T combinations in the order of the letters in ``axes`` (the outer,
+    i.e. earlier, letter varies slowest: S-major for STCZYX).
+
+    Returns ``(entries, letters, has_entries, default_names)``: one array (or
+    DataArray) per entry with dims ``letters`` (S and T removed), or a single
+    entry without S / T > 1; ``default_names`` is ``["s0 t0", ...]`` (``"t0"``
+    without S) when T > 1, else None.
+    """
+    if _is_dataarray(image) and not isinstance(image, (list, tuple)):
+        dims = [str(d) for d in image.dims]
+        own = "".join(d for d in dims if d in _AXES)  # size-1 C / Z stay (channel names, samples)
+        if axes is not None:
+            a = _check_axes(axes)
+            extra = [d for d in dims if d not in a and image.sizes[d] != 1]
+            if set(a) - set(dims) or extra:
+                raise ValueError(f"axes={axes!r} does not match the DataArray's dims {tuple(dims)} "
+                                 "(dims not in axes must have size 1)")
+            own = a
+        letters = "".join(d for d in dims if d in own)  # the DataArray's own order
+        image = _leaf(image, letters, (), "image")
+    else:
+        if axes is None:
+            raise ValueError("pass axes= (letters from STCZYX, e.g. 'SCYX') for this input")
+        letters = _check_axes(axes)
+    depth = _nest_depth(image)
+    if depth > len(letters) - 2:
+        raise ValueError(f"image nests {depth} lists deep but axes={letters!r} leaves fewer than Y, X for the arrays")
+    # entries: (object, letters, depth, index per entry letter), split outer letter first
+    entries = [(image, letters, depth, ())]
+    order = [a for a in letters if a in "ST"]
+    t_size = 1
+    for letter in order:
+        nxt = []
+        for obj, lt, d, idx in entries:
+            parts, rest, d2 = _split_on(obj, lt, d, letter)
+            if letter == "T":
+                t_size = len(parts)
+            nxt += [(p, rest, d2, idx + ((letter, k),)) for k, p in enumerate(parts)]
+        entries = nxt
+    if t_size > 1:
+        warnings.warn(
+            f"image has T of size {t_size}: LabelAnnotator treats T as another sample / stack axis (like S), "
+            "for display and annotation, not as time; entries follow the order of the letters in axes "
+            "(outer first) and are named 's<i> t<j>'", UserWarning, stacklevel=3)
+    has_entries = "S" in letters or t_size > 1
+    out, rest = [], letters.replace("S", "").replace("T", "")
+    for obj, lt, d, idx in entries:
+        out.append(_assemble(obj, lt, tuple(k for _, k in idx)))
+    names = None
+    if t_size > 1:
+        names = [" ".join(f"{letter.lower()}{k}" for letter, k in idx) for *_, idx in entries]
+    return out, rest, has_entries, names
+
+
+def _entry_labels(labels, n: int):
+    """Labels for ``n`` S / T entries: a (nested) list with one entry per item (None allowed), flattened in
+    entry order, or an array whose leading axes are the entry axes (reshaped to ``n`` entries)."""
+    if labels is None:
+        return None
+    if isinstance(labels, (list, tuple)):
+        flat = []
+
+        def walk(x):
+            if isinstance(x, (list, tuple)):
+                for y in x:
+                    walk(y)
+            else:
+                flat.append(x)
+
+        walk(labels)
+        if len(flat) != n:
+            raise ValueError(f"labels: {len(flat)} entries for {n} samples / stacks")
+        return flat
+    arr = np.asarray(labels)
+    prod = 1
+    for k, m in enumerate(arr.shape):
+        prod *= m
+        if prod == n:
+            return list(arr.reshape((n,) + arr.shape[k + 1:]))
+    raise ValueError(f"labels of shape {arr.shape} do not split into {n} samples / stacks along leading axes")
+
+
+def _uses_unified_axes(image, axes) -> bool:
+    """True when the input needs the unified STCZYX rule rather than the older forms.
+
+    Older forms (unchanged): one array with CZYX ``axes``; one DataArray with
+    S and T of size 1; a list of stacks where ``axes`` describes each item
+    (or each DataArray item carries its dims).
+    """
+    if axes is not None and set(str(axes).upper()) & set("ST"):
+        return True
+    if isinstance(image, (list, tuple)):
+        if axes is None:
+            return False  # older list of stacks (2D arrays or DataArrays)
+        depth = _nest_depth(image)
+        leaf = image
+        for _ in range(depth):
+            leaf = leaf[0]
+        if _is_dataarray(leaf):
+            return depth > 1 or not set(str(axes).upper()) <= {str(d) for d in leaf.dims}
+        return not (depth == 1 and np.ndim(leaf) == len(axes))
+    if _is_dataarray(image):
+        return any(str(d) in "ST" and image.sizes[d] > 1 for d in image.dims)
+    return False
+
+
 def _unpack(image, axes, colors, names, pixel_sizes):
     """One stack as ``(CZYX view, input axes, colors, names, pixel_sizes)``.
 
@@ -455,9 +678,16 @@ class LabelAnnotator(anywidget.AnyWidget):
 
     Parameters
     ----------
-    image : array-like, xarray.DataArray or list of these
-        2D/3D/4D image. Axes given by ``axes`` (subset of ``"CZYX"`` in any
-        order) or by DataArray dims (other dims must have size 1). A DataArray
+    image : array-like, xarray.DataArray, or (nested) list of these
+        The data, described by ``axes`` (below) however it is passed: one
+        array, a list (the list level is the leading letter of ``axes``),
+        nested lists (each level the next letter), or a DataArray (its dims
+        are its axes). With ``S``, the S entries are 2D samples (no Z, or
+        Z = 1 for every entry: samples mode, as ``samples=``) or stacks (some
+        Z > 1: the stack selector, as the list of stacks below); S entries may
+        differ in Y / X (and stacks in Z), nothing else may be ragged. E.g.
+        ``LabelAnnotator(list_of_cyx_slices, axes="SCYX")`` or an STCZYX
+        DataArray from ``image_io.load_image`` with S > 1. A DataArray
         is unpacked exactly as by the ortho viewers
         (``tnia_plotting_anywidgets``): channel names default to the ``C``
         coordinate, colours to a ``color`` coordinate along ``C``
@@ -471,11 +701,14 @@ class LabelAnnotator(anywidget.AnyWidget):
         labels, z position, display range, pixel sizes and track-op undo
         history; ``labels`` returns the shown stack, :attr:`stack_labels` all
         of them, ``save(..., stacks="all")`` writes all. ``axes`` applies to
-        every stack. After a stack is requested, edits on the image are refused
+        every stack (older form; the same as ``axes="S" + axes`` with the
+        list). After a stack is requested, edits on the image are refused
         (status "loading ...", dimmed image) until its slice has arrived, and
         Python ignores any edit made on another stack's slice.
     samples : list of array-like or xarray.DataArray, optional, keyword only
-        **Samples mode**, instead of ``image``: unrelated 2D samples of
+        **Samples mode**, instead of ``image`` (older form of ``image=list,
+        axes="S" + axes`` with 2D entries; ``axes`` here describes each
+        sample): unrelated 2D samples of
         different sizes (``(C, y_i, x_i)`` with ``axes="CYX"``, or
         ``(y_i, x_i)``; same channels; e.g. z slices from several crops, or
         one crop per cell) shown one at a time on the z slider (slider,
@@ -495,13 +728,33 @@ class LabelAnnotator(anywidget.AnyWidget):
         before it, with a warning); unique input ids are kept. Does not
         compose with a list of stacks (``stack``); the z±1 outlines are off.
     axes : str, optional
-        Axis letters of ``image`` (e.g. ``"CYX"``, ``"ZYX"``, ``"CZYX"``);
-        required for ndarrays with ndim > 2.
+        Axis letters of the whole ``image``: a subset of the package's
+        ``"STCZYX"`` in any order (e.g. ``"YX"``, ``"CYX"``, ``"ZYX"``,
+        ``"YXC"``, ``"SCYX"``, ``"SCZYX"``), each letter at most once, Y and X
+        required. List levels consume the leading letters; the arrays below
+        must have the remaining letters (ndim; DataArrays: those dims, others
+        of size 1), else ``ValueError`` naming the item (``image[2][0]``),
+        its shape and the expected letters. S: samples or stacks (see
+        ``image``). **T is treated as another S**: its entries are samples
+        or stacks too, for display and annotation, not as time, and a
+        ``UserWarning`` says so whenever T has size > 1 (a size-1 T, as in
+        every ``image_io`` STCZYX DataArray, is dropped without a warning).
+        With S and T the entries are all S x T combinations in the order of
+        the letters in ``axes`` (the earlier letter varies slowest, e.g.
+        S-major for ``"STCZYX"``), named ``"s<i> t<j>"`` (``"t<j>"`` for T
+        alone) unless names are given; labels then come as a flat list in
+        that order, nested lists (``[s][t]``) or an array with the same
+        leading axes. Required for ndarrays with ndim > 2 and for
+        lists; for a DataArray it may be omitted and must otherwise name the
+        same dims.
     labels : array-like, optional
         Initial labels in **(Z)YX order** (``YX`` or ``ZYX``), whatever the
         order of the spatial letters in ``axes``: labels are always canonical
         (Z)YX, in and out (``labels``, ``stack_labels``, ``save``). For
-        ``axes="XY"`` pass and receive ``(Y, X)`` labels.
+        ``axes="XY"`` pass and receive ``(Y, X)`` labels. With S: one entry
+        per S entry, as a list (None for no labels) or an array stacked
+        along a leading S axis; samples take ``(y_i, x_i)`` (or
+        ``(1, y_i, x_i)``), stacks ``(z_i, y_i, x_i)``.
     mode : {"instance", "semantic"}
         ``"instance"``: every new object gets a new id (Cellpose training
         masks); strokes are closed and filled by default.
@@ -645,6 +898,13 @@ class LabelAnnotator(anywidget.AnyWidget):
     keys and modified letters (ctrl+s, ...) do. Mouse wheel: zooms once the
     viewport was clicked (focused), otherwise scrolls the page; ctrl+wheel and
     trackpad pinch always zoom.
+
+    Changed (axes, 2026-12): ``axes`` takes the package's STCZYX letters for
+    every layout (one array, lists, nested lists, DataArrays with S or
+    T > 1); S selects samples or stacks, and T is treated as another S
+    (with a warning when T > 1; a DataArray with T > 1 used to raise). It used to allow only CZYX, with the list
+    level implicit; that older list form (``axes`` per item) and
+    ``samples=`` still work.
 
     Changed (R4-01, 2026-12): an edit made right after a stack switch, on the
     previous stack's slice still shown, was written into the new stack (at
@@ -831,6 +1091,28 @@ class LabelAnnotator(anywidget.AnyWidget):
 
         given_ps = pixel_sizes
         regions, values, sample_ps = [], None, None
+        if axes is not None:
+            axes = _check_axes(axes)  # STCZYX letters, each at most once, Y and X required
+        if samples is None and image is not None and _uses_unified_axes(image, axes):
+            # one STCZYX vocabulary for every layout (see the class docstring): S entries
+            # of 2D samples -> samples mode, of stacks (some Z > 1) -> stacks mode
+            entries, letters, has_s, auto_names = _split_input(image, axes)
+            if not has_s:
+                image, axes = entries[0], letters
+            else:
+                if sample_names is not None and stack_names is not None:
+                    raise TypeError("name the S / T entries with sample_names or stack_names, not both")
+                names_s_in = sample_names if sample_names is not None else stack_names
+                if names_s_in is None:
+                    names_s_in = auto_names  # "s<i> t<j>" when T > 1
+                labels = _entry_labels(labels, len(entries))
+                if all(_size(e, letters, "Z") == 1 for e in entries):
+                    samples, image, axes, sample_names, stack_names = entries, None, letters, names_s_in, None
+                    if labels is not None:  # (1, y, x) per sample is fine too
+                        labels = [None if v is None else (np.asarray(v)[0] if np.ndim(v) == 3 and np.shape(v)[0] == 1
+                                                         else v) for v in labels]
+                else:
+                    image, axes, stack_names = entries, letters, names_s_in
         if samples is not None:
             if image is not None:
                 raise TypeError("pass image or samples, not both")
@@ -887,6 +1169,8 @@ class LabelAnnotator(anywidget.AnyWidget):
                 raise ValueError(f"{len(imgs)} stacks but {len(stack_names)} stack_names")
             names_in = list(stack_names) if stack_names is not None else [f"stack {i}" for i in range(len(imgs))]
         else:
+            if _is_dataarray(image) and axes is not None:
+                _split_input(image, axes)  # a DataArray's dims are its axes: a given axes must match them
             imgs, labs, names_in = [image], [labels], []
         # every stack (a DataArray in a list too) is unpacked by the viewers' rule;
         # names / colours come from the first stack unless given, pixel sizes per stack
