@@ -2453,3 +2453,45 @@ def test_axes_t_is_treated_like_s_with_a_warning():
     assert wd.sample_names == w.sample_names and _signature(wd)[3] == _signature(LabelAnnotator(
         list(data.reshape(6, 2, 6, 7)), axes="SCYX"))[3]
 
+
+
+def test_solo_channel_is_display_only_and_round_trips():
+    """``solo_channel`` selects one channel to show without touching ``channel_visible``.
+
+    Strategy: a 3-channel image with names ``dna``, ``mito``, ``perox`` and
+    ``channel_visible=[True, False, True]``; set ``solo_channel`` to an index,
+    to a name, back to None, pass it to the constructor, switch stack while it
+    is on, and set malformed values (out of range, negative, a bool, an
+    unknown name).
+    Expected outcome: (+) the trait starts at None, an index round-trips
+    unchanged, a name is stored as that channel's index, None ends the solo,
+    the constructor accepts an index or a name, and the solo survives a stack
+    switch; ``channel_visible`` stays ``[True, False, True]`` throughout (solo
+    never overwrites the boxes); (−) each malformed value raises
+    ``TraitError`` (``ValueError`` in the constructor) and leaves the
+    previous value in place.
+    """
+    import traitlets
+
+    img = np.zeros((3, 6, 7), np.float32)
+    kw = dict(axes="CYX", channel_names=["dna", "mito", "perox"], channel_visible=[True, False, True])
+    w = LabelAnnotator(img, **kw)
+    assert w.solo_channel is None
+    for v, want in ((1, 1), (0, 0), ("perox", 2), ("mito", 1), (None, None)):
+        w.solo_channel = v
+        assert w.solo_channel == want
+        assert w.channel_visible == [True, False, True], "solo leaves the visibility boxes alone"
+    w.solo_channel = 2
+    for bad in (3, -1, True, "nope"):
+        with pytest.raises(traitlets.TraitError):
+            w.solo_channel = bad
+        assert w.solo_channel == 2
+    assert LabelAnnotator(img, solo_channel="mito", **kw).solo_channel == 1
+    assert LabelAnnotator(img, solo_channel=0, **kw).solo_channel == 0
+    for bad in (3, "nope"):
+        with pytest.raises(ValueError):
+            LabelAnnotator(img, solo_channel=bad, **kw)
+
+    w = LabelAnnotator([img, img[:, :4, :5].copy()], solo_channel="perox", **kw)
+    w.stack = 1
+    assert w.solo_channel == 2 and w.channel_visible == [True, False, True]

@@ -852,6 +852,7 @@ class LabelAnnotator(anywidget.AnyWidget):
         Any other trait, e.g. ``opacity`` (0..1), ``display``, ``show_labels``,
         ``outline_px``, ``tool`` (one of the toolbar's tools),
         ``active_label``, ``channel_visible`` (bool or list of bools),
+        ``solo_channel`` (index or name, see *Channels* below),
         ``class_colors`` / ``instance_palette`` (lists of colours),
         ``auto_increment`` (instance mode only), ``stack``. The ones the
         constructor also sets are applied after its defaults; malformed
@@ -908,6 +909,16 @@ class LabelAnnotator(anywidget.AnyWidget):
     typed id. In samples mode a z move to another sample still replaces an
     active id of the previous sample with a new one (ids stay unique across
     samples).
+
+    Channels: each row of the channel panel has a visibility box
+    (``channel_visible``) and a solo circle (``solo_channel``). Clicking a
+    circle shows that channel alone; clicking another circle moves the solo
+    there, clicking the filled circle again ends it, and the channels ticked
+    in ``channel_visible`` show again. Solo is display only: it never
+    changes ``channel_visible`` (the boxes keep their state and stay
+    editable), and rows that are not displayed are dimmed. ``solo_channel`` is None (no solo) or a
+    channel index; setting it to a channel name stores that channel's
+    index.
 
     Changed (picker, 2026-12): after a pick, the next stroke used to
     advance the active id to a new id (whatever the stroke did), and
@@ -997,6 +1008,10 @@ class LabelAnnotator(anywidget.AnyWidget):
     channel_names = traitlets.List(traitlets.Unicode()).tag(sync=True)
     channel_colors = traitlets.List(traitlets.Unicode()).tag(sync=True)
     channel_visible = traitlets.List(traitlets.Bool()).tag(sync=True)
+    # solo: index of the one channel shown (None: the channels ticked in channel_visible);
+    # display only, channel_visible keeps the boxes' state underneath
+    solo_channel = traitlets.Union([traitlets.Int(), traitlets.Unicode()], default_value=None,
+                                   allow_none=True).tag(sync=True)
     # display range per channel in DATA units (the 8-bit slice spans vmin..vmax)
     vmin = traitlets.List(traitlets.Float()).tag(sync=True)
     vmax = traitlets.List(traitlets.Float()).tag(sync=True)
@@ -1113,7 +1128,8 @@ class LabelAnnotator(anywidget.AnyWidget):
             if k not in traits:
                 raise TypeError(f"LabelAnnotator got an unexpected keyword argument {k!r}")
         managed = {k: kwargs.pop(k) for k in
-                   ("active_label", "class_colors", "stack", "channel_visible", "auto_increment", "instance_palette")
+                   ("active_label", "class_colors", "stack", "channel_visible", "auto_increment", "instance_palette",
+                    "solo_channel")
                    if k in kwargs}
 
         given_ps = pixel_sizes
@@ -1325,6 +1341,12 @@ class LabelAnnotator(anywidget.AnyWidget):
             self.z = int(z)
         if active is not None:
             self.active_label = int(active)
+        solo = managed.pop("solo_channel", None)
+        if solo is not None:  # validated against the channel names, which are known only now
+            try:
+                self.solo_channel = solo
+            except traitlets.TraitError as e:
+                raise ValueError(str(e)) from None
 
     # ------------------------------------------------------------------ sync
     def _slice_u8(self, z: int) -> np.ndarray:
@@ -1386,6 +1408,22 @@ class LabelAnnotator(anywidget.AnyWidget):
             if changed:  # the sliders must be able to show the new value
                 self.data_range = dr
             self.image_to_js = encode_image_slice(self._slice_u8(self.z), self.z)
+
+    @traitlets.validate("solo_channel")
+    def _valid_solo(self, proposal):
+        v = proposal["value"]
+        if v is None:
+            return None
+        names = list(self.channel_names) or [f"ch{i}" for i in range(self._image.shape[0])]
+        if isinstance(v, str):
+            if names.count(v) != 1:
+                raise traitlets.TraitError(
+                    f"solo_channel {v!r} is not a channel name (or is not unique); channels: {names}")
+            return names.index(v)
+        if isinstance(v, (bool, np.bool_)) or not 0 <= v < self._image.shape[0]:
+            raise traitlets.TraitError(
+                f"solo_channel must be None, a channel index in [0, {self._image.shape[0] - 1}] or a name; got {v!r}")
+        return int(v)
 
     @traitlets.validate("mode", "background")
     def _valid_fixed(self, proposal):

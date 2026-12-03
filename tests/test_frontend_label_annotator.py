@@ -1598,3 +1598,71 @@ def test_new_object_still_advances_the_active_id(page, serve):
     _stroke(page, [(15, 15), (25, 15)])  # over the mask: overwrite off, nothing painted
     _apply_and_mirror(page, w)
     assert w.active_label == fresh + 1, "a stroke that changed nothing does not jump to another id"
+
+
+@pytest.mark.parametrize("layout", ["stacks", "samples"])
+def test_solo_circle_shows_one_channel_and_keeps_the_boxes(page, serve, layout):
+    """A channel's solo circle shows that channel alone; the visibility boxes keep their state.
+
+    Strategy: three uniform channels coloured red / green / blue with
+    ``channel_visible=[True, False, True]``, as two stacks or as two 2D
+    samples. Read the composited colour of an image pixel and the rows'
+    classes after: clicking circle 0; clicking circle 1 (a channel whose
+    box is unticked); unticking box 0 while solo is on; clicking circle 1
+    again; setting ``solo_channel`` from Python; and (stacks) switching stack.
+    Expected outcome: the pixel is magenta (red + blue) without solo, red
+    with solo 0, green with solo 1 (solo shows a channel whatever its box),
+    still green after unticking box 0 (which only edits ``channel_visible``),
+    blue after the solo ends (box 0 now unticked) and blue again with solo 2
+    from Python, across the stack switch too; ``channel_visible`` is changed
+    only by the box; the solo row and only its circle are marked filled
+    (``aria-pressed``), rows not drawn are dimmed; every circle stays clickable.
+    """
+    img = np.ones((3, H, W), np.float32)
+    kw = dict(channel_names=["r", "g", "b"], channel_colors=["#ff0000", "#00ff00", "#0000ff"],
+              channel_visible=[True, False, True])
+    if layout == "stacks":
+        w = LabelAnnotator([img, img.copy()], axes="CYX", **kw)
+    else:
+        w = LabelAnnotator([img, img[:, :20, :10].copy()], axes="SCYX", **kw)
+        assert w.sample_regions
+    _open(page, serve(w))
+    circles = page.locator(".lbl-chan .lbl-solo")
+    assert circles.count() == 3, "one circle per image channel (none on the labels row)"
+
+    def view():
+        px = page.evaluate("[...document.querySelector('canvas.lbl-img').getContext('2d').getImageData(20, 20, 1, 1).data.slice(0, 3)]")
+        rows = page.evaluate("""[...document.querySelectorAll('.lbl-chan:not(.lbl-chan-labels)')].map((r) => [
+            r.classList.contains('lbl-chan-solo'), r.classList.contains('lbl-chan-off'),
+            r.querySelector('.lbl-solo').getAttribute('aria-pressed')])""")
+        return px, _get(page, "solo_channel"), _get(page, "channel_visible"), rows
+
+    off, solo, dim = [False, False, "false"], [True, False, "true"], [False, True, "false"]
+    px, s, vis, rows = view()
+    assert (px, s, vis) == ([255, 0, 255], None, [True, False, True])
+    assert rows == [off, dim, off]
+    circles.nth(0).click()
+    px, s, vis, rows = view()
+    assert (px, s, vis) == ([255, 0, 0], 0, [True, False, True])
+    assert rows == [solo, dim, dim]
+    circles.nth(1).click()
+    px, s, vis, rows = view()
+    assert (px, s, vis) == ([0, 255, 0], 1, [True, False, True]), "solo shows a channel whose box is unticked"
+    assert rows == [dim, solo, dim]
+    page.locator(".lbl-chan input[type=checkbox]").nth(0).uncheck()
+    px, s, vis, rows = view()
+    assert (px, s, vis) == ([0, 255, 0], 1, [False, False, True]), "a box edits channel_visible only"
+    assert rows[0] == dim
+    circles.nth(1).click()
+    px, s, vis, rows = view()
+    assert (px, s, vis) == ([0, 0, 255], None, [False, False, True]), "ending the solo restores the boxes"
+    w.solo_channel = "b"
+    _push(page, w, ["solo_channel"])
+    px, s, _, rows = view()
+    assert (px, s) == ([0, 0, 255], 2) and rows[2] == solo
+    if layout == "stacks":
+        w.stack = 1
+        _push(page, w, _STACK_SWITCH)
+        page.wait_for_function("document.querySelector('canvas.lbl-img').width === %d" % W)
+        px, s, _, rows = view()
+        assert (px, s) == ([0, 0, 255], 2) and rows[2] == solo, "the solo survives a stack switch"

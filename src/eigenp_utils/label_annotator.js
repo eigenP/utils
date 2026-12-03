@@ -260,6 +260,12 @@ function render({ model, el: root }) {
     names.forEach((name, i) => {
       const vis = el("input", { type: "checkbox", "aria-label": `show channel ${name}` });
       vis.addEventListener("change", () => setListItem("channel_visible", i, vis.checked));
+      // solo: show this channel alone; the filled circle again ends it (channel_visible is untouched)
+      const solo = el("button", { type: "button", class: "lbl-solo", "aria-label": `show only channel ${name}` });
+      solo.addEventListener("click", () => {
+        model.set("solo_channel", model.get("solo_channel") === i ? null : i);
+        model.save_changes();
+      });
       const col = el("input", { type: "color", "aria-label": `colour of channel ${name}` });
       col.addEventListener("input", () => setListItem("channel_colors", i, col.value));
       const lo = el("input", { type: "range", class: "lbl-vmin", title: "min (data units; double-click: automatic)", "aria-label": `minimum of channel ${name}, data units` });
@@ -288,11 +294,12 @@ function render({ model, el: root }) {
       hi.addEventListener("dblclick", () => { const r = (model.get("data_range") || [])[i]; if (r) { queueRange("vmax", i, r[4]); flushRange(); } });
       const loTxt = el("span", { class: "lbl-val" }), hiTxt = el("span", { class: "lbl-val" }), gaTxt = el("span", { class: "lbl-val" });
       const slider = (txt, input, val) => el("label", { class: "lbl-sl" }, [el("span", { text: txt }), input, val]);
-      chanPanel.appendChild(el("div", { class: "lbl-chan" }, [
-        el("div", { class: "lbl-chan-head" }, [vis, col, el("span", { class: "lbl-cname", text: name, title: name })]),
+      const row = el("div", { class: "lbl-chan" }, [
+        el("div", { class: "lbl-chan-head" }, [vis, solo, col, el("span", { class: "lbl-cname", text: name, title: name })]),
         slider("min", lo, loTxt), slider("max", hi, hiTxt), slider("γ", ga, gaTxt),
-      ]));
-      rows.push({ vis, col, lo, hi, ga, loTxt, hiTxt, gaTxt });
+      ]);
+      chanPanel.appendChild(row);
+      rows.push({ row, vis, solo, col, lo, hi, ga, loTxt, hiTxt, gaTxt });
     });
     buildLabelsRow();
     refreshChannels();
@@ -326,9 +333,21 @@ function render({ model, el: root }) {
     const vis = model.get("channel_visible") || [], cols = model.get("channel_colors") || [];
     const gam = model.get("gamma") || [];
     const dr = model.get("data_range") || [];
+    const solo = soloChannel();
     rows.forEach((r, i) => {
       r.vis.checked = vis[i] !== false;
       r.col.value = cols[i] || "#ffffff";
+      // solo circle: filled = the solo channel; the row dims when the channel is not displayed
+      const on = solo === i;
+      r.solo.classList.toggle("lbl-solo-on", on);
+      r.solo.setAttribute("aria-pressed", String(on));
+      r.solo.title = on ? "solo: only this channel is shown (click: show the ticked channels again)"
+        : "solo: show only this channel";
+      r.solo.style.setProperty("--lbl-solo-col", cols[i] || "#ffffff");
+      r.row.classList.toggle("lbl-chan-solo", on);
+      r.row.classList.toggle("lbl-chan-off", !channelShown(i, vis, solo));
+      r.vis.title = solo === null ? "show / hide this channel"
+        : "show / hide this channel once the solo ends (solo is on)";
       const [lo, hi, st] = dr[i] || [0, 255, 1];
       for (const s of [r.lo, r.hi]) { s.min = String(lo); s.max = String(hi); s.step = String(st || "any"); }
       // a value still being dragged (not yet sent) wins over the model's
@@ -337,6 +356,15 @@ function render({ model, el: root }) {
       r.lo.setAttribute("aria-valuetext", fmtVal(a)); r.hi.setAttribute("aria-valuetext", fmtVal(b));
       r.loTxt.textContent = fmtVal(a); r.hiTxt.textContent = fmtVal(b); r.gaTxt.textContent = g.toFixed(2);
     });
+  }
+  // the solo channel index, or null (none, or out of range for the shown channels)
+  function soloChannel() {
+    const s = model.get("solo_channel");
+    return Number.isInteger(s) && s >= 0 && s < (model.get("channel_names") || []).length ? s : null;
+  }
+  // channel c is drawn: the solo channel alone while solo is on, else the ticked channels
+  function channelShown(c, vis, solo) {
+    return solo === null ? vis[c] !== false : c === solo;
   }
   function setListItem(name, i, v) {
     const arr = [...(model.get(name) || [])];
@@ -358,8 +386,9 @@ function render({ model, el: root }) {
     const gam = model.get("gamma") || [];
     const n = im.x * im.y;
     const acc = new Float32Array(n * 3);
+    const solo = soloChannel();
     for (let c = 0; c < im.c; c++) {
-      if (vis[c] === false) continue;
+      if (!channelShown(c, vis, solo)) continue;
       const [r, g, b] = hexToRgb(cols[c]);
       // the 8-bit slice already spans vmin..vmax (quantised in Python): only gamma here
       const gm = gam[c] ?? 1;
@@ -1122,7 +1151,7 @@ function render({ model, el: root }) {
   const handlers = [
     ["change:image_to_js", onImage],
     ["change:labels_to_js change:labels_rev", onLabels],
-    ["change:channel_visible change:channel_colors change:gamma", () => { compose(); refreshChannels(); }],
+    ["change:channel_visible change:solo_channel change:channel_colors change:gamma", () => { compose(); refreshChannels(); }],
     // a new range arrives as a re-quantised image_to_js; only the controls change here
     ["change:vmin change:vmax change:data_range", refreshChannels],
     ["change:labels_prev_to_js change:labels_next_to_js", onAdjacent],
