@@ -5252,6 +5252,99 @@ def _check_embedding_model(model, key, X_q, X_r, ref_coords, use_rep):
             )
 
 
+def _kknn_distance_weights_list(pruned_distances) -> list:
+    """Per-cell :func:`_kknn_distance_weights`, computed by groups of equal size.
+
+    Returns one 1-D array per cell (a row of its group's weight matrix),
+    bit-identical to ``_kknn_distance_weights(pruned_distances[i])``.
+    """
+    out = [None] * len(pruned_distances)
+    lengths = np.fromiter((len(d) for d in pruned_distances), dtype=np.intp, count=len(pruned_distances))
+    for k in np.unique(lengths):
+        sel = np.flatnonzero(lengths == k)
+        if k == 0:
+            for i in sel:
+                out[i] = _kknn_distance_weights(np.asarray(pruned_distances[i]))
+            continue
+        w2d = _kknn_weights_2d(np.stack([pruned_distances[i] for i in sel]))
+        for row, i in enumerate(sel):
+            out[i] = w2d[row]
+    return out
+
+
+def _kknn_groups(pruned_indices, cell_weights):
+    """Yield ``(cells, indices (n, k), weights (n, k))`` for each neighbourhood size k > 0."""
+    lengths = np.fromiter((len(ix) for ix in pruned_indices), dtype=np.intp, count=len(pruned_indices))
+    for k in np.unique(lengths):
+        if k == 0:
+            continue
+        sel = np.flatnonzero(lengths == k)
+        yield (
+            sel,
+            np.stack([pruned_indices[i] for i in sel]),
+            np.stack([np.asarray(cell_weights[i]) for i in sel]),
+        )
+
+
+def _kknn_weighted_average_rows(values: np.ndarray, idx2d: np.ndarray, w2d: np.ndarray) -> np.ndarray:
+    """Row-wise ``np.average(values[idx], axis=0, weights=w)`` for equal-size neighbourhoods.
+
+    Same dtype rule and arithmetic as ``np.average`` (product summed over the
+    neighbours in order, divided by the weight sum), so the result is identical.
+    """
+    if issubclass(values.dtype.type, (np.integer, np.bool_)):
+        result_dtype = np.result_type(values.dtype, w2d.dtype, "f8")
+    else:
+        result_dtype = np.result_type(values.dtype, w2d.dtype)
+    scl = w2d.sum(axis=1, dtype=result_dtype)
+    num = np.multiply(values[idx2d], w2d[:, :, None], dtype=result_dtype).sum(axis=1)
+    return num / scl[:, None]
+
+
+def _kknn_vote_rows(ref_labels, pruned_indices, cell_weights):
+    """Weighted majority vote per query cell over reference labels without missing values.
+
+    Equal to the dict tally in :func:`kknn_ingest`: votes are summed per (cell,
+    label) in neighbour order (``np.add.at``), the winner is the label with the
+    largest sum, ties going to the label seen first among the neighbours, and the
+    returned label is that neighbour's own element. Returns the list of winning
+    labels and an array of their summed weights (the confidence).
+    """
+    n_query = len(pruned_indices)
+    codes, uniques = pd.factorize(ref_labels)
+    n_cat = max(len(uniques), 1)
+    winner_ref = np.zeros(n_query, dtype=np.intp)
+    conf = np.empty(n_query, dtype=float)
+    conf_dtype = None
+    step_rows = max(1, (1 << 22) // n_cat)
+    for sel, idx2d, w2d in _kknn_groups(pruned_indices, cell_weights):
+        k = idx2d.shape[1]
+        conf_dtype = np.result_type(conf_dtype or w2d.dtype, w2d.dtype)
+        for c0 in range(0, len(sel), step_rows):
+            c1 = min(c0 + step_rows, len(sel))
+            nb = codes[idx2d[c0:c1]]
+            w = w2d[c0:c1]
+            m = c1 - c0
+            rows = np.repeat(np.arange(m), k)
+            cols = nb.ravel()
+            pos = np.tile(np.arange(k), m)
+            scores = np.zeros((m, n_cat), dtype=np.result_type(0, w.dtype))
+            np.add.at(scores, (rows, cols), w.ravel())
+            first = np.full((m, n_cat), k, dtype=np.intp)
+            np.minimum.at(first, (rows, cols), pos)
+            seen = first < k
+            best = np.max(np.where(seen, scores, -np.inf), axis=1, keepdims=True)
+            tied = seen & (scores == best)
+            win_code = np.argmin(np.where(tied, first, k), axis=1)
+            win_pos = first[np.arange(m), win_code]
+            winner_ref[sel[c0:c1]] = idx2d[c0:c1][np.arange(m), win_pos]
+            conf[sel[c0:c1]] = scores[np.arange(m), win_code]
+    labels = list(ref_labels[winner_ref]) if n_query else []
+    if conf_dtype is not None and conf_dtype != conf.dtype:
+        conf = conf.astype(conf_dtype)
+    return labels, conf
+
+
 def kknn_ingest(
     adata_query: sc.AnnData,
     adata_ref: sc.AnnData,
@@ -5497,11 +5590,19 @@ def kknn_ingest(
             from scipy.linalg import cholesky, solve_triangular
             from scipy.optimize import nnls
 
+        # Distance-type weights for all cells at once (bit-identical to calling
+        # _kknn_distance_weights per cell; rows grouped by neighbourhood size)
+        distance_weights = None
+        if barycenter in ("distance", "transform", "wasserstein"):
+            distance_weights = _kknn_distance_weights_list(pruned_distances)
+
         for i in range(N_query):
             idx = pruned_indices[i]
             dist = pruned_distances[i]
 
-            if barycenter == "distance" or barycenter == "transform":
+            if distance_weights is not None and barycenter != "wasserstein":
+                weights = distance_weights[i]
+            elif barycenter == "distance" or barycenter == "transform":
                 # Inverse distance weighting (default for transform if needed later, and distance)
                 weights = _kknn_distance_weights(dist)
             elif barycenter == "lle":
@@ -5534,13 +5635,17 @@ def kknn_ingest(
                     warnings.warn(
                         "Wasserstein barycenter not yet fully implemented. Falling back to distance-weighted."
                     )
-                weights = _kknn_distance_weights(dist)
+                weights = distance_weights[i]
             else:
                 # Unweighted fallback
                 weights = np.ones(len(idx)) / len(idx)
 
             cell_weights.append(weights)
 
+
+        # Vectorised transfer needs every neighbourhood non-empty (kkNN keeps at least
+        # min_neighbors); otherwise the per-cell loops keep their old errors.
+        all_nonempty = all(len(ix) > 0 for ix in pruned_indices)
 
         # 2. Map .obsm (Embeddings)
         for key in obsm_keys:
@@ -5584,16 +5689,19 @@ def kknn_ingest(
 
             query_coords = np.zeros((N_query, emb_dim))
 
-            for i in range(N_query):
-                idx = pruned_indices[i]
-                weights = cell_weights[i]
-                coords = ref_coords[idx]
-
-                if barycenter not in ["distance", "lle", "wasserstein", "transform"]:
+            if barycenter not in ["distance", "lle", "wasserstein", "transform"]:
+                for i in range(N_query):
                     # Unweighted mean fallback
-                    query_coords[i] = np.mean(coords, axis=0)
-                else:
-                    query_coords[i] = np.average(coords, axis=0, weights=weights)
+                    query_coords[i] = np.mean(ref_coords[pruned_indices[i]], axis=0)
+            elif not all_nonempty:
+                for i in range(N_query):
+                    query_coords[i] = np.average(
+                        ref_coords[pruned_indices[i]], axis=0, weights=cell_weights[i]
+                    )
+            else:
+                ref_coords_arr = np.asarray(ref_coords)
+                for sel, idx2d, w2d in _kknn_groups(pruned_indices, cell_weights):
+                    query_coords[sel] = _kknn_weighted_average_rows(ref_coords_arr, idx2d, w2d)
 
             adata_query.obsm[f"{key}_kknn"] = query_coords
 
@@ -5630,10 +5738,20 @@ def kknn_ingest(
                 adata_ref.obs[conf_key] = np.nan
                 continue
 
-            mapped_labels = []
-            confidences = []
+            if all_nonempty and not pd.isna(ref_labels).any():
+                # Vectorised vote (same result as the loop below: sequential sums in
+                # neighbour order, ties to the label seen first). The loop is kept for
+                # columns with missing labels, whose dict keys depend on the dtype.
+                mapped_labels, confidences = _kknn_vote_rows(
+                    ref_labels, pruned_indices, cell_weights
+                )
+                pruned_iter = range(0)
+            else:
+                mapped_labels = []
+                confidences = []
+                pruned_iter = range(N_query)
 
-            for i in range(N_query):
+            for i in pruned_iter:
                 idx = pruned_indices[i]
                 weights = cell_weights[i]
 
