@@ -2763,6 +2763,141 @@ def test_kknn_ingest_transform_uses_model_space():
         )
 
 
+
+def _ingest_weights_reference(pruned_distances):
+    """Per-cell distance weights as kknn_ingest computed them before vectorisation (oracle)."""
+    return [scmod._kknn_distance_weights(d) for d in pruned_distances]
+
+
+def _ingest_average_reference(values, pruned_indices, cell_weights):
+    """Per-cell ``np.average`` of the neighbours' embedding (oracle, the old loop)."""
+    out = np.zeros((len(pruned_indices), values.shape[1]))
+    for i, (idx, w) in enumerate(zip(pruned_indices, cell_weights)):
+        out[i] = np.average(values[idx], axis=0, weights=w)
+    return out
+
+
+def _ingest_vote_reference(ref_labels, pruned_indices, cell_weights):
+    """Dict-tally vote of kknn_ingest before vectorisation (oracle, verbatim)."""
+    mapped_labels, confidences = [], []
+    for idx, weights in zip(pruned_indices, cell_weights):
+        labels_i = ref_labels[idx]
+        vote_tally = {}
+        for lbl, w in zip(labels_i, weights):
+            vote_tally[lbl] = vote_tally.get(lbl, 0) + w
+        winner = max(vote_tally.items(), key=lambda x: x[1])
+        mapped_labels.append(winner[0])
+        confidences.append(winner[1])
+    return mapped_labels, confidences
+
+
+def _ragged_neighbourhoods(rng, n, n_ref, sizes, dtype, ties):
+    """Variable-size (pruned) neighbourhoods; ``ties`` draws distances from {0, 1, 2}."""
+    dists, idxs = [], []
+    for _ in range(n):
+        k = int(rng.choice(sizes))
+        d = rng.integers(0, 3, k).astype(dtype) if ties else rng.exponential(1.0, k).astype(dtype)
+        if not ties:
+            d[rng.random(k) < 0.05] = 0.0
+        dists.append(np.sort(d))
+        idxs.append(rng.integers(0, n_ref, k))
+    return dists, idxs
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("ties", [False, True])
+def test_kknn_ingest_vectorised_helpers_match_per_cell_loops(dtype, ties):
+    """Vectorised weights, weighted averages and votes equal kknn_ingest's former per-cell loops.
+
+    Strategy (Bolt equivalence oracle): ragged neighbourhoods of sizes 1..40
+    (both sides of NumPy's 8-element pairwise-summation block), coincident cells,
+    float32 and float64 distances, and with ``ties`` distances in {0, 1, 2} so
+    weighted votes tie exactly (the dict broke ties by first appearance). Labels:
+    Categorical, object strings, bool and int; embeddings float64, float32 and int.
+    Expected: weights, averages, labels and confidences identical element by element
+    (floats compared exactly, dtypes equal).
+    """
+    rng = np.random.default_rng(7 if ties else 3)
+    n_ref, n = 400, 600
+    dists, idxs = _ragged_neighbourhoods(rng, n, n_ref, [1, 2, 3, 7, 8, 9, 16, 40], dtype, ties)
+
+    w_new = scmod._kknn_distance_weights_list(dists)
+    w_ref = _ingest_weights_reference(dists)
+    for a, b in zip(w_new, w_ref):
+        assert a.dtype == b.dtype
+        np.testing.assert_array_equal(a, b)
+
+    for emb in (rng.normal(size=(n_ref, 2)), rng.normal(size=(n_ref, 3)).astype(np.float32),
+                rng.integers(-5, 5, (n_ref, 2))):
+        new = np.zeros((n, emb.shape[1]))
+        for sel, idx2d, w2d in scmod._kknn_groups(idxs, w_new):
+            new[sel] = scmod._kknn_weighted_average_rows(emb, idx2d, w2d)
+        np.testing.assert_array_equal(new, _ingest_average_reference(emb, idxs, w_ref))
+
+    cats = np.array(["T", "B", "NK", "Mono", "DC"], dtype=object)
+    raw = rng.integers(0, len(cats), n_ref)
+    for ref_labels in (pd.Categorical(cats[raw]), cats[raw].copy(), raw % 2 == 0, raw * 3):
+        labels, conf = scmod._kknn_vote_rows(ref_labels, idxs, w_new)
+        ref_lab, ref_conf = _ingest_vote_reference(ref_labels, idxs, w_ref)
+        assert labels == ref_lab
+        assert [type(x) for x in labels] == [type(x) for x in ref_lab]
+        ref_conf = np.asarray(ref_conf)
+        assert conf.dtype == ref_conf.dtype
+        np.testing.assert_array_equal(conf, ref_conf)
+
+
+def _ingest_pair(rng, n_ref=600, n_query=300):
+    """Reference with PCA, UMAP-like coords and labels (one with missing values), plus a query."""
+    G = 20
+    centres = rng.normal(scale=4, size=(6, G))
+    cr, cq = rng.integers(0, 6, n_ref), rng.integers(0, 6, n_query)
+    ref = AnnData((centres[cr] + rng.normal(size=(n_ref, G))).astype(np.float32))
+    qry = AnnData((centres[cq] + rng.normal(size=(n_query, G))).astype(np.float32))
+    sc.tl.pca(ref, n_comps=10)
+    ref.obsm["X_umap"] = rng.normal(size=(n_ref, 2)) + cr[:, None]
+    ref.obs["ct"] = pd.Categorical(np.array(list("ABCDEF"))[cr])
+    ref.obs["is_a"] = cr == 0
+    gappy = np.array(list("ABCDEF"), dtype=object)[cr]
+    gappy[rng.random(n_ref) < 0.1] = None
+    ref.obs["gappy"] = pd.Categorical(gappy)
+    return ref, qry
+
+
+@pytest.mark.parametrize("barycenter", ["distance", "lle", "wasserstein", "transform"])
+def test_kknn_ingest_vectorised_end_to_end_matches_loops(monkeypatch, barycenter):
+    """``kknn_ingest`` gives identical outputs with the vectorised helpers and with the old loops.
+
+    Strategy: run kknn_ingest twice on copies of the same data: once as is, once
+    with the three vectorised helpers monkeypatched to the per-cell reference loops.
+    Every barycenter mode is covered ('transform' without models falls back to
+    distance weights). Negative control: the 'gappy' column has missing labels and
+    must take the unchanged per-cell path in both runs.
+    Expected: identical mapped labels (and dtypes), confidences, embeddings and kknn_k.
+    """
+    def run(patched):
+        rng = np.random.default_rng(11)
+        ref, qry = _ingest_pair(rng)
+        with monkeypatch.context() as m:
+            if patched:
+                m.setattr(scmod, "_kknn_distance_weights_list", _ingest_weights_reference)
+                m.setattr(scmod, "_kknn_vote_rows", lambda lab, idx, w: _ingest_vote_reference(lab, idx, w))
+
+                def avg_rows(values, idx2d, w2d):
+                    return _ingest_average_reference(values, list(idx2d), list(w2d))
+
+                m.setattr(scmod, "_kknn_weighted_average_rows", avg_rows)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                kknn_ingest(qry, ref, obs_keys=["ct", "is_a", "gappy"], obsm_keys=["X_umap"],
+                            use_rep="X_pca", barycenter=barycenter)
+        return qry
+
+    new, old = run(False), run(True)
+    np.testing.assert_array_equal(new.obsm["X_umap_kknn"], old.obsm["X_umap_kknn"])
+    for col in ("ct_kknn", "is_a_kknn", "gappy_kknn", "mapping_confidence_ct_kknn",
+                "mapping_confidence_is_a_kknn", "mapping_confidence_gappy_kknn", "kknn_k"):
+        pd.testing.assert_series_equal(new.obs[col], old.obs[col])
+
 # =============================================================================
 # Lineage Coupling & Multiscale Coarsening
 # =============================================================================
