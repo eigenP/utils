@@ -3,6 +3,14 @@
 //   image : uint32[4] (z, C, Y, X) + C*Y*X uint8
 //   labels: uint32[3] (z, Y, X) [+ uint32[2] (stack, labels version) tag] + Y*X uint16
 //           (also labels_prev/next_to_js: slices z-1 / z+1, untagged)
+// Ortho mode (model "ortho" = three letters, e.g. "ZYX"): three panels, each
+// one plane through the cursor (ortho_position). Panel k's image / labels come
+// in image_to_js / labels_to_js (k = 0) or panel<k>_image_to_js / ..._labels_to_js;
+// the header's z is the plane's index along the panel's normal axis, Y / X its
+// rows / columns, and the labels tag is uint32[3] (stack, labels version, panel).
+// Panels are drawn at the physical aspect (ortho_spacing) but painted on the
+// voxel grid; an edit is sent as the panel's whole plane and copied here into
+// the other panels where they cross it (Python does not echo strokes).
 // Samples mode (sample_regions non-empty): each z is an unrelated 2D sample
 // centred in the common (Y, X); the padding is drawn striped and edits there
 // are refused (clicks) or clipped (brush, fill); Python zeroes it too.
@@ -20,6 +28,9 @@ const UNDO_MAX = 30;
 const MAX_LABEL = 65535; // labels travel as uint16: larger ids would wrap (65536 -> 0)
 // reserved annotated-background id when the model's `background` is on (Python BACKGROUND_ID)
 const BG_ID = 65535;
+// ortho: one colour per axis letter (the usual x red / y green / z blue), for each
+// panel's frame (its normal), its crosshair lines and axis arrows, and the sliders
+const AXIS_RGB = { X: "#ff6464", Y: "#5ee05e", Z: "#5aa8ff", C: "#ffb020", T: "#d77dff", S: "#2fd4d4" };
 const BG_RGB_A = [112, 112, 112], BG_RGB_B = [48, 48, 48]; // hatched neutral greys, not in the cell palette
 const PAD_RGB_A = [52, 40, 64], PAD_RGB_B = [24, 18, 32]; // samples mode: padding stripes (dark violet)
 const KEY_HELP = "keys (click the image first; they then stay in the widget): " +
@@ -50,21 +61,26 @@ function decodeLabels(v) {
   if (!b || b.byteLength < 12) return null;
   const copy = b.slice();
   const [z, y, x] = new Uint32Array(copy.buffer, 0, 3);
-  // tagged when 8 bytes longer than (z, Y, X) + body; headers are 12 or 20
-  // bytes, both fine for the uint16 body's 2-byte alignment
-  const tagged = copy.byteLength === 20 + 2 * y * x;
-  const [stack, epoch] = tagged ? new Uint32Array(copy.buffer, 12, 2) : [null, null];
-  return { z, y, x, stack, epoch, data: new Uint16Array(copy.buffer, tagged ? 20 : 12, y * x) };
+  // tagged when 8 bytes longer than (z, Y, X) + body, a panel's plane (ortho)
+  // when 12 bytes longer; headers are 12, 20 or 24 bytes, all fine for the
+  // uint16 body's 2-byte alignment
+  const tags = (copy.byteLength - 12 - 2 * y * x) / 4;
+  const nt = tags === 2 || tags === 3 ? tags : 0;
+  const t = nt ? new Uint32Array(copy.buffer, 12, nt) : [null, null, null];
+  return { z, y, x, stack: t[0], epoch: t[1], panel: nt === 3 ? t[2] : null,
+    data: new Uint16Array(copy.buffer, 12 + 4 * nt, y * x) };
 }
 
-// lb: {z, y, x, stack, epoch, data}; the tag is written when the slice had one
+// lb: {z, y, x, stack, epoch, panel, data}; the tag is written when the slice had one
 function encodeLabels(lb) {
   const { z, y, x, data } = lb;
   const tagged = lb.stack !== null && lb.stack !== undefined;
-  const off = tagged ? 20 : 12;
+  const panel = tagged && lb.panel !== null && lb.panel !== undefined;
+  const off = panel ? 24 : tagged ? 20 : 12;
   const buf = new ArrayBuffer(off + 2 * y * x);
   new Uint32Array(buf, 0, 3).set([z, y, x]);
-  if (tagged) new Uint32Array(buf, 12, 2).set([lb.stack, lb.epoch]);
+  if (panel) new Uint32Array(buf, 12, 3).set([lb.stack, lb.epoch, lb.panel]);
+  else if (tagged) new Uint32Array(buf, 12, 2).set([lb.stack, lb.epoch]);
   new Uint16Array(buf, off, y * x).set(data);
   return new DataView(buf);
 }
@@ -98,9 +114,39 @@ function el(tag, attrs = {}, children = []) {
 }
 
 function render({ model, el: root }) {
+  // ortho mode: three panels (normal axis, row axis, column axis) as show_zyx
+  // lays them out; otherwise one panel, the z slice. Fixed at construction.
+  const ortho = String(model.get("ortho") || "").toUpperCase();
+  const isOrtho = ortho.length === 3;
+  const LAYOUT = isOrtho
+    ? [[ortho[0], ortho[1], ortho[2]], [ortho[2], ortho[1], ortho[0]], [ortho[1], ortho[0], ortho[2]]]
+    : [["Z", "Y", "X"]];
+  const panels = LAYOUT.map(([normal, rows, cols], k) => ({
+    k, normal, rows, cols, name: cols + rows, // "XY", "ZY", "XZ", ...
+    imgKey: k ? `panel${k}_image_to_js` : "image_to_js",
+    labKey: k ? `panel${k}_labels_to_js` : "labels_to_js",
+    img: null, // {z,c,y,x,data}: z is the plane's index along `normal`
+    lab: null, // {z,y,x,stack,epoch,panel,data}
+    div: null,
+    imgCanvas: el("canvas", { class: "lbl-img" }),
+    labCanvas: el("canvas", { class: "lbl-lab" }),
+    adjCanvas: el("canvas", { class: "lbl-adj" }),
+    curCanvas: el("canvas", { class: "lbl-cur" }),
+  }));
+  const P0 = panels[0];
+  // the panel showing a z slice as rows Y, columns X: z±1 outlines, "clear slice"
+  // (none in an order such as "ZXY", whose z panel is transposed)
+  const zPanel = panels.find((P) => P.rows === "Y" && P.cols === "X");
+  // the cursor's letters: the ortho letters, then Z / Y / X not among them
+  const cursorLetters = isOrtho ? ortho + "ZYX".replace(new RegExp(`[${ortho}]`, "g"), "") : "";
+  // C, S, T have no physical size (display-only spacing); labels have no C axis
+  const physical = (a) => "ZYX".includes(a);
+  const hasC = (P) => P.rows === "C" || P.cols === "C";
+  // the track tools' plane delete needs a plane of one stack's Z / Y / X axes
+  const spatialPanel = (P) => physical(P.normal) && physical(P.rows) && physical(P.cols);
+  const canvasesOf = (P) => [P.imgCanvas, P.labCanvas, P.adjCanvas, P.curCanvas];
+
   const state = {
-    img: null, // {z,c,y,x,data}
-    lab: null, // {z,y,x,data}
     prev: null, next: null, // labels of slices z-1 / z+1 (onion skin) or null
     undo: [],
     trackLive: new Set(), // track-op serials already mirrored into undo (Python's last track_undo_ids)
@@ -110,27 +156,49 @@ function render({ model, el: root }) {
     painting: false, panning: false, spaceDown: false,
     last: null, stroke: null, strokeStart: null, strokeUndo: null,
     cursor: null, userView: false,
+    sp: null, // the panel of the stroke in progress
+    hover: null, // {P, x, y}: the voxel under the pointer
+    scrub: null, // ortho: the panel of an Alt+drag that moves the cursor
+    hit: null, // the panel of the last click
   };
+  // the labels of the panel being edited: the stroke's, else the last clicked one, else panel 0
+  Object.defineProperty(state, "lab", { get: () => (state.sp || state.hit || P0).lab });
 
   // ---------------------------------------------------------------- layout
   root.classList.add("lbl-annot");
+  if (isOrtho) root.classList.add("lbl-ortho");
   root.style.position = "relative";
+  const keyHelp = KEY_HELP + (isOrtho ? "; ortho: Alt+click / Alt+drag or c (pointer over a panel) move the cursor, " +
+    "ArrowUp/Down step the plane of the panel under the pointer, h crosshairs" : "");
   const toolbar = el("div", { class: "lbl-toolbar" });
   const chanPanel = el("div", { class: "lbl-channels" });
-  const viewport = el("div", { class: "lbl-viewport", tabindex: "0", "data-lm-suppress-shortcuts": "true", role: "application", "aria-label": "label annotator: image and labels; " + KEY_HELP });
+  const viewport = el("div", { class: "lbl-viewport", tabindex: "0", "data-lm-suppress-shortcuts": "true", role: "application", "aria-label": "label annotator: image and labels; " + keyHelp });
   const stage = el("div", { class: "lbl-stage" });
-  const imgCanvas = el("canvas", { class: "lbl-img" });
-  const labCanvas = el("canvas", { class: "lbl-lab" });
-  const adjCanvas = el("canvas", { class: "lbl-adj" });
-  const curCanvas = el("canvas", { class: "lbl-cur" });
-  stage.append(imgCanvas, labCanvas, adjCanvas, curCanvas);
+  if (isOrtho) {
+    for (const P of panels) {
+      P.div = el("div", { class: "lbl-panel", "data-panel": String(P.k), "data-plane": P.name });
+      P.div.append(...canvasesOf(P));
+      Object.assign(P.div.style, { position: "absolute", left: "0", top: "0" });
+      stage.appendChild(P.div);
+    }
+  } else {
+    stage.append(...canvasesOf(P0));
+  }
   viewport.appendChild(stage);
+  // ortho: crosshairs, panel names and the brush ring, drawn at screen resolution over the stage
+  const ovCanvas = el("canvas", { class: "lbl-overlay" });
+  if (isOrtho) {
+    Object.assign(ovCanvas.style, { position: "absolute", left: "0", top: "0", pointerEvents: "none" });
+    viewport.appendChild(ovCanvas);
+  }
   // Geometry-critical styles inline, so painting coordinates stay correct even
   // if the host does not inject the stylesheet.
   Object.assign(viewport.style, { position: "relative", overflow: "hidden", touchAction: "none" });
   Object.assign(stage.style, { position: "absolute", left: "0", top: "0", transformOrigin: "0 0" });
-  for (const c of [imgCanvas, labCanvas, adjCanvas, curCanvas]) {
-    Object.assign(c.style, { position: "absolute", left: "0", top: "0", imageRendering: "pixelated" });
+  for (const P of panels) {
+    for (const c of canvasesOf(P)) {
+      Object.assign(c.style, { position: "absolute", left: "0", top: "0", imageRendering: "pixelated" });
+    }
   }
   const zRow = el("div", { class: "lbl-zrow" });
   const statusBar = el("div", { class: "lbl-status" });
@@ -143,9 +211,11 @@ function render({ model, el: root }) {
   const toolTitles = {
     picker: "picker (p): click a mask to edit it: its id becomes the active id and stays active for brush / fill / eraser strokes until n (new)",
     background: "background brush (g): paint annotated background (open scribbles, not filled)",
-    delete: "delete mask (x): click a mask to remove it on this slice; shift+click: in ALL slices",
+    delete: isOrtho ? "delete mask (x): click a mask to remove it in that panel's plane; shift+click: in ALL slices"
+      : "delete mask (x): click a mask to remove it on this slice; shift+click: in ALL slices",
     merge: "merge track (m): click a mask; its id becomes the active id in ALL slices",
-    split: "split track here (s): click a mask; its voxels on this and later slices get a new id",
+    split: isOrtho ? "split track (s): click a mask; its voxels at the clicked voxel's z and later get a new id"
+      : "split track here (s): click a mask; its voxels on this and later slices get a new id",
   };
   const bgOn = () => !!model.get("background") && model.get("mode") !== "semantic";
   const maxCellId = () => (bgOn() ? BG_ID - 1 : MAX_LABEL);
@@ -163,7 +233,7 @@ function render({ model, el: root }) {
   const classSelect = el("select", { class: "lbl-class", "aria-label": "active class" });
   classSelect.addEventListener("change", () => { model.set("active_label", parseInt(classSelect.value)); model.save_changes(); });
   const newBtn = el("button", { class: "lbl-btn", text: "new", title: "new label id (n)", onclick: () => { model.set("new_label_trigger", (model.get("new_label_trigger") || 0) + 1); model.save_changes(); } });
-  const radius = el("input", { type: "range", min: "0", max: "50", class: "lbl-radius", title: "brush radius ([ / ])", "aria-label": "brush radius" });
+  const radius = el("input", { type: "range", min: "0", max: "50", class: "lbl-radius", title: isOrtho ? "brush radius ([ / ]), in voxels of the finest axis: a circle in physical units" : "brush radius ([ / ])", "aria-label": "brush radius" });
   radius.addEventListener("input", () => { model.set("brush_radius", parseInt(radius.value)); model.save_changes(); });
   const opacity = el("input", { type: "range", min: "0", max: "100", class: "lbl-opacity", title: "label opacity", "aria-label": "label opacity" });
   opacity.addEventListener("input", () => { model.set("opacity", parseInt(opacity.value) / 100); model.save_changes(); });
@@ -181,14 +251,18 @@ function render({ model, el: root }) {
   // labels layer visibility (key v): hides the labels, background hatching and
   // z±1 outlines (opacity 0 does not hide background or outline borders)
   const [showCb, showLbl] = mkToggle("show_labels", "labels", "show the labels (v); while hidden, edits on the image are refused");
-  const [adjCb, adjLbl] = mkToggle("show_adjacent", "z±1", "outlines of slice z-1 (dotted) and z+1 (faint), in each id's colour");
+  const [adjCb, adjLbl] = mkToggle("show_adjacent", "z±1", isOrtho
+    ? "outlines of slice z-1 (dotted) and z+1 (faint), in each id's colour (on the panel showing a z slice)"
+    : "outlines of slice z-1 (dotted) and z+1 (faint), in each id's colour");
+  const [xhCb, xhLbl] = mkToggle("show_crosshair", "crosshair", "crosshair lines through the cursor (h)");
   // keep label = auto_increment off: the active id is not advanced after strokes / fills
   const keepCb = el("input", { type: "checkbox", class: "lbl-keep_label" });
   keepCb.addEventListener("change", () => { model.set("auto_increment", !keepCb.checked); model.save_changes(); });
   const keepLbl = el("label", { class: "lbl-toggle", title: "keep the active id after each stroke (paint one object across z)" }, [keepCb, document.createTextNode("keep label")]);
   const extentSpan = el("span", { class: "lbl-extent", title: "z extent of the active id" });
   const undoBtn = el("button", { class: "lbl-btn", text: "undo", title: "undo (ctrl+z)", onclick: () => undo() });
-  const clearBtn = el("button", { class: "lbl-btn", text: "clear slice", onclick: () => clearSlice() });
+  const clearBtn = el("button", { class: "lbl-btn", text: "clear slice", title: isOrtho ? "clear the z slice at the cursor" : "", onclick: () => clearSlice() });
+  if (!isOrtho) clearBtn.removeAttribute("title");
   const fitBtn = el("button", { class: "lbl-btn", text: "fit", title: "reset zoom (0)", onclick: () => fit() });
   const chanBtn = el("button", { class: "lbl-btn lbl-active", text: "channels", title: "show / hide the channel controls", onclick: () => {
     const hide = chanPanel.style.display !== "none";
@@ -199,8 +273,8 @@ function render({ model, el: root }) {
   toolbar.append(
     el("span", { class: "lbl-sep" }), labelInput, classSelect, newBtn, keepLbl, extentSpan,
     el("span", { class: "lbl-sep" }), el("span", { text: "r" }), radius, showLbl, el("span", { text: "α" }), opacity,
-    fillLbl, owLbl, olLbl, adjLbl, undoBtn, clearBtn, fitBtn, chanBtn,
-    el("span", { class: "lbl-help", text: "?", title: KEY_HELP }),
+    fillLbl, owLbl, olLbl, adjLbl, ...(isOrtho ? [xhLbl] : []), undoBtn, clearBtn, fitBtn, chanBtn,
+    el("span", { class: "lbl-help", text: "?", title: keyHelp }),
   );
 
   const zSlider = el("input", { type: "range", min: "0", max: "0", class: "lbl-z", "aria-label": "z slice" });
@@ -217,6 +291,124 @@ function render({ model, el: root }) {
   const sNext = el("button", { class: "lbl-btn lbl-step", text: "›", title: "next stack (PageDown)", onclick: () => stepStack(1) });
   const stackGroup = el("span", { class: "lbl-group" }, [el("span", { text: "stack" }), sPrev, stackSel, sNext]);
   zRow.append(stackGroup, zGroup);
+  // ortho: one cursor slider per cursor axis (z is the cursor's Z, so the z group is hidden)
+  const axisRows = {};
+  // the layout glyph: the three panels as show_zyx places them, framed in their normal's colour
+  const glyph = el("canvas", { class: "lbl-orthomap", title: isOrtho
+    ? `panels: ${panels.map((P) => `${P.name} (normal ${P.normal.toLowerCase()})`).join(", ")}; each panel is framed in ` +
+      "the colour of its normal axis, its crosshair lines in the colours of the panels they show" : "" });
+  if (isOrtho) {
+    zRow.appendChild(glyph);
+    for (const a of cursorLetters) {
+      const lc = a.toLowerCase();
+      const sl = el("input", { type: "range", min: "0", max: "0", class: `lbl-pos lbl-pos-${lc}`, "aria-label": `cursor ${lc}` });
+      sl.addEventListener("input", () => { const pos = cursorPos(); pos[a] = parseInt(sl.value); setCursor(pos); });
+      const prev = el("button", { class: "lbl-btn lbl-step", text: "‹", title: `cursor ${lc} - 1`, onclick: () => stepAxis(a, -1) });
+      const next = el("button", { class: "lbl-btn lbl-step", text: "›", title: `cursor ${lc} + 1`, onclick: () => stepAxis(a, 1) });
+      const txt = el("span", { class: "lbl-poslabel" });
+      const name = el("span", { class: "lbl-axisname", text: lc });
+      name.style.color = AXIS_RGB[a] || "";
+      const g = el("span", { class: "lbl-group lbl-axis", "data-axis": a }, [name, prev, sl, next, txt]);
+      axisRows[a] = { g, sl, txt };
+      zRow.appendChild(g);
+    }
+  }
+
+  // ------------------------------------------------------------ ortho geometry
+  // display voxel size of each ortho letter (C / S / T: display-only, from Python)
+  const spacing = () => {
+    const s = model.get("ortho_spacing") || {}, o = {};
+    for (const a of ortho) o[a] = s[a] || 1;
+    return o;
+  };
+  // the stage unit and the brush's voxel: the finest Z / Y / X size (all three letters without one)
+  const finest = () => {
+    const s = spacing(), ph = [...ortho].filter(physical);
+    return Math.min(...(ph.length ? ph : [...ortho]).map((a) => s[a]));
+  };
+  const dims = () => {
+    const s = model.get("ortho_shape") || {}, o = {};
+    for (const a of cursorLetters) o[a] = s[a] ?? 1;
+    return o;
+  };
+  // the cursor as {letter: index} (the ortho letters and Z / Y / X)
+  function cursorPos() {
+    const p = model.get("ortho_position") || {}, o = {};
+    for (const a of cursorLetters) o[a] = p[a] ?? 0;
+    return o;
+  }
+  function setCursor(pos) {
+    const cur = cursorPos();
+    if ([...cursorLetters].every((a) => pos[a] === cur[a])) return;
+    const v = {};
+    for (const a of cursorLetters) v[a] = pos[a];
+    model.set("ortho_position", v); model.save_changes();
+  }
+  // move the cursor to voxel (x, y) of panel P (along P's two axes); not mid-stroke,
+  // whose plane must stay where it is
+  function moveCursorTo(P, x, y) {
+    if (state.painting) return;
+    const n = dims(), pos = cursorPos();
+    pos[P.cols] = Math.min(Math.max(x, 0), n[P.cols] - 1);
+    pos[P.rows] = Math.min(Math.max(y, 0), n[P.rows] - 1);
+    setCursor(pos);
+  }
+  function stepAxis(a, d) {
+    if (state.painting) return;
+    const pos = cursorPos();
+    pos[a] = Math.min(Math.max(pos[a] + d, 0), dims()[a] - 1);
+    setCursor(pos);
+  }
+  // Panels in stage units (one unit = the finest voxel size): physical aspect,
+  // panel 1 right of panel 0 (shared rows), panel 2 below it (shared columns).
+  function layout() {
+    const n = dims(), s = spacing(), m = finest();
+    for (const a of ortho) n[a] = Math.max(1, n[a]);
+    const size = (P) => [n[P.cols] * s[P.cols] / m, n[P.rows] * s[P.rows] / m];
+    const [w0, h0] = size(panels[0]), [w1] = size(panels[1]), [, h2] = size(panels[2]);
+    const gap = Math.max(1, 0.02 * Math.max(w0 + w1, h0 + h2));
+    return { rects: [[0, 0, w0, h0], [w0 + gap, 0, w1, h0], [0, h0 + gap, w0, h2]], W: w0 + gap + w1, H: h0 + gap + h2 };
+  }
+  function applyLayout() {
+    const L = layout();
+    panels.forEach((P, k) => {
+      const [l, t, w, h] = L.rects[k];
+      Object.assign(P.div.style, { left: `${l}px`, top: `${t}px`, width: `${w}px`, height: `${h}px` });
+      for (const c of canvasesOf(P)) Object.assign(c.style, { width: `${w}px`, height: `${h}px` });
+    });
+    return L;
+  }
+  // the cursor's coordinates at voxel (x, y) of panel P
+  const coordsOf = (P, x, y) => ({ ...cursorPos(), [P.normal]: P.lab.z, [P.rows]: y, [P.cols]: x });
+
+  // the layout glyph (zRow): panel rectangles at their display aspect, the hovered one filled
+  function drawGlyph() {
+    if (!isOrtho) return;
+    const L = layout(), S = 44, dpr = window.devicePixelRatio || 1;
+    const f = S / Math.max(L.W, L.H), w = Math.max(8, Math.round(L.W * f)), h = Math.max(8, Math.round(L.H * f));
+    if (glyph.width !== w * dpr || glyph.height !== h * dpr) {
+      glyph.width = w * dpr; glyph.height = h * dpr;
+      Object.assign(glyph.style, { width: `${w}px`, height: `${h}px` });
+    }
+    const ctx = glyph.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const hov = state.hover?.P;
+    panels.forEach((P, k) => {
+      const [l, t, pw, ph] = L.rects[k].map((v) => v * f);
+      const col = AXIS_RGB[P.normal] || "#ccc";
+      ctx.globalAlpha = P === hov ? 0.55 : 0.22;
+      ctx.fillStyle = col; ctx.fillRect(l, t, pw, ph);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = col; ctx.lineWidth = 1.5;
+      ctx.strokeRect(l + 0.75, t + 0.75, Math.max(0, pw - 1.5), Math.max(0, ph - 1.5));
+      if (pw >= 14 && ph >= 9) {
+        ctx.fillStyle = "rgba(255, 255, 255, 0.95)";
+        ctx.font = "8px system-ui, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText(P.name, l + pw / 2, t + ph / 2);
+      }
+    });
+  }
 
   // ------------------------------------------------------------ channels UI
   // One row per channel. vmin / vmax are in DATA units (data_range gives each
@@ -374,12 +566,14 @@ function render({ model, el: root }) {
   }
 
   // -------------------------------------------------------------- drawing
-  function compose() {
-    const im = state.img;
+  function compose(P) {
+    const im = P.img;
     if (!im) return;
-    if (imgCanvas.width !== im.x || imgCanvas.height !== im.y) {
-      for (const c of [imgCanvas, labCanvas, adjCanvas, curCanvas]) { c.width = im.x; c.height = im.y; }
+    if (P.imgCanvas.width !== im.x || P.imgCanvas.height !== im.y) {
+      for (const c of canvasesOf(P)) { c.width = im.x; c.height = im.y; }
       fit();
+      // resizing cleared the label layers: redraw them when the labels match the new size
+      if (P.lab && P.lab.x === im.x && P.lab.y === im.y) { drawLabels(P); drawAdjacent(P); }
     }
     const vis = model.get("channel_visible") || [];
     const cols = model.get("channel_colors") || [];
@@ -401,7 +595,7 @@ function render({ model, el: root }) {
         acc[3 * p] += v * r; acc[3 * p + 1] += v * g; acc[3 * p + 2] += v * b;
       }
     }
-    const ctx = imgCanvas.getContext("2d");
+    const ctx = P.imgCanvas.getContext("2d");
     const out = ctx.createImageData(im.x, im.y);
     for (let p = 0; p < n; p++) {
       out.data[4 * p] = Math.min(255, acc[3 * p]);
@@ -410,7 +604,7 @@ function render({ model, el: root }) {
       out.data[4 * p + 3] = 255;
     }
     // samples mode: the padding around the sample is drawn as diagonal stripes
-    const reg = regionOf(im.z);
+    const reg = isOrtho ? null : regionOf(im.z);
     if (reg) {
       for (let y = 0; y < im.y; y++) for (let x = 0; x < im.x; x++) {
         if (y >= reg[0] && y < reg[1] && x >= reg[2] && x < reg[3]) continue;
@@ -437,12 +631,14 @@ function render({ model, el: root }) {
       d[p - 1] !== id || d[p + 1] !== id || d[p - W] !== id || d[p + W] !== id;
   }
 
-  function drawAdjacent() {
+  function drawAdjacent(P = zPanel) {
     // Onion skin: outlines of slice z-1 (dotted) and z+1 (faint), in each id's colour.
-    const ctx = adjCanvas.getContext("2d");
-    ctx.clearRect(0, 0, adjCanvas.width, adjCanvas.height);
-    if (!model.get("show_adjacent") || !state.lab) return;
-    const W = state.lab.x, H = state.lab.y;
+    // Ortho mode: on the panel showing a z slice (rows Y, columns X) only.
+    if (!P || P !== zPanel) return;
+    const ctx = P.adjCanvas.getContext("2d");
+    ctx.clearRect(0, 0, P.adjCanvas.width, P.adjCanvas.height);
+    if (!model.get("show_adjacent") || !P.lab) return;
+    const W = P.lab.x, H = P.lab.y;
     const out = ctx.createImageData(W, H);
     const cache = new Map();
     const bg = bgOn(); // background scribbles are not objects: no onion-skin outline
@@ -470,11 +666,11 @@ function render({ model, el: root }) {
     return 2 + (px >> 1) + rb;
   }
 
-  // Redraw the label layer, or only rect = [x0, y0, x1, y1] (inclusive, image
-  // pixels): painting redraws just the dirty rectangle of each stamp, so a
-  // pointer move costs the brush area, not the whole slice (R4-17).
-  function drawLabels(rect) {
-    const lb = state.lab;
+  // Redraw panel P's label layer, or only rect = [x0, y0, x1, y1] (inclusive,
+  // image pixels): painting redraws just the dirty rectangle of each stamp, so
+  // a pointer move costs the brush area, not the whole slice (R4-17).
+  function drawLabels(P, rect) {
+    const lb = P.lab;
     if (!lb) return;
     const d = lb.data, W = lb.x, H = lb.y;
     let x0 = 0, y0 = 0, x1 = W - 1, y1 = H - 1;
@@ -484,7 +680,7 @@ function render({ model, el: root }) {
       if (x1 < x0 || y1 < y0) return;
     }
     const rw = x1 - x0 + 1, rh = y1 - y0 + 1;
-    const ctx = labCanvas.getContext("2d");
+    const ctx = P.labCanvas.getContext("2d");
     const out = ctx.createImageData(rw, rh);
     const o4 = (x, y) => 4 * ((y - y0) * rw + (x - x0));
     const a = Math.round(255 * (model.get("opacity") ?? 0.45));
@@ -561,27 +757,101 @@ function render({ model, el: root }) {
   // samples mode: [y0, y1, x0, x1] of slice z's sample (null otherwise); edits
   // outside it (the padding) are refused or clipped, and Python drops them too
   const samplesMode = () => (model.get("sample_regions") || []).length > 0;
-  const regionOf = (z) => (model.get("sample_regions") || [])[z] || null;
+  const regionOf = (z) => (isOrtho ? null : (model.get("sample_regions") || [])[z] || null);
   const inRegion = (r, x, y) => !r || (y >= r[0] && y < r[1] && x >= r[2] && x < r[3]);
   const sampleName = (z) => (model.get("sample_names") || [])[z] ?? `sample ${z}`;
   function applyLabelVisibility() {
     const v = labelsShown() ? "" : "hidden";
-    labCanvas.style.visibility = v;
-    adjCanvas.style.visibility = v;
+    for (const P of panels) {
+      P.labCanvas.style.visibility = v;
+      P.adjCanvas.style.visibility = v;
+    }
   }
+  const brushTool = () => { const t = model.get("tool"); return t === "brush" || t === "eraser" || t === "background"; };
+  const ringColour = () => { const t = model.get("tool"); return t === "eraser" ? "#ff4040" : t === "background" ? "#a0a0a0" : "#ffffff"; };
 
   function drawCursor() {
-    const ctx = curCanvas.getContext("2d");
-    ctx.clearRect(0, 0, curCanvas.width, curCanvas.height);
+    if (isOrtho) { drawOverlay(); return; }
+    const ctx = P0.curCanvas.getContext("2d");
+    ctx.clearRect(0, 0, P0.curCanvas.width, P0.curCanvas.height);
     if (!state.cursor) return;
-    const t = model.get("tool");
-    if (t !== "brush" && t !== "eraser" && t !== "background") return;
+    if (!brushTool()) return;
     const r = model.get("brush_radius") ?? 2;
-    ctx.strokeStyle = t === "eraser" ? "#ff4040" : t === "background" ? "#a0a0a0" : "#ffffff";
+    ctx.strokeStyle = ringColour();
     ctx.lineWidth = Math.max(1 / state.zoom, 0.5);
     ctx.beginPath();
     ctx.arc(state.cursor[0] + 0.5, state.cursor[1] + 0.5, r + 0.5, 0, 2 * Math.PI);
     ctx.stroke();
+  }
+
+  // Ortho overlay (screen pixels): each panel's name, the crosshair through the
+  // cursor (voxel centres) and the brush ring, a circle in physical units.
+  function drawOverlay() {
+    if (!isOrtho) return;
+    const vw = viewport.clientWidth, vh = viewport.clientHeight, dpr = window.devicePixelRatio || 1;
+    const cw = Math.max(1, Math.round(vw * dpr)), ch = Math.max(1, Math.round(vh * dpr));
+    if (ovCanvas.width !== cw || ovCanvas.height !== ch) {
+      ovCanvas.width = cw; ovCanvas.height = ch;
+      ovCanvas.style.width = `${vw}px`; ovCanvas.style.height = `${vh}px`;
+    }
+    const ctx = ovCanvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, vw, vh);
+    const vr = viewport.getBoundingClientRect(), pos = cursorPos(), s = spacing();
+    const cross = model.get("show_crosshair") !== false;
+    const ring = state.hover && brushTool() ? state.hover : null;
+    for (const P of panels) {
+      if (!P.lab) continue;
+      const r = P.imgCanvas.getBoundingClientRect();
+      const L = r.left - vr.left, T = r.top - vr.top, fx = r.width / P.lab.x, fy = r.height / P.lab.y;
+      ctx.save();
+      ctx.beginPath(); ctx.rect(L, T, r.width, r.height); ctx.clip();
+      if (cross) {
+        // the vertical line is the plane normal to the columns' axis (that panel's colour), the horizontal one
+        // the plane normal to the rows' axis
+        const cx = Math.round(L + (pos[P.cols] + 0.5) * fx) + 0.5, cy = Math.round(T + (pos[P.rows] + 0.5) * fy) + 0.5;
+        ctx.globalAlpha = 0.75; ctx.lineWidth = 1;
+        ctx.strokeStyle = AXIS_RGB[P.cols]; ctx.beginPath(); ctx.moveTo(cx, T); ctx.lineTo(cx, T + r.height); ctx.stroke();
+        ctx.strokeStyle = AXIS_RGB[P.rows]; ctx.beginPath(); ctx.moveTo(L, cy); ctx.lineTo(L + r.width, cy); ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      // the frame in the colour of the panel's normal axis
+      ctx.strokeStyle = AXIS_RGB[P.normal]; ctx.lineWidth = 2;
+      ctx.strokeRect(L + 1, T + 1, Math.max(0, r.width - 2), Math.max(0, r.height - 2));
+      // panel name and plane index on a dark tag (legible on bright images), a swatch of the normal's colour
+      const tag = `${P.name} ${P.normal.toLowerCase()}=${P.lab.z}`;
+      ctx.font = "11px system-ui, sans-serif";
+      ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
+      ctx.fillRect(L, T, ctx.measureText(tag).width + 18, 16);
+      ctx.fillStyle = AXIS_RGB[P.normal]; ctx.fillRect(L + 4, T + 4, 8, 8);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+      ctx.fillText(tag, L + 15, T + 12);
+      // axis arrows from the panel's origin (index 0 of rows and columns): columns right, rows down
+      if (r.width >= 60 && r.height >= 60) {
+        const ox = L + 7, oy = T + 23, len = 18;
+        const arrow = (dx, dy, a) => {
+          ctx.strokeStyle = ctx.fillStyle = AXIS_RGB[a]; ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(ox + dx * len, oy + dy * len); ctx.stroke();
+          const hx = ox + dx * len, hy = oy + dy * len;
+          ctx.beginPath(); ctx.moveTo(hx + dx * 3, hy + dy * 3);
+          ctx.lineTo(hx - dy * 3 - dx * 2, hy - dx * 3 - dy * 2); ctx.lineTo(hx + dy * 3 - dx * 2, hy + dx * 3 - dy * 2);
+          ctx.fill();
+          ctx.font = "10px system-ui, sans-serif";
+          ctx.fillText(a.toLowerCase(), hx + dx * 5 + dy * 3 - 2, hy + dy * 9 + dx * 3);
+        };
+        arrow(1, 0, P.cols); arrow(0, 1, P.rows);
+      }
+      if (ring && ring.P === P) {
+        // radius (r + 0.5) finest voxels in physical units, as the brush stamps it
+        const R = ((model.get("brush_radius") ?? 2) + 0.5) * finest();
+        ctx.strokeStyle = ringColour(); ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.ellipse(L + (ring.x + 0.5) * fx, T + (ring.y + 0.5) * fy, R / s[P.cols] * fx, R / s[P.rows] * fy, 0, 0, 2 * Math.PI);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    drawGlyph();
   }
 
   function applyTransform() {
@@ -590,29 +860,53 @@ function render({ model, el: root }) {
   }
 
   function fit() {
-    if (!state.img) return;
+    let W, H;
+    if (isOrtho) {
+      if (!panels.some((P) => P.img || P.lab)) return;
+      ({ W, H } = applyLayout());
+    } else {
+      if (!P0.img) return;
+      W = P0.img.x; H = P0.img.y;
+    }
     const w = viewport.clientWidth || 512;
     // available height: the window minus what sits above the viewport (toolbar,
     // channels, z row; offsetTop is scroll independent) and the status lines below
     const maxH = Math.max(320, Math.min(window.innerHeight * 0.96 - viewport.offsetTop - 44, 4000));
-    state.zoom = Math.max(Math.min(w / state.img.x, maxH / state.img.y), 0.05);
-    viewport.style.height = `${Math.round(state.img.y * state.zoom)}px`;
-    state.panX = (w - state.img.x * state.zoom) / 2; state.panY = 0;
+    state.zoom = Math.max(Math.min(w / W, maxH / H), 0.05);
+    viewport.style.height = `${Math.round(H * state.zoom)}px`;
+    state.panX = (w - W * state.zoom) / 2; state.panY = 0;
     state.userView = false;
     applyTransform();
   }
-  const refit = () => { if (!state.userView) fit(); };
+  const refit = () => { if (!state.userView) fit(); else drawCursor(); };
   window.addEventListener("resize", refit);
   const ro = typeof ResizeObserver === "function" ? new ResizeObserver(refit) : null;
   ro?.observe(root);
   ro?.observe(viewport);
 
   // ------------------------------------------------------------- painting
-  function toPixel(ev) {
-    const r = imgCanvas.getBoundingClientRect();
-    const x = Math.floor(((ev.clientX - r.left) / r.width) * imgCanvas.width);
-    const y = Math.floor(((ev.clientY - r.top) / r.height) * imgCanvas.height);
+  // voxel (x, y) of panel P under the pointer (may be outside the panel)
+  function toPixel(P, ev) {
+    const r = P.imgCanvas.getBoundingClientRect();
+    const W = isOrtho ? P.lab.x : P.imgCanvas.width, H = isOrtho ? P.lab.y : P.imgCanvas.height;
+    const x = Math.floor(((ev.clientX - r.left) / r.width) * W);
+    const y = Math.floor(((ev.clientY - r.top) / r.height) * H);
     return [x, y];
+  }
+  // the panel under the pointer and the voxel there: {P, x, y, inside}; ortho:
+  // null between and outside the panels
+  function locate(ev) {
+    if (!isOrtho) {
+      if (!P0.lab) return null;
+      const [x, y] = toPixel(P0, ev);
+      return { P: P0, x, y, inside: x >= 0 && y >= 0 && x < P0.lab.x && y < P0.lab.y };
+    }
+    for (const P of panels) {
+      if (!P.lab) continue;
+      const [x, y] = toPixel(P, ev);
+      if (x >= 0 && y >= 0 && x < P.lab.x && y < P.lab.y) return { P, x, y, inside: true };
+    }
+    return null;
   }
 
   // [x0, y0, x1, y1] grown to hold another box (null: empty)
@@ -622,22 +916,28 @@ function render({ model, el: root }) {
   }
   const pad = (box, m) => (box ? [box[0] - m, box[1] - m, box[2] + m, box[3] + m] : null);
 
-  function stamp(cx, cy) {
-    const lb = state.lab;
+  // The brush: voxels (dx, dy) with (dx b)^2 + (dy a)^2 <= (r + 0.5)^2, where a, b
+  // are the panel's row / column voxel sizes over the finest size (ortho; 1
+  // otherwise): a circle in physical units, painted on the voxel grid.
+  function stamp(P, cx, cy) {
+    const lb = P.lab;
     const reg = regionOf(lb.z);
     const r = model.get("brush_radius") ?? 2;
-    state.dirty = grow(state.dirty, cx - r, cy - r, cx + r, cy + r);
+    let a = 1, b = 1;
+    if (isOrtho) { const s = spacing(), m = finest(); a = s[P.rows] / m; b = s[P.cols] / m; }
+    const ry = isOrtho ? Math.floor((r + 0.5) / a) : r, rx = isOrtho ? Math.floor((r + 0.5) / b) : r;
+    state.dirty = grow(state.dirty, cx - rx, cy - ry, cx + rx, cy + ry);
     const tool = model.get("tool");
     const eraser = tool === "eraser";
     const active = tool === "background" ? BG_ID : (model.get("active_label") ?? 1);
     const ow = !!model.get("overwrite");
     const r2 = (r + 0.5) * (r + 0.5);
-    for (let dy = -r; dy <= r; dy++) {
+    for (let dy = -ry; dy <= ry; dy++) {
       const y = cy + dy;
       if (y < 0 || y >= lb.y) continue;
-      for (let dx = -r; dx <= r; dx++) {
+      for (let dx = -rx; dx <= rx; dx++) {
         const x = cx + dx;
-        if (x < 0 || x >= lb.x || dx * dx + dy * dy > r2 || !inRegion(reg, x, y)) continue;
+        if (x < 0 || x >= lb.x || (dx * b) * (dx * b) + (dy * a) * (dy * a) > r2 || !inRegion(reg, x, y)) continue;
         const p = y * lb.x + x;
         state.stroke[p] = 1;
         if (eraser) {
@@ -649,12 +949,12 @@ function render({ model, el: root }) {
     }
   }
 
-  function line(x0, y0, x1, y1) {
+  function line(P, x0, y0, x1, y1) {
     const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0);
     const sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
     let err = dx + dy;
     for (;;) {
-      stamp(x0, y0);
+      stamp(P, x0, y0);
       if (x0 === x1 && y0 === y1) break;
       const e2 = 2 * err;
       if (e2 >= dy) { err += dy; x0 += sx; }
@@ -662,14 +962,14 @@ function render({ model, el: root }) {
     }
   }
 
-  function fillEnclosed() {
+  function fillEnclosed(P) {
     // Fill pixels enclosed by this stroke: flood the stroke's padded bounding
     // box from its border through non-stroke pixels; unreached pixels are inside.
     // Pixels of the active id are walls too, so a stroke that leaves a mask of
     // the active id and comes back into it (extending a picked mask) closes
     // against that mask: the bulge between the stroke and the mask is filled.
     // A new id has no pixels yet beyond this stroke's, so nothing changes for it.
-    const lb = state.lab, s = state.stroke, W = lb.x, H = lb.y;
+    const lb = P.lab, s = state.stroke, W = lb.x, H = lb.y;
     const active = model.get("active_label") ?? 1;
     let x0 = W, y0 = H, x1 = -1, y1 = -1;
     // only the stroke's bounding box (state.strokeBox) can hold stroke pixels
@@ -706,8 +1006,8 @@ function render({ model, el: root }) {
     }
   }
 
-  function floodFill(x, y) {
-    const lb = state.lab, W = lb.x, H = lb.y;
+  function floodFill(P, x, y) {
+    const lb = P.lab, W = lb.x, H = lb.y;
     const target = lb.data[y * W + x], active = model.get("active_label") ?? 1;
     if (target === active) return false;
     const reg = regionOf(lb.z); // the padding is a wall: a fill of 0 must not leak into it
@@ -726,12 +1026,13 @@ function render({ model, el: root }) {
     return true;
   }
 
-  // Slice undo entries {z, x0, y0, w, h, data}: a full snapshot while the edit
-  // runs, then compacted to the bounding box of the pixels it changed (R4-17),
-  // so 30 entries cost a few strokes' area instead of 30 full slices.
-  function pushUndo() {
-    const lb = state.lab;
-    const entry = { z: lb.z, x0: 0, y0: 0, w: lb.x, h: lb.y, data: lb.data.slice() };
+  // Slice undo entries {panel, z, x0, y0, w, h, data}: a full snapshot while the
+  // edit runs, then compacted to the bounding box of the pixels it changed
+  // (R4-17), so 30 entries cost a few strokes' area instead of 30 full slices.
+  // z is the plane's index along the panel's normal (the z slice outside ortho mode).
+  function pushUndo(P) {
+    const lb = P.lab;
+    const entry = { panel: P.k, z: lb.z, x0: 0, y0: 0, w: lb.x, h: lb.y, data: lb.data.slice() };
     state.undo.push(entry);
     if (state.undo.length > UNDO_MAX) state.undo.shift();
     return entry;
@@ -739,8 +1040,8 @@ function render({ model, el: root }) {
 
   // Shrink a full snapshot to the changed box; drop it when nothing changed.
   // Returns the changed box [x0, y0, x1, y1] or null.
-  function compactUndo(entry) {
-    const lb = state.lab;
+  function compactUndo(P, entry) {
+    const lb = P.lab;
     if (!entry || !lb || entry.w !== lb.x || entry.h !== lb.y) return null;
     const W = lb.x, H = lb.y, old = entry.data, d = lb.data;
     let x0 = W, y0 = H, x1 = -1, y1 = -1;
@@ -765,7 +1066,7 @@ function render({ model, el: root }) {
   // A stack was requested (toolbar, PageUp / PageDown, selector, or Python)
   // but its slice has not arrived: the shown slice belongs to another stack,
   // so edits on it are refused (R4-01). Untagged slices cannot tell.
-  const loading = () => !!state.lab && state.lab.stack !== null && state.lab.stack !== (model.get("stack") ?? 0);
+  const loading = () => !!P0.lab && P0.lab.stack !== null && P0.lab.stack !== (model.get("stack") ?? 0);
   function loadingMsg() {
     const k = model.get("stack") ?? 0;
     const name = (model.get("stack_names") || [])[k] ?? `stack ${k}`;
@@ -778,11 +1079,64 @@ function render({ model, el: root }) {
     setStatus(on ? loadingMsg() : `${(model.get("stack_names") || [])[model.get("stack") ?? 0] ?? "stack"} loaded`);
   }
 
-  function send() {
-    const lb = state.lab;
+  // Labels have no C axis: in a panel with C as rows or columns every C line
+  // holds the same labels. Spread the pixels changed since P.base (the panel as
+  // Python has it) along C, the last changed line winning (as Python reads it).
+  function bcastC(P) {
+    if (!hasC(P) || !P.base || !P.lab || P.base.length !== P.lab.data.length) return false;
+    const lb = P.lab, W = lb.x, d = lb.data, byRows = P.rows === "C";
+    const nC = byRows ? lb.y : W, nO = byRows ? W : lb.y;
+    const at = (c, o) => (byRows ? c * W + o : o * W + c);
+    let any = false;
+    for (let o = 0; o < nO; o++) {
+      let v = -1;
+      for (let c = 0; c < nC; c++) { const q = at(c, o); if (d[q] !== P.base[q]) v = d[q]; }
+      if (v < 0) continue;
+      for (let c = 0; c < nC; c++) d[at(c, o)] = v;
+      any = true;
+    }
+    return any;
+  }
+  const rebase = (P) => { if (hasC(P) && P.lab) P.base = P.lab.data.slice(); };
+
+  function send(P) {
+    const lb = P.lab;
+    if (bcastC(P)) drawLabels(P);
+    rebase(P);
     state.lastSent = encodeLabels(lb);
     model.set("labels_from_js", state.lastSent);
     model.save_changes();
+    propagate(P);
+  }
+
+  // Ortho: copy panel P's plane into the other panels where they cross it (a
+  // line along the third axis), and redraw what changed there. Python stores
+  // the whole plane, so the panels and the volume agree without an echo.
+  function propagate(P) {
+    if (!isOrtho || !P.lab) return;
+    const ext = (Q, a) => (Q.rows === a ? Q.lab.y : Q.cols === a ? Q.lab.x : null);
+    for (const Q of panels) {
+      if (Q === P || !Q.lab || Q.lab.stack !== P.lab.stack || Q.lab.epoch !== P.lab.epoch) continue;
+      const t = ortho.replace(P.normal, "").replace(Q.normal, "");
+      const n = ext(P, t);
+      // planes of another geometry (a stack switch in flight) do not cross
+      if (n !== ext(Q, t) || P.lab.z >= ext(Q, P.normal) || Q.lab.z >= ext(P, Q.normal)) continue;
+      const co = { [P.normal]: P.lab.z, [Q.normal]: Q.lab.z };
+      let lo = Infinity, hi = -1;
+      for (let v = 0; v < n; v++) {
+        co[t] = v;
+        const src = P.lab.data[co[P.rows] * P.lab.x + co[P.cols]];
+        const q = co[Q.rows] * Q.lab.x + co[Q.cols];
+        if (Q.lab.data[q] === src) continue;
+        Q.lab.data[q] = src;
+        if (v < lo) lo = v; if (v > hi) hi = v;
+      }
+      if (hi < 0) continue;
+      if (bcastC(Q)) { rebase(Q); drawLabels(Q); continue; } // the line spread along Q's C axis
+      rebase(Q);
+      const box = Q.cols === t ? [lo, co[Q.rows], hi, co[Q.rows]] : [co[Q.cols], lo, co[Q.cols], hi];
+      drawLabels(Q, pad(box, redrawMargin()));
+    }
   }
 
   function onForeignLabels() {
@@ -791,13 +1145,18 @@ function render({ model, el: root }) {
     // this view's next stroke does not send back a stale copy that erases it.
     // Pixels of a stroke in progress here keep this view's values.
     const v = model.get("labels_from_js");
-    if (!v || v === state.lastSent || !state.lab) return;
+    if (!v || v === state.lastSent) return;
     const lb = decodeLabels(v);
-    if (!lb || lb.z !== state.lab.z || lb.x !== state.lab.x || lb.y !== state.lab.y) return;
-    if (lb.stack !== state.lab.stack || lb.epoch !== state.lab.epoch) return; // another stack / labels version
-    const d = state.lab.data, s = state.painting ? state.stroke : null;
+    if (!lb) return;
+    const P = isOrtho ? panels[lb.panel ?? -1] : P0;
+    if (!P || !P.lab) return;
+    if (lb.z !== P.lab.z || lb.x !== P.lab.x || lb.y !== P.lab.y) return;
+    if (lb.stack !== P.lab.stack || lb.epoch !== P.lab.epoch) return; // another stack / labels version
+    const d = P.lab.data, s = state.painting && state.sp === P ? state.stroke : null;
     for (let p = 0; p < d.length; p++) if (!s || !s[p]) d[p] = lb.data[p];
-    drawLabels();
+    if (!s) rebase(P);
+    drawLabels(P);
+    propagate(P);
   }
 
   function cancelStroke(why) {
@@ -807,6 +1166,7 @@ function render({ model, el: root }) {
     if (!state.painting) return;
     state.painting = false;
     state.stroke = null;
+    state.sp = null;
     const i = state.undo.indexOf(state.strokeUndo);
     if (i >= 0) state.undo.splice(i, 1);
     state.strokeUndo = null;
@@ -819,7 +1179,7 @@ function render({ model, el: root }) {
     const n = Math.max(state.trackN || 0, (model.get("track_request") || {}).n || 0) + 1;
     state.trackN = n;
     // the tag of the shown slice: Python refuses a request made on another stack
-    const lb = state.lab;
+    const lb = P0.lab;
     const tag = lb && lb.stack !== null ? { stack: lb.stack, epoch: lb.epoch } : {};
     model.set("track_request", { ...req, ...tag, n });
     model.save_changes();
@@ -855,8 +1215,7 @@ function render({ model, el: root }) {
   }
 
   function undo() {
-    const lb = state.lab;
-    if (!lb) return;
+    if (!P0.lab) return;
     for (let i = state.undo.length - 1; i >= 0; i--) {
       if (state.undo[i].track !== undefined) {
         // last operation was a whole-track merge/split: Python undoes it and
@@ -864,41 +1223,67 @@ function render({ model, el: root }) {
         trackRequest({ op: "undo", serial: state.undo[i].track });
         return;
       }
-      const u = state.undo[i];
-      if (u.z === lb.z) {
+      const u = state.undo[i], P = panels[u.panel || 0], lb = P && P.lab;
+      if (lb && u.z === lb.z) {
         // restore the entry's box (row by row) and redraw only around it
         for (let r = 0; r < u.h; r++) lb.data.set(u.data.subarray(r * u.w, (r + 1) * u.w), (u.y0 + r) * lb.x + u.x0);
         state.undo.splice(i, 1);
-        drawLabels(pad([u.x0, u.y0, u.x0 + u.w - 1, u.y0 + u.h - 1], redrawMargin())); send();
+        drawLabels(P, pad([u.x0, u.y0, u.x0 + u.w - 1, u.y0 + u.h - 1], redrawMargin())); send(P);
         return;
       }
     }
-    setStatus("nothing to undo on this slice");
+    setStatus(isOrtho ? "nothing to undo on the shown planes" : "nothing to undo on this slice");
   }
 
   function clearSlice() {
-    if (!state.lab) return;
+    const P = zPanel;
+    if (!P || !P.lab) return;
     if (loading()) { setStatus(loadingMsg()); return; }
-    const entry = pushUndo();
-    state.lab.data.fill(0);
-    compactUndo(entry);
-    drawLabels(); send();
+    const entry = pushUndo(P);
+    P.lab.data.fill(0);
+    compactUndo(P, entry);
+    drawLabels(P); send(P);
   }
 
   function setStatus(msg) { statusBar.textContent = msg; }
 
+  // the z of voxel (x, y) of panel P (split starts there)
+  const zOf = (P, x, y) => (isOrtho ? coordsOf(P, x, y).Z : P.lab.z);
+  // ortho pointer readout: panel, voxel indices and their physical position
+  function orthoReadout(P, x, y) {
+    const co = coordsOf(P, x, y), s = spacing(), unit = model.get("ortho_unit") || "px";
+    // physical positions of the Z / Y / X ortho letters; C by name, S / T by index only
+    const ph = [...ortho].filter(physical), n = dims();
+    const where = [...cursorLetters].filter((a) => n[a] > 1 || ortho.includes(a)).map((a) => {
+      if (a === "C") return `c=${co.C} (${(model.get("channel_names") || [])[co.C] ?? `ch${co.C}`})`;
+      return `${a.toLowerCase()}=${co[a]}`;
+    }).join(" ");
+    const um = ph.length
+      ? ` (${ph.map((a) => a.toLowerCase()).join(", ")} = ${ph.map((a) => fmtVal(co[a] * s[a])).join(", ")} ${unit})` : "";
+    return `${P.name} ${P.normal.toLowerCase()}=${P.lab.z}: ${where}${um} label=${P.lab.data[y * P.lab.x + x]}`;
+  }
+
   viewport.addEventListener("contextmenu", (e) => e.preventDefault());
   viewport.addEventListener("pointerdown", (ev) => {
     viewport.focus({ preventScroll: true });
-    if (!state.lab) return;
+    if (!P0.lab) return;
     if (ev.button === 1 || ev.button === 2 || state.spaceDown) {
       state.panning = true; state.last = [ev.clientX, ev.clientY];
       viewport.setPointerCapture?.(ev.pointerId);
       return;
     }
     if (ev.button !== 0) return;
-    const [x, y] = toPixel(ev);
-    if (x < 0 || y < 0 || x >= state.lab.x || y >= state.lab.y) return;
+    const h = locate(ev);
+    if (!h || !h.inside) return;
+    const { P, x, y } = h, lb = P.lab;
+    state.hit = P;
+    // ortho: Alt+click / Alt+drag moves the cursor (along this panel's two axes)
+    if (isOrtho && ev.altKey) {
+      state.scrub = P;
+      moveCursorTo(P, x, y);
+      viewport.setPointerCapture?.(ev.pointerId);
+      return;
+    }
     // the shown slice is the previous stack's: every tool (the picker too) would act on it
     if (loading()) { setStatus(loadingMsg()); return; }
     const t = model.get("tool");
@@ -906,12 +1291,12 @@ function render({ model, el: root }) {
     // padding is refused; a brush / eraser / background stroke may start
     // there and is clipped to the sample (stamp)
     const strokeTool = t === "brush" || t === "eraser" || t === "background";
-    if (!strokeTool && !inRegion(regionOf(state.lab.z), x, y)) {
-      setStatus(`${t} refused: padding, outside ${sampleName(state.lab.z)}`);
+    if (!strokeTool && !inRegion(regionOf(lb.z), x, y)) {
+      setStatus(`${t} refused: padding, outside ${sampleName(lb.z)}`);
       return;
     }
     if (t === "picker") {
-      const id = state.lab.data[y * state.lab.x + x];
+      const id = lb.data[y * lb.x + x];
       // the background id is never an active (cell) id: pick the background brush instead
       if (id === BG_ID && bgOn()) model.set("tool", "background");
       else model.set("active_label", id);
@@ -921,39 +1306,50 @@ function render({ model, el: root }) {
     // edits on hidden labels would be blind: refused (the picker above still works)
     if (!labelsShown()) { setStatus(`${t} refused: labels are hidden (v or the labels box shows them)`); return; }
     if (t === "delete") {
-      const id = state.lab.data[y * state.lab.x + x];
+      const id = lb.data[y * lb.x + x];
       if (id === 0) { setStatus("delete: click on a mask"); return; }
-      // shift+click: every slice; Python deletes (undoable via the track-op undo)
-      trackRequest({ op: "delete", id, z: ev.shiftKey ? null : state.lab.z });
+      // shift+click: every slice; Python deletes (undoable via the track-op undo);
+      // ortho: a click deletes in the clicked panel's plane (a C / S / T panel: as an
+      // edit of that plane, with the panel's undo)
+      if (isOrtho && !ev.shiftKey && !spatialPanel(P)) {
+        const entry = pushUndo(P);
+        for (let p = 0; p < lb.data.length; p++) if (lb.data[p] === id) lb.data[p] = 0;
+        compactUndo(P, entry);
+        drawLabels(P); send(P);
+        setStatus(`deleted label ${id} in ${P.name} ${P.normal.toLowerCase()}=${lb.z}`);
+        return;
+      }
+      trackRequest({ op: "delete", id, z: ev.shiftKey ? null : state.lab.z, ...(isOrtho && !ev.shiftKey ? { axis: P.normal } : {}) });
       return;
     }
     if (t === "merge" || t === "split") {
-      const id = state.lab.data[y * state.lab.x + x];
+      const id = lb.data[y * lb.x + x];
       const active = model.get("active_label") ?? 0;
       if (id === 0) { setStatus(`${t}: click on a mask`); return; }
       if (id === BG_ID && bgOn()) { setStatus(`${t} refused: id ${BG_ID} is annotated background, not a cell`); return; }
-      if (t === "split") { trackRequest({ op: "split", id, z: state.lab.z }); return; }
+      if (t === "split") { trackRequest({ op: "split", id, z: zOf(P, x, y) }); return; }
       if (active === 0) { setStatus("merge refused: active label is 0"); return; }
       if (active === id) { setStatus(`merge refused: clicked label ${id} is already the active label`); return; }
       trackRequest({ op: "merge", src: id, dst: active });
       return;
     }
     if (t === "fill") {
-      const entry = pushUndo();
-      if (floodFill(x, y)) {
-        const box = compactUndo(entry);
-        if (box) { drawLabels(pad(box, redrawMargin())); send(); }
+      const entry = pushUndo(P);
+      if (floodFill(P, x, y)) {
+        const box = compactUndo(P, entry);
+        if (box) { drawLabels(P, pad(box, redrawMargin())); send(P); }
       } else state.undo.splice(state.undo.indexOf(entry), 1);
       return;
     }
-    state.strokeUndo = pushUndo();
+    state.sp = P;
+    state.strokeUndo = pushUndo(P);
     state.painting = true;
-    state.stroke = new Uint8Array(state.lab.x * state.lab.y);
+    state.stroke = new Uint8Array(lb.x * lb.y);
     state.last = [x, y];
     state.dirty = null;
-    stamp(x, y);
+    stamp(P, x, y);
     state.strokeBox = state.dirty;
-    drawLabels(pad(state.dirty, redrawMargin()));
+    drawLabels(P, pad(state.dirty, redrawMargin()));
     viewport.setPointerCapture?.(ev.pointerId);
   });
   viewport.addEventListener("pointermove", (ev) => {
@@ -963,50 +1359,69 @@ function render({ model, el: root }) {
       applyTransform();
       return;
     }
-    if (!state.lab) return;
-    const [x, y] = toPixel(ev);
+    if (!P0.lab) return;
+    if (state.scrub) {
+      const [x, y] = toPixel(state.scrub, ev);
+      moveCursorTo(state.scrub, x, y);
+      return;
+    }
+    let P, x, y;
+    if (state.painting) {
+      P = state.sp;
+      [x, y] = toPixel(P, ev);
+    } else {
+      const h = locate(ev);
+      if (!h) { state.hover = null; drawCursor(); return; }
+      ({ P, x, y } = h);
+    }
     state.cursor = [x, y];
+    state.hover = { P, x, y };
+    const lb = P.lab;
     if (state.painting) {
       state.dirty = null;
-      line(state.last[0], state.last[1], x, y);
+      line(P, state.last[0], state.last[1], x, y);
       state.last = [x, y];
       const b = state.dirty;
       state.strokeBox = grow(state.strokeBox, b[0], b[1], b[2], b[3]);
-      drawLabels(pad(b, redrawMargin())); // only around this segment
+      drawLabels(P, pad(b, redrawMargin())); // only around this segment
     }
     drawCursor();
-    const inside = x >= 0 && y >= 0 && x < state.lab.x && y < state.lab.y;
+    const inside = x >= 0 && y >= 0 && x < lb.x && y < lb.y;
     // the readout replaces any refusal message: it says itself that the labels are hidden
+    const hidden = labelsShown() ? "" : " | labels hidden (v): edits refused";
     if (loading()) setStatus(loadingMsg());
-    else if (inside && !inRegion(regionOf(state.lab.z), x, y)) setStatus(`${sampleName(state.lab.z)}: padding (outside the sample)`);
-    else if (inside) setStatus(`z=${state.lab.z} y=${y} x=${x} label=${state.lab.data[y * state.lab.x + x]}` +
-      (labelsShown() ? "" : " | labels hidden (v): edits refused"));
+    else if (inside && !inRegion(regionOf(lb.z), x, y)) setStatus(`${sampleName(lb.z)}: padding (outside the sample)`);
+    else if (inside && isOrtho) setStatus(orthoReadout(P, x, y) + hidden);
+    else if (inside) setStatus(`z=${lb.z} y=${y} x=${x} label=${lb.data[y * lb.x + x]}` + hidden);
   });
   const endStroke = () => {
     if (state.panning) { state.panning = false; return; }
+    if (state.scrub) { state.scrub = null; return; }
     if (!state.painting) return;
     if (loading()) { cancelStroke("the stack changed"); return; }
+    const P = state.sp;
     state.painting = false;
+    state.sp = null;
     // only the cell brush closes and fills strokes; background strokes stay open scribbles
-    if (model.get("tool") === "brush" && model.get("auto_fill")) fillEnclosed();
+    if (model.get("tool") === "brush" && model.get("auto_fill")) fillEnclosed(P);
     state.stroke = null;
     // the fill stays inside the stroke's box + 1; redraw just that
-    drawLabels(pad(state.strokeBox, redrawMargin() + 1));
-    compactUndo(state.strokeUndo);
+    drawLabels(P, pad(state.strokeBox, redrawMargin() + 1));
+    compactUndo(P, state.strokeUndo);
     state.strokeUndo = null;
     state.strokeBox = null;
-    send();
+    send(P);
   };
   viewport.addEventListener("pointerup", endStroke);
   viewport.addEventListener("pointercancel", endStroke);
-  viewport.addEventListener("pointerleave", () => { state.cursor = null; drawCursor(); });
+  viewport.addEventListener("pointerleave", () => { state.cursor = null; state.hover = null; drawCursor(); });
   // Input capture (D17). A plain wheel zooms only while the viewport has focus
   // (after a click on it, or tabbing to it), so a notebook can be scrolled past
   // the widget; ctrl/meta + wheel (a trackpad pinch sets ctrlKey) always zooms.
   viewport.addEventListener("focus", () => { state.focused = true; });
   viewport.addEventListener("blur", () => { state.focused = false; state.spaceDown = false; });
   viewport.addEventListener("wheel", (ev) => {
-    if (!state.img) return;
+    if (!P0.img && !(isOrtho && panels.some((P) => P.img))) return;
     if (!(ev.ctrlKey || ev.metaKey) && !state.focused) return; // let the page scroll
     ev.preventDefault();
     const r = viewport.getBoundingClientRect();
@@ -1027,6 +1442,8 @@ function render({ model, el: root }) {
   viewport.addEventListener("keydown", (ev) => {
     if (handleKey(ev)) { ev.preventDefault(); ev.stopPropagation(); }
   });
+  // ArrowUp / ArrowDown: z, or in ortho mode the plane of the panel under the pointer (else panel 0)
+  const stepPlane = (d) => (isOrtho ? stepAxis((state.hover?.P || P0).normal, d) : stepZ(d));
   function handleKey(ev) {
     const k = ev.key;
     if (k === " " && !ev.ctrlKey && !ev.metaKey && !ev.altKey) { state.spaceDown = true; return true; }
@@ -1034,7 +1451,9 @@ function render({ model, el: root }) {
     if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (k === "ArrowLeft" || k === "ArrowRight")) {
       // Alt+Left/Right step z (and must not trigger browser back/forward);
       // z / stack keys do nothing during a stroke, which belongs to one slice
-      if (!state.painting) stepZ(k === "ArrowRight" ? 1 : -1);
+      if (state.painting) return true;
+      if (isOrtho) stepPlane(k === "ArrowRight" ? 1 : -1);
+      else stepZ(k === "ArrowRight" ? 1 : -1);
       return true;
     }
     // everything else only without modifiers: ctrl+s / ctrl+f / ctrl+p belong to
@@ -1043,6 +1462,12 @@ function render({ model, el: root }) {
     // not mid-stroke: the rest of the stroke would be painted blind
     if (k === "v") { if (!state.painting) { model.set("show_labels", !labelsShown()); model.save_changes(); } return true; }
     if (k === "o") { model.set("display", model.get("display") === "outlined" ? "filled" : "outlined"); model.save_changes(); return true; }
+    if (isOrtho && k === "c") {
+      // the cursor to the voxel under the pointer (the ortho viewers' key)
+      if (state.hover && !state.painting) moveCursorTo(state.hover.P, state.hover.x, state.hover.y);
+      return true;
+    }
+    if (isOrtho && k === "h") { model.set("show_crosshair", model.get("show_crosshair") === false); model.save_changes(); return true; }
     const map = { b: "brush", e: "eraser", f: "fill", p: "picker", x: "delete" };
     if (model.get("mode") !== "semantic") Object.assign(map, { m: "merge", s: "split" });
     if (bgOn()) map.g = "background";
@@ -1059,7 +1484,7 @@ function render({ model, el: root }) {
       return true;
     }
     if (k === "PageUp" || k === "PageDown") { if (!state.painting) stepStack(k === "PageDown" ? 1 : -1); return true; }
-    if (k === "ArrowUp" || k === "ArrowDown") { if (!state.painting) stepZ(k === "ArrowUp" ? 1 : -1); return true; }
+    if (k === "ArrowUp" || k === "ArrowDown") { if (!state.painting) stepPlane(k === "ArrowUp" ? 1 : -1); return true; }
     return false;
   }
   function stepStack(d) {
@@ -1099,6 +1524,7 @@ function render({ model, el: root }) {
     olCb.checked = model.get("display") === "outlined";
     adjCb.checked = !!model.get("show_adjacent");
     showCb.checked = labelsShown();
+    xhCb.checked = model.get("show_crosshair") !== false;
     refreshLabelsRow();
     keepCb.checked = !model.get("auto_increment");
     extentSpan.textContent = model.get("active_label_extent") || "";
@@ -1110,52 +1536,72 @@ function render({ model, el: root }) {
     zName.textContent = sm ? "sample" : "z";
     zPrev.title = sm ? "previous sample (ArrowDown)" : "previous slice (ArrowDown)";
     zNext.title = sm ? "next sample (ArrowUp)" : "next slice (ArrowUp)";
-    zGroup.style.display = shp[0] > 1 ? "" : "none";
+    zGroup.style.display = shp[0] > 1 && !isOrtho ? "" : "none";
     const sn = model.get("stack_names") || [];
     stackGroup.style.display = sn.length > 1 ? "" : "none";
-    zRow.style.display = shp[0] > 1 || sn.length > 1 ? "" : "none";
+    zRow.style.display = shp[0] > 1 || sn.length > 1 || isOrtho ? "" : "none";
     if (stackSel.options.length !== sn.length) {
       stackSel.innerHTML = "";
       sn.forEach((n, i) => stackSel.appendChild(el("option", { value: String(i), text: `${i + 1}/${sn.length} ${n}` })));
     }
     stackSel.value = String(model.get("stack") ?? 0);
-    adjLbl.style.display = shp[0] > 1 && !sm ? "" : "none"; // samples are unrelated: no z±1
+    adjLbl.style.display = shp[0] > 1 && !sm && zPanel ? "" : "none"; // samples are unrelated: no z±1
+    clearBtn.style.display = zPanel ? "" : "none";
+    if (isOrtho) {
+      const n = dims(), pos = cursorPos(), s = spacing(), unit = model.get("ortho_unit") || "px";
+      const names = model.get("channel_names") || [], stacks = model.get("stack_names") || [];
+      for (const ax of cursorLetters) {
+        const r = axisRows[ax];
+        r.g.style.display = n[ax] > 1 ? "" : "none";
+        r.sl.max = String(Math.max(0, n[ax] - 1));
+        r.sl.value = String(pos[ax]);
+        const where = ax === "C" ? names[pos[ax]] ?? `ch${pos[ax]}`
+          : ortho.includes(ax) && physical(ax) ? `${fmtVal(pos[ax] * s[ax])} ${unit}`
+            : "ST".includes(ax) ? stacks[model.get("stack") ?? 0] ?? "" : "";
+        r.txt.textContent = `${pos[ax]} / ${Math.max(0, n[ax] - 1)}` + (where ? ` (${where})` : "");
+      }
+      drawGlyph();
+    }
     const st = model.get("status");
     if (st) setStatus(st);
   }
 
-  function onImage() {
-    const im = decodeImage(model.get("image_to_js"));
+  function onImage(P) {
+    const im = decodeImage(model.get(P.imgKey));
     if (!im) return;
-    if (state.lab && (im.z !== state.lab.z || im.x !== state.lab.x || im.y !== state.lab.y)) cancelStroke("the slice changed");
-    state.img = im;
-    compose();
+    if (state.sp === P && P.lab && (im.z !== P.lab.z || im.x !== P.lab.x || im.y !== P.lab.y)) cancelStroke("the slice changed");
+    P.img = im;
+    compose(P);
   }
-  function onLabels() {
-    const lb = decodeLabels(model.get("labels_to_js"));
+  function onLabels(P) {
+    const lb = decodeLabels(model.get(P.labKey));
     if (!lb) return;
     checkEpoch();
-    cancelStroke("the slice was reloaded from Python");
-    if (!state.lab || state.lab.z !== lb.z) state.undo = state.undo.filter((u) => u.track !== undefined || u.z === lb.z);
-    state.lab = lb;
-    drawLabels();
-    drawAdjacent();
+    if (state.sp === P) cancelStroke("the slice was reloaded from Python");
+    if (!P.lab || P.lab.z !== lb.z) state.undo = state.undo.filter((u) => u.track !== undefined || (u.panel || 0) !== P.k || u.z === lb.z);
+    P.lab = lb;
+    rebase(P);
+    drawLabels(P);
+    drawAdjacent(P);
     syncLoading();
+    if (isOrtho) drawOverlay();
   }
   function onAdjacent() {
     state.prev = decodeLabels(model.get("labels_prev_to_js"));
     state.next = decodeLabels(model.get("labels_next_to_js"));
     drawAdjacent();
   }
+  const forPanels = (fn) => () => panels.forEach(fn);
 
   const handlers = [
-    ["change:image_to_js", onImage],
-    ["change:labels_to_js change:labels_rev", onLabels],
-    ["change:channel_visible change:solo_channel change:channel_colors change:gamma", () => { compose(); refreshChannels(); }],
+    ...panels.map((P) => [`change:${P.imgKey}`, () => onImage(P)]),
+    ...panels.map((P) => [`change:${P.labKey}`, () => onLabels(P)]),
+    ["change:labels_rev", forPanels(onLabels)],
+    ["change:channel_visible change:solo_channel change:channel_colors change:gamma", () => { panels.forEach(compose); refreshChannels(); }],
     // a new range arrives as a re-quantised image_to_js; only the controls change here
     ["change:vmin change:vmax change:data_range", refreshChannels],
     ["change:labels_prev_to_js change:labels_next_to_js", onAdjacent],
-    ["change:opacity change:outline_only change:display change:outline_px change:outline_border_px change:class_colors change:instance_palette change:mode change:background", () => { drawLabels(); drawAdjacent(); syncControls(); }],
+    ["change:opacity change:outline_only change:display change:outline_px change:outline_border_px change:class_colors change:instance_palette change:mode change:background", () => { panels.forEach((P) => { drawLabels(P); drawAdjacent(P); }); syncControls(); }],
     ["change:show_adjacent", () => { drawAdjacent(); syncControls(); }],
     ["change:show_labels", () => { applyLabelVisibility(); syncControls(); }],
     ["change:track_undo_ids", () => { if (!checkEpoch()) syncTrackUndo(); }],
@@ -1177,15 +1623,22 @@ function render({ model, el: root }) {
     ["change:labels_from_js", onForeignLabels],
     ["change:tool change:active_label change:brush_radius change:auto_fill change:auto_increment change:overwrite change:z change:stack change:stack_names change:shape_zyx change:class_names change:status change:active_label_extent change:counts_text", () => { syncControls(); drawCursor(); }],
     ["change:channel_names", buildChannels],
-    ["change:sample_regions change:sample_names", () => { compose(); syncControls(); }],
+    ["change:sample_regions change:sample_names", () => { panels.forEach(compose); syncControls(); }],
   ];
+  if (isOrtho) {
+    handlers.push(
+      ["change:ortho_position change:show_crosshair change:ortho_unit", () => { syncControls(); drawOverlay(); }],
+      // the panels' physical layout (another stack's shape or voxel sizes)
+      ["change:ortho_spacing change:ortho_shape change:shape_zyx", () => { applyLayout(); refit(); syncControls(); }],
+    );
+  }
   for (const [evt, fn] of handlers) for (const e of evt.split(" ")) model.on(e, fn);
 
   buildChannels();
   applyLabelVisibility();
   syncControls();
-  onImage();
-  onLabels();
+  panels.forEach(onImage);
+  panels.forEach(onLabels);
   onAdjacent();
   syncTrackUndo();
   requestAnimationFrame(fit);
@@ -1198,8 +1651,12 @@ function render({ model, el: root }) {
     model.save_changes();
   } catch (e) { /* no live kernel */ }
 
-  // read-only diagnostics (tests): bytes held by the slice undo entries
-  root.__lblDebug = { undoBytes: () => state.undo.reduce((s, u) => s + (u.data ? u.data.byteLength : 0), 0) };
+  // read-only diagnostics (tests): bytes held by the slice undo entries; ortho panels
+  root.__lblDebug = {
+    undoBytes: () => state.undo.reduce((s, u) => s + (u.data ? u.data.byteLength : 0), 0),
+    panels: () => panels.map((P) => ({ k: P.k, normal: P.normal, rows: P.rows, cols: P.cols, name: P.name,
+      z: P.lab ? P.lab.z : null, w: P.lab ? P.lab.x : null, h: P.lab ? P.lab.y : null })),
+  };
 
   return () => {
     delete root.__lblDebug;

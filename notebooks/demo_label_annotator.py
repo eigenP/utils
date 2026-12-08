@@ -171,6 +171,45 @@ def _(instance_widget, mo):
 
 
 @app.cell
+def _(mo):
+    mo.md("""
+    ## Orthogonal views (`ortho=`)
+
+    `ortho="ZYX"` shows three linked panels through a cursor, laid out like the
+    ortho viewers: XY (top left), ZY (right) and XZ (below). Every tool works in
+    every panel and edits the one label volume; the other panels show the edit
+    where they cross it. Panels are drawn at the physical aspect of
+    `pixel_sizes` (here z is 4x coarser than y / x), but strokes edit voxels: a
+    stroke in XZ paints voxels `(z, y_cursor, x)`, and the brush is a circle in
+    µm. Move the cursor with **Alt+click** / Alt+drag in a panel, **c** with the
+    pointer over a panel, ArrowUp / ArrowDown (the plane of the panel under the
+    pointer), the axis sliders, or `ortho_widget.ortho_position`
+    (`{"Z": z, "Y": y, "X": x}`). **h** toggles the crosshairs. Each panel is
+    framed in the colour of its normal axis (x red, y green, z blue), its
+    crosshair lines in the colours of the panels they show; the small glyph
+    above the panels repeats the layout.
+
+    Any three letters the input has work, e.g. `ortho="TYX"` for a movie (XT /
+    TY kymographs; strokes there write every frame), or `ortho="CYX"` for the
+    channels side by side (labels have no C axis: a stroke paints every
+    channel line). C / S / T have no physical size and are displayed with one
+    that keeps the panels about square.
+    """)
+    return
+
+
+@app.cell
+def _(LabelAnnotator, image, mo):
+    ortho_widget = LabelAnnotator(
+        image, axes="CZYX", ortho="ZYX", pixel_sizes=(1.0, 0.25, 0.25), brush_radius=3,
+        channel_names=["membrane", "organelle"], channel_colors=["#ff00ff", "#00ff00"],
+    )
+    ortho_ui = mo.ui.anywidget(ortho_widget)
+    ortho_ui
+    return
+
+
+@app.cell
 def _(LabelAnnotator, image, mo):
     semantic_widget = LabelAnnotator(
         image, axes="CZYX", mode="semantic", classes=["organelle", "cytosol", "background"],
