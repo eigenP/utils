@@ -25,12 +25,14 @@ Design
   labels: ``uint32[3] = (z, Y, X)`` header, optionally followed by the tag
   ``uint32[2] = (stack, labels version)``, then ``Y*X`` ``uint16``
   Labels > 65535 cannot be edited in the widget (checked on input).
-  Ortho mode (``ortho="ZYX"`` etc.): three panels, each one plane through the
-  cursor. Panel 0 travels in ``image_to_js`` / ``labels_to_js``, panels 1 and
-  2 in ``panel1_*`` / ``panel2_*``; the header's first field is the plane's
-  index along the panel's normal axis, Y / X are the panel's rows / columns,
-  and the tag is ``uint32[3] = (stack, labels version, panel)``. Edits come
-  back as whole planes with that tag (one message per stroke).
+  Ortho mode (``ortho="ZYX"``, ``"TYX"``, ...): three panels, each one plane
+  through the cursor. Panel 0 travels in ``image_to_js`` / ``labels_to_js``,
+  panels 1 and 2 in ``panel1_*`` / ``panel2_*``; the header's first field is
+  the plane's index along the panel's normal axis, Y / X are the panel's
+  rows / columns, and the tag is ``uint32[3] = (stack, labels version,
+  panel)``. Edits come back as whole planes with that tag (one message per
+  stroke). A panel with C as rows / columns carries all C channels, each
+  nonzero on its own line only; its labels repeat along C.
 - Stale edits (R4-01): Python tags the shown slice (``labels_to_js``) with
   the stack index and that stack's labels version (bumped by ``set_labels``);
   the browser echoes the tag of the slice it painted on in every edit
@@ -80,6 +82,7 @@ dependencies; also works in marimo WASM). ``tifffile`` is imported lazily by
 from __future__ import annotations
 
 import colorsys
+import itertools
 import re
 import struct
 import warnings
@@ -267,7 +270,7 @@ def _split_on(obj, letters: str, depth: int, letter: str):
     return parts, rest, 0
 
 
-def _split_input(image, axes):
+def _split_input(image, axes, t_is_axis: bool = False):
     """The unified input rule (STCZYX ``axes`` for the full logical data, however it is passed).
 
     ``axes`` lists the letters of the whole input. A list / tuple consumes the
@@ -282,10 +285,13 @@ def _split_input(image, axes):
     S x T combinations in the order of the letters in ``axes`` (the outer,
     i.e. earlier, letter varies slowest: S-major for STCZYX).
 
-    Returns ``(entries, letters, has_entries, default_names)``: one array (or
-    DataArray) per entry with dims ``letters`` (S and T removed), or a single
-    entry without S / T > 1; ``default_names`` is ``["s0 t0", ...]`` (``"t0"``
-    without S) when T > 1, else None.
+    Returns ``(entries, letters, has_entries, default_names, grid)``: one
+    array (or DataArray) per entry with dims ``letters`` (S and T removed), or
+    a single entry without S / T > 1; ``default_names`` is ``["s0 t0", ...]``
+    (``"t0"`` without S) when T > 1, else None; ``grid`` is ``[(letter,
+    size), ...]`` of the S / T letters in entry order (entry index = their
+    C-order ravel), which ortho mode uses for an S / T panel axis
+    (``t_is_axis``: T is an ortho axis, so no "T is treated as S" warning).
     """
     if _is_dataarray(image) and not isinstance(image, (list, tuple)):
         dims = [str(d) for d in image.dims]
@@ -310,6 +316,7 @@ def _split_input(image, axes):
     entries = [(image, letters, depth, ())]
     order = [a for a in letters if a in "ST"]
     t_size = 1
+    grid = []
     for letter in order:
         nxt = []
         for obj, lt, d, idx in entries:
@@ -317,8 +324,9 @@ def _split_input(image, axes):
             if letter == "T":
                 t_size = len(parts)
             nxt += [(p, rest, d2, idx + ((letter, k),)) for k, p in enumerate(parts)]
+        grid.append((letter, len(nxt) // max(1, len(entries))))
         entries = nxt
-    if t_size > 1:
+    if t_size > 1 and not t_is_axis:
         warnings.warn(
             f"image has T of size {t_size}: LabelAnnotator treats T as another sample / stack axis (like S), "
             "for display and annotation, not as time; entries follow the order of the letters in axes "
@@ -330,7 +338,7 @@ def _split_input(image, axes):
     names = None
     if t_size > 1:
         names = [" ".join(f"{letter.lower()}{k}" for letter, k in idx) for *_, idx in entries]
-    return out, rest, has_entries, names
+    return out, rest, has_entries, names, grid
 
 
 def _entry_labels(labels, n: int):
@@ -519,12 +527,13 @@ def _restore_axes(labels_zyx: np.ndarray, spatial_axes: str) -> np.ndarray:
 
 
 def _check_ortho(ortho) -> str:
-    """``""`` for None, else ``ortho`` upper-cased: three different letters, each one of Z, Y, X.
+    """``""`` for None, else ``ortho`` upper-cased: three different letters from STCZYX.
 
     Letters outside STCZYX, repeated letters and a length other than 3 raise
-    ``ValueError``; so do C (channels are composited, never an ortho axis)
-    and S / T (an ortho axis is a spatial axis of the label volume, and
-    labels have no S / T axis). Whether the input has the letters is checked
+    ``ValueError``. Any three letters are allowed (maintainer, 2026-12):
+    spatial ones, and C, S or T, which have no physical scale (they get a
+    display spacing that keeps the panels as isotropic as possible, see
+    :func:`_ortho_spacing`). Whether the input has the letters is checked
     once the input is unpacked.
     """
     if ortho is None:
@@ -534,13 +543,6 @@ def _check_ortho(ortho) -> str:
     o = ortho.upper()
     if len(o) != 3 or len(set(o)) != 3 or set(o) - set(_AXES):
         raise ValueError(f"ortho={ortho!r}: give three different axis letters from {_AXES}, e.g. 'ZYX'")
-    if "C" in o:
-        raise ValueError(f"ortho={ortho!r}: C is never an ortho axis (channels are composited in every panel)")
-    if set(o) & set("ST"):
-        raise ValueError(
-            f"ortho={ortho!r}: ortho axes must be the spatial axes Z, Y, X (in any order); "
-            "S / T as an ortho axis is not supported (labels have no S / T axis). "
-            "S and T stay entry axes: the stack selector shows one entry at a time")
     return o
 
 
@@ -569,23 +571,57 @@ def _plane(vol: np.ndarray, normal: str, index: int, rows: str, cols: str, lead:
     return np.swapaxes(v, -1, -2) if rest != [rows, cols] else v
 
 
-def _ortho_spacing(ps: dict) -> tuple[list[float], str]:
-    """``([Z, Y, X] sizes, unit)`` for the ortho panels' display aspect, from :attr:`pixel_sizes`.
+def _arrange(sub, letters: list, inner: tuple, nc: int = 1):
+    """``sub`` (axes ``letters``) as an array over ``inner`` (the panel's row / column letters in one stack).
 
-    Unknown sizes take the finest known one, with a ``UserWarning`` (the
-    viewers' rule for a missing Z); nothing known gives ``[1, 1, 1]`` in
-    ``"px"`` (square voxels).
+    A letter of ``inner`` missing from ``letters`` is C on labels (which have
+    no C axis): the values repeat along it (``nc`` channels, read-only view).
+    Basic indexing and transposes only, so a full plane stays a view.
     """
-    vals = [ps.get(a) for a in "ZYX"]
-    known = [v for v in vals if v is not None]
-    if not known:
-        return [1.0, 1.0, 1.0], "px"
-    if len(known) < 3:
-        missing = "".join(a for a, v in zip("ZYX", vals) if v is None)
-        warnings.warn(f"ortho: the pixel size of {', '.join(missing)} is unknown; the panels use the finest "
-                      f"known size ({min(known):g} {ps.get('unit') or UM}) for it", UserWarning, stacklevel=3)
-    fill = min(known)
-    return [float(fill if v is None else v) for v in vals], (ps.get("unit") or UM)
+    letters = list(letters)
+    sub = np.asarray(sub) if np.ndim(sub) == 0 else sub
+    if "C" in inner and "C" not in letters:
+        sub = np.broadcast_to(sub[np.newaxis], (nc,) + np.shape(sub))
+        letters = ["C"] + letters
+    if letters != list(inner):
+        sub = np.transpose(sub, [letters.index(a) for a in inner])
+    return sub
+
+
+def _ortho_spacing(ps: dict, ortho: str, sizes: dict) -> tuple[dict, str]:
+    """``({letter: size}, unit)`` of the three ortho letters, for the panels' display aspect.
+
+    Z / Y / X take :attr:`pixel_sizes`; an unknown one takes the finest known
+    one, with a ``UserWarning`` (the viewers' rule for a missing Z); nothing
+    known gives ``1`` each in ``"px"``. C, S and T have no physical size:
+    each gets a display-only size that gives it the geometric mean of the
+    physical extents (``n * size``) of the ortho letters that have one, so
+    the panels stay as close to square as the data allow (all three
+    non-physical: each spans the largest of their lengths). A letter of
+    length 1 takes the finest size.
+    """
+    phys = [a for a in ortho if a in "ZYX"]
+    vals = {a: ps.get(a) for a in phys}
+    known = [v for v in vals.values() if v is not None]
+    unit = ps.get("unit") or UM
+    if phys and not known:
+        out, unit = {a: 1.0 for a in phys}, "px"
+    else:
+        if phys and len(known) < len(phys):
+            missing = "".join(a for a in phys if vals[a] is None)
+            warnings.warn(f"ortho: the pixel size of {', '.join(missing)} is unknown; the panels use the finest "
+                          f"known size ({min(known):g} {unit}) for it", UserWarning, stacklevel=3)
+        out = {a: float(min(known) if vals[a] is None else vals[a]) for a in phys}
+    dummy = [a for a in ortho if a not in "ZYX"]
+    if dummy:
+        if out:
+            ext = float(np.exp(np.mean([np.log(sizes[a] * out[a]) for a in out])))
+            fine = min(out.values())
+        else:  # no physical letter: every axis spans the longest one
+            ext, fine, unit = float(max(sizes[a] for a in dummy)), 1.0, "px"
+        for a in dummy:
+            out[a] = ext / sizes[a] if sizes[a] > 1 else fine
+    return {a: out[a] for a in ortho}, unit
 
 
 def _robust_limits(arr: np.ndarray, lo: float, hi: float, max_samples: int = 2_000_000, seed: int = 0):
@@ -944,35 +980,54 @@ class LabelAnnotator(anywidget.AnyWidget):
         is an ordinary id and nothing changes. ``mode`` and ``background``
         cannot be changed after construction (``TraitError``).
     ortho : str, optional, keyword only
-        **Orthogonal views** instead of one z slice: three letters naming the
-        spatial axes, any order of ``"ZYX"`` (e.g. ``"ZYX"``, ``"XZY"``). The
+        **Orthogonal views** instead of one z slice: three different letters
+        from STCZYX that the input has, in any order (``"ZYX"``, ``"XZY"``,
+        ``"TYX"`` for a movie, ``"CYX"`` for channels side by side). The
         widget shows three linked panels, the three planes through a cursor
         (``ortho_position``), laid out as ``show_zyx`` lays out XY / XZ / ZY:
         for ``ortho="ABC"`` panel 0 (top left) has rows B and columns C,
         panel 1 (right) rows B and columns A, panel 2 (below) rows A and
         columns C. ``"ZYX"`` gives XY top left, ZY on the right, XZ below;
-        ``"YZX"`` gives XZ top left, YZ on the right, XY below. Every tool works in every
-        panel and edits the one label volume (the plane of that panel); the
-        other panels show the edit where they cross it. Panels are drawn at
-        the physical aspect of ``pixel_sizes`` (unknown sizes take the
-        finest known one, with a warning; none known: square voxels), while
-        painting stays on the voxel grid: a stroke in an XZ panel edits
-        voxels ``(z, y_cursor, x)``, whatever the display stretch. The brush
-        is a circle in **physical units**: ``brush_radius`` counts voxels of
-        the finest of the three sizes, so along a coarser axis it covers
-        fewer voxels (radius 2 on a 0.325 µm x / 1 µm z grid paints one z
-        row, 5 x voxels wide). Move the cursor with Alt+click / Alt+drag in
-        a panel (moves it along that panel's two axes), the ``c`` key over a
-        panel, ArrowUp / ArrowDown (step the plane of the panel under the
+        ``"YZX"`` gives XZ top left, YZ on the right, XY below. A small
+        glyph above the panels repeats the layout; each panel is framed in
+        the colour of its normal axis (x red, y green, z blue, c amber,
+        t violet, s cyan), its crosshair lines take the colours of the
+        panels they show, and arrows at its origin name its row / column
+        axes. Every tool works in every panel and edits the label volume
+        (the plane of that panel); the other panels show the edit where
+        they cross it. Panels are drawn at the physical aspect of
+        ``pixel_sizes`` (unknown sizes take the finest known one, with a
+        warning; none known: square voxels), while painting stays on the
+        voxel grid: a stroke in an XZ panel edits voxels ``(z, y_cursor,
+        x)``, whatever the display stretch. C, S and T have no physical
+        size: each is displayed with a size that gives it the geometric
+        mean of the physical extents of the other ortho letters (the
+        panels stay as close to square as the data allow; display only).
+        The brush is a circle in **physical units**: ``brush_radius``
+        counts voxels of the finest Z / Y / X size, so along a coarser axis
+        it covers fewer voxels (radius 2 on a 0.325 µm x / 1 µm z grid
+        paints one z row, 5 x voxels wide). Labels have no C axis: a panel
+        with C as rows or columns shows the same labels on every channel
+        line, and a stroke there paints every line (the voxel takes the
+        last changed line's value); the panel normal to C shows only the
+        cursor's channel. An S / T panel axis shows every entry along it
+        (they must share one shape, else ``ValueError``), an edit there
+        writes each entry's labels, and moving the cursor along S / T
+        shows that entry (``stack``); the other S / T letter keeps the
+        stack selector. Letters not in ``ortho`` are cursor axes too: Z /
+        Y / X get a slider (``z`` is the cursor's Z, so ``counts``,
+        ``save(slices="current")`` and the z±1 outlines refer to it; the
+        outlines are drawn in the panel with rows Y and columns X), C stays
+        composited. Move the cursor with Alt+click / Alt+drag in a panel
+        (along that panel's two axes), the ``c`` key over a panel,
+        ArrowUp / ArrowDown (step the plane of the panel under the
         pointer), the axis sliders, or ``ortho_position`` from Python. Key
         ``h`` (or the *crosshair* box, ``show_crosshair``) toggles the
-        crosshairs. ``z`` stays the cursor's Z (so ``counts``, ``save(slices=
-        "current")`` and the z±1 outlines, drawn in the panel whose normal is
-        Z, refer to it). Fill is a 2D flood fill in the clicked plane; delete
-        removes the mask in that plane (shift+click: all slices); split
-        splits at the clicked voxel's z. S and T keep their stack selector;
-        C, S and T cannot be ortho axes, letters must be different, and
-        the input must have Z (``ValueError``). Not with samples mode.
+        crosshairs. Fill is a 2D flood fill in the clicked plane; delete
+        removes the mask in that plane (shift+click: all slices of the
+        shown stack); merge / split act on the shown stack, split at the
+        clicked voxel's z. Repeated letters, letters the input lacks and a
+        length other than 3 raise ``ValueError``. Not with samples mode.
         Default None: one z slice and a slider, as before.
     **kwargs
         Any other trait, e.g. ``opacity`` (0..1), ``display``, ``show_labels``,
@@ -997,13 +1052,18 @@ class LabelAnnotator(anywidget.AnyWidget):
         65535, the reserved annotated-background id (with ``background=True``).
     active_label_extent : str
         z extent of the active id, e.g. ``"label 37: z 12-19 (8 slices)"``.
-    ortho_position : list of int
-        Ortho mode: the cursor, voxel indices in the order of the ``ortho``
-        letters (``[z, y, x]`` for ``"ZYX"``); settable (clamped to the
-        volume), and per stack.
-    ortho_spacing : list of float
-        Ortho mode: ``[Z, Y, X]`` voxel sizes the panels are displayed with
-        (``ortho_unit``: µm, or ``"px"`` without calibration).
+    ortho_position : dict
+        Ortho mode: the cursor, ``{letter: index}`` for the ortho letters
+        and Z / Y / X (e.g. ``{"T": 0, "Y": 30, "X": 40, "Z": 0}`` for
+        ``"TYX"``); settable with a dict of some of them or a list of three
+        in the ``ortho`` letters' order (clamped). Per stack, unless S / T
+        is an ortho letter (one cursor for every entry).
+    ortho_shape : dict
+        Ortho mode: the length of each cursor axis.
+    ortho_spacing : dict
+        Ortho mode: ``{letter: size}`` the panels are displayed with for the
+        three ortho letters (``ortho_unit``: µm, or ``"px"`` without
+        calibration; C / S / T: display-only sizes, see ``ortho``).
     counts_text : str
         Readout of :meth:`counts` for the current slice and the volume.
 
@@ -1054,10 +1114,11 @@ class LabelAnnotator(anywidget.AnyWidget):
     index.
 
     Changed (ortho, 2026-12): new keyword ``ortho`` (three linked
-    orthogonal panels). The wire format gains a panel tag ``(stack, labels
-    version, panel)`` and two traits per extra panel; ``encode_label_slice``
-    takes ``panel``, :meth:`delete_id` takes ``axis``. Without ``ortho``
-    nothing changes.
+    orthogonal panels over any three of S, T, C, Z, Y, X). The wire format
+    gains a panel tag ``(stack, labels version, panel)`` (with an S / T
+    ortho letter the version is the sum of every stack's) and two traits
+    per extra panel; ``encode_label_slice`` takes ``panel``,
+    :meth:`delete_id` takes ``axis``. Without ``ortho`` nothing changes.
 
     Changed (picker, 2026-12): after a pick, the next stroke used to
     advance the active id to a new id (whatever the stroke did), and
@@ -1209,10 +1270,13 @@ class LabelAnnotator(anywidget.AnyWidget):
     track_undo_ids = traitlets.List(traitlets.Int()).tag(sync=True)
 
     # ortho mode ("" = off): the three ortho letters (fixed at construction), the
-    # cursor in their order, the [Z, Y, X] display voxel sizes and their unit
+    # cursor {letter: index} (the ortho letters and Z / Y / X; a list of three is
+    # read in the ortho letters' order), the axes' lengths, the ortho letters'
+    # display sizes ({letter: size}; C / S / T: display-only) and their unit
     ortho = traitlets.Unicode("").tag(sync=True)
-    ortho_position = traitlets.List(traitlets.Int()).tag(sync=True)
-    ortho_spacing = traitlets.List(traitlets.Float()).tag(sync=True)
+    ortho_position = traitlets.Union([traitlets.Dict(), traitlets.List()]).tag(sync=True)
+    ortho_shape = traitlets.Dict().tag(sync=True)
+    ortho_spacing = traitlets.Dict().tag(sync=True)
     ortho_unit = traitlets.Unicode("").tag(sync=True)
     show_crosshair = traitlets.Bool(True).tag(sync=True)
     # panels 1 and 2 (panel 0 uses image_to_js / labels_to_js); b"" outside ortho mode
@@ -1231,7 +1295,7 @@ class LabelAnnotator(anywidget.AnyWidget):
         "shape_zyx", "image_to_js", "labels_to_js", "labels_prev_to_js", "labels_next_to_js", "labels_rev",
         "undo_epoch", "labels_from_js", "labels_resync", "data_range", "class_names", "counts_text", "status",
         "active_label_extent", "track_request", "track_undo_ids", "new_label_trigger",
-        "sample_regions", "sample_name", "ortho_spacing", "ortho_unit",
+        "sample_regions", "sample_name", "ortho_spacing", "ortho_unit", "ortho_shape",
         "panel1_image_to_js", "panel1_labels_to_js", "panel2_image_to_js", "panel2_labels_to_js",
     })
 
@@ -1294,12 +1358,13 @@ class LabelAnnotator(anywidget.AnyWidget):
 
         given_ps = pixel_sizes
         regions, values, sample_ps = [], None, None
+        grid = None  # S / T entry letters and sizes (ortho mode reads planes across entries)
         if axes is not None:
             axes = _check_axes(axes)  # STCZYX letters, each at most once, Y and X required
         if samples is None and image is not None and _uses_unified_axes(image, axes):
             # one STCZYX vocabulary for every layout (see the class docstring): S entries
             # of 2D samples -> samples mode, of stacks (some Z > 1) -> stacks mode
-            entries, letters, has_s, auto_names = _split_input(image, axes)
+            entries, letters, has_s, auto_names, grid = _split_input(image, axes, t_is_axis="T" in ortho)
             if not has_s:
                 image, axes = entries[0], letters
             else:
@@ -1309,7 +1374,7 @@ class LabelAnnotator(anywidget.AnyWidget):
                 if names_s_in is None:
                     names_s_in = auto_names  # "s<i> t<j>" when T > 1
                 labels = _entry_labels(labels, len(entries))
-                if all(_size(e, letters, "Z") == 1 for e in entries):
+                if not ortho and all(_size(e, letters, "Z") == 1 for e in entries):
                     samples, image, axes, sample_names, stack_names = entries, None, letters, names_s_in, None
                     if labels is not None:  # (1, y, x) per sample is fine too
                         labels = [None if v is None else (np.asarray(v)[0] if np.ndim(v) == 3 and np.shape(v)[0] == 1
@@ -1317,7 +1382,8 @@ class LabelAnnotator(anywidget.AnyWidget):
                 else:
                     image, axes, stack_names = entries, letters, names_s_in
         if samples is not None and ortho:
-            raise ValueError("ortho needs 3D stacks (Z > 1 somewhere); samples mode shows unrelated 2D samples")
+            raise ValueError("ortho does not compose with samples mode (unrelated 2D samples of different sizes); "
+                             "pass the data as image= with axes")
         if samples is not None:
             if image is not None:
                 raise TypeError("pass image or samples, not both")
@@ -1373,6 +1439,8 @@ class LabelAnnotator(anywidget.AnyWidget):
             if stack_names is not None and len(stack_names) != len(imgs):
                 raise ValueError(f"{len(imgs)} stacks but {len(stack_names)} stack_names")
             names_in = list(stack_names) if stack_names is not None else [f"stack {i}" for i in range(len(imgs))]
+            if grid is None or len(imgs) != int(np.prod([n for _, n in grid] or [1])):
+                grid = [("S", len(imgs))]  # a list of stacks: its entries are S
         else:
             if _is_dataarray(image) and axes is not None:
                 _split_input(image, axes)  # a DataArray's dims are its axes: a given axes must match them
@@ -1389,8 +1457,17 @@ class LabelAnnotator(anywidget.AnyWidget):
             stacks.append((czyx, _parse_pixel_sizes(ps, has_z="Z" in in_axes)))
         czyx = stacks[0][0]
         c = czyx.shape[0]
-        if ortho and "Z" not in input_axes:
-            raise ValueError(f"ortho={ortho!r}: the input has no Z axis (axes {input_axes!r}); ortho needs Z, Y and X")
+        grid = [(a, int(n)) for a, n in (grid or [])]
+        if ortho:
+            have = set(input_axes) | {a for a, _ in grid}
+            missing = [a for a in ortho if a not in have]
+            if missing:
+                raise ValueError(f"ortho={ortho!r}: the input has no {', '.join(missing)} axis "
+                                 f"(its axes: {''.join(a for a in _AXES if a in have)})")
+            if set(ortho) & set("ST") and len({s_img.shape for s_img, _ in stacks}) > 1:
+                raise ValueError(
+                    f"ortho={ortho!r}: an S / T panel axis needs every S / T entry to have the same shape; "
+                    f"got {sorted({s_img.shape for s_img, _ in stacks})} (C, Z, Y, X)")
         if "ortho_position" in managed and not ortho:
             raise TypeError("ortho_position is for ortho mode (pass ortho='ZYX' or another order)")
 
@@ -1441,6 +1518,12 @@ class LabelAnnotator(anywidget.AnyWidget):
         self._ortho = ortho
         self._panel_axes = _ortho_panels(ortho) if ortho else ()
         self._cursor_syncing = False
+        self._grid = grid
+        # the cursor's letters: the ortho letters, then Z / Y / X not among them
+        self._cursor_letters = ortho + "".join(a for a in "ZYX" if a not in ortho) if ortho else ""
+        # an S / T panel axis shows several stacks at once: one cursor for all of them
+        self._shared_cursor = bool(set(ortho) & set("ST"))
+        self._cpos = 0  # the cursor's channel (C an ortho letter)
         self._spatial_axes = "".join(a for a in input_axes if a in "ZYX")
         # every stack's state; the shown one is unparked into self._image & co below
         self._stack_idx = 0
@@ -1466,7 +1549,8 @@ class LabelAnnotator(anywidget.AnyWidget):
                 hist=[None] * sz, undo=[], z=0 if regions else sz // 2,
                 pos={"Z": sz // 2, "Y": sy // 2, "X": sx // 2},
                 # ortho display sizes (warns once here if a size is unknown)
-                spacing=_ortho_spacing(ps if sample_ps is None else sample_ps) if ortho else None,
+                spacing=_ortho_spacing(ps if sample_ps is None else sample_ps, ortho,
+                                       {"Z": sz, "Y": sy, "X": sx, "C": c, **dict(grid)}) if ortho else None,
             ))
         # samples mode: [y0, y1, x0, x1] per z (empty otherwise)
         self._regions = [list(map(int, r)) for r in regions]
@@ -1515,7 +1599,7 @@ class LabelAnnotator(anywidget.AnyWidget):
         pos = managed.pop("ortho_position", None)
         if pos is not None:
             try:
-                self.ortho_position = list(pos)
+                self.ortho_position = dict(pos) if isinstance(pos, dict) else list(pos)
             except traitlets.TraitError as e:
                 raise ValueError(str(e)) from None
         if active is not None:
@@ -1540,13 +1624,44 @@ class LabelAnnotator(anywidget.AnyWidget):
                         self._image.shape[:1] + self._image.shape[2:], "_u8_cache")
 
     def _plane_u8(self, k: int) -> np.ndarray:
-        """The 8-bit display plane of ortho panel ``k`` (``(C, rows, cols)``), cached like :meth:`_slice_u8`."""
+        """The 8-bit display plane of ortho panel ``k`` (``(C, rows, cols)``), cached like :meth:`_slice_u8`.
+
+        Every channel spans the shown stack's ``vmin`` .. ``vmax`` (an S / T
+        panel axis shows other stacks at the shown one's display range). A
+        panel with C as rows or columns shows channel ``i`` on its line
+        ``i`` only, and a panel normal to C only the cursor's channel: the
+        other channels' pixels are 0 there (NaN before quantising), so the
+        browser's composite shows each line in its channel's colour.
+        """
         normal, rows, cols = self._panel_axes[k]
-        index = self._cursor[normal]
-        n = dict(zip("ZYX", self._image.shape[1:]))
-        return self._u8((id(self._image), normal, index),
-                        lambda i: _plane(self._image[i], normal, index, rows, cols),
-                        (self._image.shape[0], n[rows], n[cols]), f"_u8_cache_panel{k}")
+        pos = self._pos()
+        inner, parts = self._panel_parts(k, pos)
+        sizes = self._sizes()
+        h, w = sizes[rows], sizes[cols]
+        key = (tuple(sorted((a, v) for a, v in pos.items() if a not in (rows, cols))),
+               tuple(id(self._entry_state(e)[0]) for e, _, _ in parts))
+
+        def plane(c):  # channel c's raw values (c None: C is a panel axis)
+            letters = (["C"] if c is None else []) + [a for a in "ZYX" if a in inner]
+            if len(parts) == 1 and parts[0][2] == (slice(None), slice(None)):
+                e, sel, _ = parts[0]
+                return _arrange(self._entry_state(e)[0][(slice(None) if c is None else c,) + sel], letters, inner)
+            out = np.empty((h, w), dtype=self._image.dtype)
+            for e, sel, o in parts:
+                out[o] = _arrange(self._entry_state(e)[0][(slice(None) if c is None else c,) + sel], letters, inner)
+            return out
+
+        def channel(i):
+            if "C" in (rows, cols):
+                raw, out = plane(None), np.full((h, w), np.nan)
+                line = (i, slice(None)) if rows == "C" else (slice(None), i)
+                out[line] = raw[line]
+                return out
+            if normal == "C" and i != pos["C"]:
+                return np.full((h, w), np.nan)
+            return plane(i)
+
+        return self._u8(key, channel, (self._image.shape[0], h, w), f"_u8_cache_panel{k}")
 
     def _u8(self, key, channel, shape, slot: str) -> np.ndarray:
         """``(C, h, w)`` 8-bit planes, channel ``i`` read by ``channel(i)`` only when its range changed (cache in ``slot``)."""
@@ -1645,7 +1760,14 @@ class LabelAnnotator(anywidget.AnyWidget):
         return v
 
     def _label_tag(self) -> tuple[int, int]:
-        """``(stack, labels version)`` of the shown labels: the tag of ``labels_to_js`` and of current edits."""
+        """``(stack, labels version)`` of the shown labels: the tag of ``labels_to_js`` and of current edits.
+
+        With an S / T ortho letter the panels show several stacks: the version
+        is then the sum of every stack's (each only grows), so replacing any
+        stack's labels makes edits painted before it stale.
+        """
+        if getattr(self, "_shared_cursor", False):
+            return self._stack_idx, sum(self._lab_version)
         return self._stack_idx, self._lab_version[self._stack_idx]
 
     def _encode_shown(self) -> bytes:
@@ -1657,66 +1779,165 @@ class LabelAnnotator(anywidget.AnyWidget):
     # ------------------------------------------------------------ ortho mode
     def _encode_panel(self, k: int) -> bytes:
         """Labels message of ortho panel ``k``: its plane, tagged ``(stack, labels version, k)``."""
-        normal, rows, cols = self._panel_axes[k]
-        index = self._cursor[normal]
-        return encode_label_slice(_plane(self._labels, normal, index, rows, cols), index, *self._label_tag(), panel=k)
+        index = self._pos()[self._panel_axes[k][0]]
+        return encode_label_slice(self._panel_labels(k), index, *self._label_tag(), panel=k)
 
     def _send_panel(self, k: int, image: bool = True, labels: bool = True) -> None:
         """Send ortho panel ``k``'s 8-bit image and / or its labels (its plane through the cursor)."""
         img_trait, lab_trait = self._PANEL_TRAITS[k]
         if image:
-            setattr(self, img_trait, encode_image_slice(self._plane_u8(k), self._cursor[self._panel_axes[k][0]]))
+            setattr(self, img_trait, encode_image_slice(self._plane_u8(k), self._pos()[self._panel_axes[k][0]]))
         if labels:
             setattr(self, lab_trait, self._encode_panel(k))
 
+    # the cursor over every axis a panel can need: Z / Y / X (per stack, or shared
+    # with an S / T ortho letter), C (an ortho letter) and the shown entry's S / T
+    def _entry_coords(self, e: int) -> dict:
+        if not self._grid:
+            return {}
+        idx = np.unravel_index(int(e), [n for _, n in self._grid])
+        return {a: int(i) for (a, _), i in zip(self._grid, idx)}
+
+    def _entry_at(self, co: dict) -> int:
+        if not self._grid:
+            return 0
+        return int(np.ravel_multi_index([int(co[a]) for a, _ in self._grid], [n for _, n in self._grid]))
+
+    def _entry_state(self, e: int) -> tuple:
+        """``(CZYX image, ZYX labels, slice histograms)`` of entry (stack) ``e``, shown or parked."""
+        if e == self._stack_idx:
+            return self._image, self._labels, self._slice_hist
+        p = self._parked[e]
+        return p["image"], p["labels"], p["hist"]
+
+    def _sizes(self) -> dict:
+        """Length of every axis a panel can show (C, Z, Y, X of the shown stack, S / T entries)."""
+        out = dict(zip("ZYX", self._labels.shape))
+        out["C"] = int(self._image.shape[0])
+        out.update(self._grid)
+        return out
+
+    def _pos(self) -> dict:
+        p = dict(self._cursor)
+        if "C" in self._ortho:
+            p["C"] = self._cpos
+        p.update(self._entry_coords(self._stack_idx))
+        return p
+
+    def _panel_parts(self, k: int, pos: dict | None = None) -> tuple:
+        """How panel ``k``'s plane maps onto the stacks: ``(inner, [(entry, zyx index, plane index), ...])``.
+
+        ``inner`` are the panel's row / column letters inside one stack (C,
+        Z, Y, X); an S / T row or column axis gives one part per entry along
+        it. The ZYX index (basic indexing) selects the part in the entry's
+        (Z, Y, X) labels, the plane index places it in the (rows, cols) plane.
+        """
+        normal, rows, cols = self._panel_axes[k]
+        pos = self._pos() if pos is None else pos
+        ent = [a for a, _ in self._grid]
+        var = [a for a in (rows, cols) if a in ent]
+        inner = tuple(a for a in (rows, cols) if a not in ent)
+        sizes = self._sizes()
+        sel = tuple(slice(None) if a in inner else int(pos[a]) for a in "ZYX")
+        parts = []
+        for vals in itertools.product(*(range(sizes[a]) for a in var)):
+            co = {a: pos[a] for a in ent}
+            co.update(zip(var, vals))
+            plane_idx = tuple(co[a] if a in var else slice(None) for a in (rows, cols))
+            parts.append((self._entry_at(co), sel, plane_idx))
+        return inner, parts
+
+    def _panel_labels(self, k: int, pos: dict | None = None) -> np.ndarray:
+        """Labels of ortho panel ``k`` (rows, cols); constant along a C row / column axis."""
+        normal, rows, cols = self._panel_axes[k]
+        inner, parts = self._panel_parts(k, pos)
+        letters = [a for a in "ZYX" if a in inner]
+        nc = int(self._image.shape[0])
+        if len(parts) == 1 and parts[0][2] == (slice(None), slice(None)):
+            e, sel, _ = parts[0]
+            return _arrange(self._entry_state(e)[1][sel], letters, inner, nc)
+        sizes = self._sizes()
+        out = np.empty((sizes[rows], sizes[cols]), dtype=_STORE)
+        for e, sel, o in parts:
+            out[o] = _arrange(self._entry_state(e)[1][sel], letters, inner, nc)
+        return out
+
     def _sync_ortho_traits(self) -> None:
-        """``ortho_position`` / ``ortho_spacing`` / ``ortho_unit`` of the shown stack (ortho mode)."""
+        """``ortho_position`` / ``ortho_shape`` / ``ortho_spacing`` / ``ortho_unit`` of the shown stack."""
         self._cursor_syncing = True
         try:
-            self.ortho_position = [self._cursor[a] for a in self._ortho]
+            pos = self._pos()
+            self.ortho_position = {a: pos[a] for a in self._cursor_letters}
         finally:
             self._cursor_syncing = False
+        sizes = self._sizes()
+        self.ortho_shape = {a: sizes[a] for a in self._cursor_letters}
         self.ortho_spacing, self.ortho_unit = self._spacing
 
     @traitlets.validate("ortho_position")
     def _valid_ortho_position(self, proposal):
-        v = list(proposal["value"])
+        v = proposal["value"]
         if not getattr(self, "_ortho", ""):
             if v:
                 raise traitlets.TraitError("ortho_position is for ortho mode (LabelAnnotator(..., ortho='ZYX'))")
-            return v
-        if len(v) != 3 or any(isinstance(i, (bool, np.bool_)) for i in v):
-            raise traitlets.TraitError(f"ortho_position needs 3 voxel indices (order {self._ortho!r}), got {v!r}")
-        n = dict(zip("ZYX", self._labels.shape))
-        return [int(min(max(int(i), 0), n[a] - 1)) for a, i in zip(self._ortho, v)]
+            return {}
+        if isinstance(v, (list, tuple)):
+            if len(v) != 3:
+                raise traitlets.TraitError(
+                    f"ortho_position: a list needs 3 indices (order {self._ortho!r}), or pass a dict; got {v!r}")
+            v = dict(zip(self._ortho, v))
+        if not hasattr(self, "_cursor"):
+            return dict(v)
+        pos, sizes = self._pos(), self._sizes()
+        out = {a: pos[a] for a in self._cursor_letters}
+        for a, i in v.items():
+            a = str(a).upper()
+            if a not in out:
+                raise traitlets.TraitError(
+                    f"ortho_position: {a!r} is not a cursor axis (axes {', '.join(self._cursor_letters)})")
+            if isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer, float)):
+                raise traitlets.TraitError(f"ortho_position[{a!r}] must be an integer index, got {i!r}")
+            out[a] = int(min(max(int(i), 0), sizes[a] - 1))
+        return out
 
     @traitlets.observe("ortho_position")
     def _on_ortho_position(self, change):
         if self._ortho and not self._cursor_syncing and getattr(self, "_ready", False):
-            self._move_cursor(dict(zip(self._ortho, change["new"])))
+            self._move_cursor(change["new"])
 
     def _move_cursor(self, upd: dict) -> None:
         """Move the ortho cursor (``{letter: index}``, clamped) and send the panels whose plane changed.
 
-        A move along axis A changes only the panel whose normal is A (the
-        other two show planes that contain A: only their crosshair moves,
-        which the browser draws from ``ortho_position``).
+        A panel's plane changes when the cursor moves along an axis that is
+        not one of its rows / columns (its normal, or a letter outside the
+        three, such as Z in ``"TYX"``); for the other panels only the
+        crosshair moves, which the browser draws from ``ortho_position``. A
+        move along C re-sends the labels too (the same values: labels have no
+        C axis, but the message carries the plane's index); a move along an
+        S / T ortho letter shows another stack (``stack``).
         """
-        n = dict(zip("ZYX", self._labels.shape))
-        new = dict(self._cursor)
+        pos, sizes = self._pos(), self._sizes()
+        new = dict(pos)
         for a, v in upd.items():
-            new[a] = int(min(max(int(v), 0), n[a] - 1))
-        changed = [a for a in "ZYX" if new[a] != self._cursor[a]]
-        self._cursor = new
+            if a in new:
+                new[a] = int(min(max(int(v), 0), sizes[a] - 1))
+        changed = [a for a in new if new[a] != pos[a]]
+        self._cursor = {a: new[a] for a in "ZYX"}
+        if "C" in new:
+            self._cpos = new["C"]
+        ent = [a for a, _ in self._grid]
+        if any(a in ent for a in changed):
+            self.stack = self._entry_at({a: new[a] for a in ent})  # sends every panel
+            return
         with self.hold_sync():
             self._cursor_syncing = True
             try:
-                self.ortho_position = [new[a] for a in self._ortho]
+                self.ortho_position = {a: new[a] for a in self._cursor_letters}
                 self.z = new["Z"]
             finally:
                 self._cursor_syncing = False
-            for k, (normal, _, _) in enumerate(self._panel_axes):
-                if normal in changed:
+            for k, (_, rows, cols) in enumerate(self._panel_axes):
+                if any(a not in (rows, cols) for a in changed):
                     self._send_panel(k)
             if "Z" in changed:
                 self._send_adjacent()
@@ -1800,7 +2021,8 @@ class LabelAnnotator(anywidget.AnyWidget):
         self._stack_idx = k
         self._image, self._labels, self._limits = st["image"], st["labels"], st["limits"]
         self._slice_hist, self._track_undo, self._ps = st["hist"], st["undo"], st["ps"]
-        self._cursor = dict(st["pos"])  # the ortho cursor (Z is z); every stack keeps its own
+        if not (self._shared_cursor and hasattr(self, "_cursor")):
+            self._cursor = dict(st["pos"])  # the ortho cursor (Z is z); every stack keeps its own
         self._spacing = st["spacing"]
         return st
 
@@ -1836,7 +2058,12 @@ class LabelAnnotator(anywidget.AnyWidget):
             finally:
                 self._switching = False
             self.track_undo_ids = [u[0] for u in self._track_undo]
-            self.z = st["z"]  # triggers _send_slice when it differs; resend anyway below
+            # triggers _send_slice when it differs; resend anyway below (ortho: z is the cursor's Z)
+            self._cursor_syncing = bool(self._ortho)
+            try:
+                self.z = self._cursor["Z"] if self._ortho else st["z"]
+            finally:
+                self._cursor_syncing = False
             self._send_slice()
             self.labels_rev += 1
             self.undo_epoch += 1  # the browser's slice snapshots belong to the previous stack
@@ -2002,37 +2229,70 @@ class LabelAnnotator(anywidget.AnyWidget):
             self.labels_from_js = None
 
     def _apply_panel_edit(self, k: int, index: int, lab: np.ndarray) -> None:
-        """Write an edited plane of ortho panel ``k`` (at ``index`` along its normal) into the volume."""
+        """Write an edited plane of ortho panel ``k`` (at ``index`` along its normal) into the volume.
+
+        The plane may span several stacks (an S / T row or column axis): each
+        stack's part is written to that stack. Labels have no C axis: along a
+        C row / column axis a voxel takes the value of its last changed C line
+        (the browser shows every line equal, so they agree).
+        """
         if not self._ortho or not 0 <= k < 3:
             self.status = f"ignored an edit of panel {k}: " + ("not in ortho mode" if not self._ortho else "no such panel")
             return
         normal, rows, cols = self._panel_axes[k]
-        n = dict(zip("ZYX", self._labels.shape))
-        if lab.shape != (n[rows], n[cols]) or not 0 <= index < n[normal]:
+        sizes, pos = self._sizes(), self._pos()
+        if lab.shape != (sizes[rows], sizes[cols]) or not 0 <= index < sizes[normal]:
             self.status = f"ignored label message for panel {k} ({normal}={index}) with shape {lab.shape}"
             return
-        view = _plane(self._labels, normal, index, rows, cols)  # writes the volume
-        diff = view != lab
-        if not diff.any():
+        if normal in dict(self._grid) and index != pos[normal]:
+            self.status = f"ignored an edit of panel {k} made at {normal.lower()}={index}: the cursor moved"
             return
+        pos[normal] = index
+        inner, parts = self._panel_parts(k, pos)
+        flat = [a for a in inner if a != "C"]  # the part's axes in the labels, in panel order
+        zyx = [a for a in "ZYX" if a in flat]
+        to_zyx = [flat.index(a) for a in zyx]
         advance = self.mode == "instance" and self.auto_increment
         before = self._cell_ids() if advance else None
-        new_ids = np.unique(lab[diff]) if advance else None
-        # z slices the edit touched: their cached histograms are stale
-        if normal == "Z":
-            zs = [index]
-        else:
-            zs = np.flatnonzero(diff.any(axis=1 if rows == "Z" else 0)).tolist()
-        view[...] = lab
-        for z in zs:
-            self._slice_hist[int(z)] = None
+        written, touched = [], {}
+        for e, sel, o in parts:
+            _, vol, hist = self._entry_state(e)
+            cur = np.asarray(vol[sel])  # (Z, Y, X) order
+            new = np.asarray(lab[o])  # panel order, with C
+            if "C" in inner:
+                ci = inner.index("C")
+                old = np.transpose(cur, np.argsort(to_zyx)) if cur.ndim > 1 else cur
+                ch = new != np.expand_dims(old, ci)
+                last = ch.shape[ci] - 1 - np.argmax(np.flip(ch, axis=ci), axis=ci)
+                picked = np.take_along_axis(new, np.expand_dims(last, ci), axis=ci).squeeze(ci)
+                new = np.where(ch.any(axis=ci), picked, old)
+            new = np.transpose(new, to_zyx) if new.ndim > 1 else new
+            diff = cur != new
+            if not diff.any():
+                continue
+            written.append(np.atleast_1d(new[diff]))
+            if "Z" in zyx:
+                other = tuple(i for i in range(diff.ndim) if i != zyx.index("Z"))
+                zs = np.flatnonzero(diff.any(axis=other) if other else diff).tolist()
+            else:
+                zs = [int(sel[0])]
+            if cur.ndim:
+                vol[sel] = new
+            else:
+                vol[sel] = new.item()
+            for z in zs:
+                hist[int(z)] = None
+            touched.setdefault(e, set()).update(int(z) for z in zs)
+        if not touched:
+            return
         if advance:  # as for a z slice: advance only after an edit that created a new object
+            new_ids = np.unique(np.concatenate(written))
             new_ids = new_ids[new_ids != 0]
             if self.background:
                 new_ids = new_ids[new_ids != BACKGROUND_ID]
             if np.setdiff1d(new_ids, before).size:
                 self.active_label = self._next_label()
-        if self.show_adjacent and set(zs) & {self.z - 1, self.z + 1}:
+        if self.show_adjacent and touched.get(self._stack_idx, set()) & {self.z - 1, self.z + 1}:
             self._send_adjacent()  # the z±1 outlines show slices this edit changed
         self._update_extent()
         self._update_counts()

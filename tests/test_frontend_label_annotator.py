@@ -1766,14 +1766,14 @@ def test_ortho_cursor_gestures_do_not_paint(page, serve):
     Alt+click the XZ panel at (x=5, z=1); hover the ZY panel at (z=4, y=7)
     and press c; press ArrowUp there (its normal is X); then a plain brush
     click in the XY panel.
-    Expected outcome: ``ortho_position`` becomes [1, 10, 5] (the XZ panel's
-    two axes; y kept), then [4, 7, 5], then x + 1 = [4, 7, 6]; no label
+    Expected outcome: ``ortho_position`` (z, y, x) becomes (1, 10, 5) (the
+    XZ panel's two axes; y kept), then (4, 7, 5), then x + 1 = (4, 7, 6); no label
     message is sent by the cursor gestures; the plain click sends one and
     does not move the cursor.
     """
     w = _ortho_volume()
     _open_ortho(page, serve(w))
-    pos = lambda: page.evaluate("window.mockModel.get('ortho_position')")  # noqa: E731
+    pos = lambda: [page.evaluate("window.mockModel.get('ortho_position')")[a] for a in "ZYX"]  # noqa: E731
     assert pos() == [3, 10, 20]
     page.keyboard.down("Alt")
     page.mouse.click(*_panel_xy(page, 2, 5, 1))
@@ -1828,3 +1828,84 @@ def test_ortho_edits_wait_for_a_requested_stack_in_every_panel(page, serve):
         page.mouse.click(*_panel_xy(page, k, x, y))
         assert page.evaluate("window.lastLabelsB64()") is None, k
     assert "loading" in page.locator(".lbl-status").text_content()
+
+
+def test_ortho_channel_panel_paints_every_channel_line(page, serve):
+    """With C as an ortho letter a stroke in a C panel paints all C lines (labels have no C axis) and crosses.
+
+    Strategy: a 3-channel (C, Z, Y, X) = (3, 4, 20, 30) image, ``ortho="CYX"``
+    (panels XY at the cursor's channel, CY normal to X, XC normal to Y),
+    brush radius 0, no auto fill. Click the CY panel at (channel 1, y=5);
+    decode the message and apply it in Python; read the CY and XY label
+    canvases; read the layout glyph and the axis sliders.
+    Expected outcome: the message carries panel 1 at the cursor's x with row
+    5 set in all three channel columns (the browser spread the stroke along
+    C); Python stores one voxel (z, 5, x); the CY canvas shows row 5 in every
+    column and the XY panel shows (x, 5) without an echo from Python; the
+    glyph canvas is drawn and the sliders cover C, Y, X and Z (the cursor's
+    axes), coloured per axis.
+    """
+    from eigenp_utils.label_annotator import _decode_label_message
+
+    img = np.random.default_rng(0).random((3, 4, 20, 30)).astype(np.float32)
+    w = LabelAnnotator(img, axes="CZYX", ortho="CYX", brush_radius=0, auto_fill=False)
+    _open_ortho(page, serve(w))
+    info = page.evaluate("document.querySelector('#c').__lblDebug.panels()")
+    assert [(p["name"], p["normal"], p["w"], p["h"]) for p in info] == [
+        ("XY", "C", 30, 20), ("CY", "X", 3, 20), ("XC", "Y", 30, 3)]
+    pos = w.ortho_position
+    page.mouse.move(*_panel_xy(page, 1, 1, 5))
+    page.mouse.down()
+    page.mouse.up()
+    msg = base64.b64decode(page.evaluate("window.lastLabelsB64()"))
+    index, tag, plane = _decode_label_message(msg)
+    assert tag[2] == 1 and index == pos["X"]
+    want = np.zeros((20, 3), np.uint16)
+    want[5, :] = w.active_label
+    np.testing.assert_array_equal(plane, want)
+    w.labels_from_js = msg
+    assert w.labels.sum() == 1 and w.labels[pos["Z"], 5, pos["X"]] == 1
+    assert _label_alpha(page, 1, [(0, 5), (1, 5), (2, 5), (1, 4)]) == [115, 115, 115, 0]
+    assert _label_alpha(page, 0, [(pos["X"], 5), (pos["X"], 4)]) == [115, 0]
+    assert page.evaluate("document.querySelector('.lbl-orthomap').width") > 0
+    axes = page.evaluate("[...document.querySelectorAll('.lbl-axis')].map((g) => [g.dataset.axis, "
+                         "getComputedStyle(g.querySelector('.lbl-axisname')).color])")
+    assert [a for a, _ in axes] == ["C", "Y", "X", "Z"] and len({c for _, c in axes}) == 4
+
+
+def test_ortho_time_panel_edit_reaches_python_for_every_frame(page, serve):
+    """With T as an ortho letter, a YT panel stroke spans frames; Python writes each frame's labels.
+
+    Strategy: a T x Y x X movie (5, 16, 24) with ``ortho="TYX"`` (panels XY
+    at the cursor's t, TY normal to X, XT normal to Y), brush radius 0, no
+    auto fill. Drag along the TY panel's row y=4 from t=0 to t=4; apply the
+    message in Python; then Alt+click the XT panel at (x=3, t=2).
+    Expected outcome: the message is panel 1 with row 4 set in all five t
+    columns; every frame's labels hold voxel (0, 4, x_cursor); the XY panel
+    (t=0) shows it; the Alt+click asks for the cursor t=2, x=3 (Python then
+    shows stack 2).
+    """
+    mov = np.random.default_rng(0).random((5, 16, 24)).astype(np.float32)
+    w = LabelAnnotator(mov, axes="TYX", ortho="TYX", brush_radius=0, auto_fill=False)
+    _open_ortho(page, serve(w))
+    info = page.evaluate("document.querySelector('#c').__lblDebug.panels()")
+    assert [(p["name"], p["normal"], p["w"], p["h"]) for p in info] == [
+        ("XY", "T", 24, 16), ("TY", "X", 5, 16), ("XT", "Y", 24, 5)]
+    x0 = w.ortho_position["X"]
+    page.mouse.move(*_panel_xy(page, 1, 0, 4))
+    page.mouse.down()
+    for t in range(1, 5):
+        page.mouse.move(*_panel_xy(page, 1, t, 4))
+    page.mouse.up()
+    msg = base64.b64decode(page.evaluate("window.lastLabelsB64()"))
+    w.labels_from_js = msg
+    assert [int(lab[4, x0]) for lab in w.stack_labels] == [1] * 5  # (Y, X): the movie has no Z
+    assert all(int(lab.sum()) == 1 for lab in w.stack_labels)
+    assert _label_alpha(page, 0, [(x0, 4)]) == [115]
+    page.keyboard.down("Alt")
+    page.mouse.click(*_panel_xy(page, 2, 3, 2))
+    page.keyboard.up("Alt")
+    p = page.evaluate("window.mockModel.get('ortho_position')")
+    assert p["T"] == 2 and p["X"] == 3
+    w.ortho_position = p
+    assert w.stack == 2

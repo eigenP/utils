@@ -52,3 +52,5 @@
 .lbl-overlay { position: absolute; left: 0; top: 0; pointer-events: none; }
 .lbl-poslabel { min-width: 52px; font-family: ui-monospace, monospace; color: #9cf; }
 .lbl-pos { width: min(18vw, 200px); min-width: 80px; }
+.lbl-annot .lbl-orthomap { vertical-align: middle; margin-right: 8px; flex: none; }
+.lbl-annot .lbl-axisname { font-weight: 600; }

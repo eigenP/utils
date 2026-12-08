@@ -183,8 +183,17 @@ def _(mo):
     stroke in XZ paints voxels `(z, y_cursor, x)`, and the brush is a circle in
     µm. Move the cursor with **Alt+click** / Alt+drag in a panel, **c** with the
     pointer over a panel, ArrowUp / ArrowDown (the plane of the panel under the
-    pointer), the axis sliders, or `ortho_widget.ortho_position` (`[z, y, x]`).
-    **h** toggles the crosshairs.
+    pointer), the axis sliders, or `ortho_widget.ortho_position`
+    (`{"Z": z, "Y": y, "X": x}`). **h** toggles the crosshairs. Each panel is
+    framed in the colour of its normal axis (x red, y green, z blue), its
+    crosshair lines in the colours of the panels they show; the small glyph
+    above the panels repeats the layout.
+
+    Any three letters the input has work, e.g. `ortho="TYX"` for a movie (XT /
+    TY kymographs; strokes there write every frame), or `ortho="CYX"` for the
+    channels side by side (labels have no C axis: a stroke paints every
+    channel line). C / S / T have no physical size and are displayed with one
+    that keeps the panels about square.
     """)
     return
 
