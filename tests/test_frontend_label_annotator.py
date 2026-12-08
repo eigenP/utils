@@ -1666,3 +1666,165 @@ def test_solo_circle_shows_one_channel_and_keeps_the_boxes(page, serve, layout):
         page.wait_for_function("document.querySelector('canvas.lbl-img').width === %d" % W)
         px, s, _, rows = view()
         assert (px, s) == ([0, 0, 255], 2) and rows[2] == solo, "the solo survives a stack switch"
+
+
+# ------------------------------------------------------------- ortho mode (2026-12)
+def _open_ortho(page, url):
+    page.goto(url)
+    page.wait_for_function("window.ready === true")
+    page.wait_for_function(
+        """() => {
+            const cs = document.querySelectorAll('.lbl-panel canvas.lbl-img');
+            const st = document.querySelector('.lbl-stage');
+            return cs.length === 3 && [...cs].every((c) => c.getBoundingClientRect().width > 0)
+                && st.style.transform.includes('scale(');
+        }"""
+    )
+
+
+def _panel_rect(page, k):
+    return page.evaluate(
+        f"(() => {{ const r = document.querySelector('.lbl-panel[data-panel=\"{k}\"] canvas.lbl-img')"
+        ".getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })()")
+
+
+def _panel_xy(page, k, x, y):
+    """Client coordinates of the centre of voxel (column x, row y) of ortho panel k."""
+    info = page.evaluate("document.querySelector('#c').__lblDebug.panels()")[k]
+    r = _panel_rect(page, k)
+    return r[0] + (x + 0.5) * r[2] / info["w"], r[1] + (y + 0.5) * r[3] / info["h"]
+
+
+def _label_alpha(page, k, pts):
+    """Alpha of panel k's label canvas at the given (x, y) voxels."""
+    return page.evaluate(
+        f"""(pts) => {{ const c = document.querySelector('.lbl-panel[data-panel="{k}"] canvas.lbl-lab');
+            const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+            return pts.map(([x, y]) => d[4 * (y * c.width + x) + 3]); }}""", pts)
+
+
+def _ortho_volume(ortho="ZYX", **kw):
+    img = np.random.default_rng(0).random((6, 20, 40)).astype(np.float32)
+    kw.setdefault("pixel_sizes", (1.0, 0.25, 0.25))  # z four times coarser than y / x
+    return LabelAnnotator(img, axes="ZYX", ortho=ortho, **kw)
+
+
+def test_ortho_panels_show_physical_aspect_and_paint_voxels(page, serve):
+    """Anisotropic panels are displayed at the physical aspect while strokes edit the voxel grid.
+
+    Strategy: a (6, 20, 40) volume, z 1 µm, y / x 0.25 µm, ortho "ZYX",
+    brush radius 2, no auto fill. Measure the three panels' screen rects;
+    click once in the XZ panel at (x=20, z=3), the cursor's z; decode the
+    message and apply it in Python; read the label canvases of the XY and
+    ZY panels where they cross the edited plane; then ctrl+z.
+    Expected outcome: XY / ZY / XZ have screen aspect 2.0 / 1.2 / 1.67 (the
+    physical extents), XY and ZY share their height and XY and XZ their
+    width, with ZY to the right and XZ below; the XZ canvas is the 40 x 6
+    voxel grid. The click paints exactly voxels z=3, y=10 (the cursor),
+    x=18..22: the brush is a circle in µm, 2.5 x 0.25 µm = 0.625 µm, which
+    spans 5 x voxels but less than one z voxel. The message is tagged panel
+    2 at index y=10 with a (6, 40) plane. The XY panel shows the edit on its
+    row y=10 (x 18..22, not 17 or 23) and the ZY panel at (z=3, y=10),
+    without a message from Python; ctrl+z sends the cleared plane and clears
+    both crossings.
+    """
+    from eigenp_utils.label_annotator import _decode_label_message
+
+    w = _ortho_volume(brush_radius=2, auto_fill=False)
+    _open_ortho(page, serve(w))
+    r0, r1, r2 = (_panel_rect(page, k) for k in range(3))
+    assert r0[2] / r0[3] == pytest.approx(2.0, rel=0.02)
+    assert r1[2] / r1[3] == pytest.approx(1.2, rel=0.02)
+    assert r2[2] / r2[3] == pytest.approx(40 * 0.25 / 6, rel=0.02)
+    assert r1[3] == pytest.approx(r0[3], abs=0.5) and r2[2] == pytest.approx(r0[2], abs=0.5)
+    assert r1[0] > r0[0] + r0[2] and r2[1] > r0[1] + r0[3]
+    assert page.evaluate("[...document.querySelectorAll('.lbl-panel[data-panel=\"2\"] canvas.lbl-img')].map((c) => [c.width, c.height])[0]") == [40, 6]
+    page.mouse.move(*_panel_xy(page, 2, 20, 3))
+    page.mouse.down()
+    page.mouse.up()
+    index, tag, plane = _decode_label_message(base64.b64decode(page.evaluate("window.lastLabelsB64()")))
+    assert tag == (0, 0, 2) and index == 10 and plane.shape == (6, 40)
+    want = np.zeros((6, 40), np.uint16)
+    want[3, 18:23] = w.active_label
+    np.testing.assert_array_equal(plane, want)
+    w.labels_from_js = base64.b64decode(page.evaluate("window.lastLabelsB64()"))
+    assert w.labels.sum() == 5 and (w.labels[3, 10, 18:23] == 1).all()
+    assert _label_alpha(page, 0, [(x, 10) for x in range(17, 24)]) == [0, 115, 115, 115, 115, 115, 0]
+    assert _label_alpha(page, 1, [(3, 10), (2, 10), (4, 10), (3, 9)]) == [115, 0, 0, 0]
+    page.locator(".lbl-viewport").focus()
+    page.keyboard.press("Control+z")
+    index, tag, plane = _decode_label_message(base64.b64decode(page.evaluate("window.lastLabelsB64()")))
+    assert tag == (0, 0, 2) and not plane.any()
+    assert _label_alpha(page, 0, [(x, 10) for x in range(18, 23)]) == [0] * 5
+    assert _label_alpha(page, 1, [(3, 10)]) == [0]
+
+
+def test_ortho_cursor_gestures_do_not_paint(page, serve):
+    """Alt+click, the c key and the arrows move the cursor; a plain click paints and leaves it.
+
+    Strategy: ortho "ZYX" on a (6, 20, 40) volume (cursor [3, 10, 20]);
+    Alt+click the XZ panel at (x=5, z=1); hover the ZY panel at (z=4, y=7)
+    and press c; press ArrowUp there (its normal is X); then a plain brush
+    click in the XY panel.
+    Expected outcome: ``ortho_position`` becomes [1, 10, 5] (the XZ panel's
+    two axes; y kept), then [4, 7, 5], then x + 1 = [4, 7, 6]; no label
+    message is sent by the cursor gestures; the plain click sends one and
+    does not move the cursor.
+    """
+    w = _ortho_volume()
+    _open_ortho(page, serve(w))
+    pos = lambda: page.evaluate("window.mockModel.get('ortho_position')")  # noqa: E731
+    assert pos() == [3, 10, 20]
+    page.keyboard.down("Alt")
+    page.mouse.click(*_panel_xy(page, 2, 5, 1))
+    page.keyboard.up("Alt")
+    assert pos() == [1, 10, 5]
+    page.mouse.move(*_panel_xy(page, 1, 4, 7))
+    page.keyboard.press("c")
+    assert pos() == [4, 7, 5]
+    page.keyboard.press("ArrowUp")
+    assert pos() == [4, 7, 6]
+    assert page.evaluate("window.lastLabelsB64()") is None
+    page.mouse.click(*_panel_xy(page, 0, 30, 15))
+    assert page.evaluate("window.lastLabelsB64()") is not None and pos() == [4, 7, 6]
+
+
+def test_ortho_layout_of_another_letter_order(page, serve):
+    """``ortho="YZX"`` lays out XZ (top left), YZ (right, same rows) and XY (below, same columns).
+
+    Strategy: read the panels' axes from the debug hook and their screen
+    rects on the anisotropic volume.
+    Expected outcome: panel names XZ / YZ / XY with normals Y / X / Z; each
+    panel's screen aspect equals its physical extents (XZ 10 x 6 µm, YZ
+    5 x 6 µm, XY 10 x 5 µm); YZ is right of XZ with the same height and XY
+    below it with the same width.
+    """
+    w = _ortho_volume("YZX")
+    _open_ortho(page, serve(w))
+    info = page.evaluate("document.querySelector('#c').__lblDebug.panels()")
+    assert [(p["name"], p["normal"]) for p in info] == [("XZ", "Y"), ("YZ", "X"), ("XY", "Z")]
+    r0, r1, r2 = (_panel_rect(page, k) for k in range(3))
+    assert r0[2] / r0[3] == pytest.approx(10 / 6, rel=0.02)
+    assert r1[2] / r1[3] == pytest.approx(5 / 6, rel=0.02)
+    assert r2[2] / r2[3] == pytest.approx(10 / 5, rel=0.02)
+    assert r1[3] == pytest.approx(r0[3], abs=0.5) and r1[0] > r0[0] + r0[2]
+    assert r2[2] == pytest.approx(r0[2], abs=0.5) and r2[1] > r0[1] + r0[3]
+
+
+def test_ortho_edits_wait_for_a_requested_stack_in_every_panel(page, serve):
+    """After a stack switch is requested, strokes in any panel are refused until the new planes arrive (R4-01).
+
+    Strategy: two ortho stacks; set the model's ``stack`` to 1 in the browser
+    (Python has not answered: the panels still carry stack 0's tag) and
+    click in each of the three panels with the brush.
+    Expected outcome: no label message is sent and the status says the
+    stack is loading.
+    """
+    img = np.random.default_rng(0).random((6, 20, 40)).astype(np.float32)
+    w = LabelAnnotator([img, img.copy()], axes="ZYX", ortho="ZYX")
+    _open_ortho(page, serve(w))
+    page.evaluate("window.mockModel.set('stack', 1)")
+    for k, (x, y) in enumerate([(5, 5), (2, 5), (5, 2)]):
+        page.mouse.click(*_panel_xy(page, k, x, y))
+        assert page.evaluate("window.lastLabelsB64()") is None, k
+    assert "loading" in page.locator(".lbl-status").text_content()

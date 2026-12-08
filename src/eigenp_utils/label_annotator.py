@@ -25,6 +25,12 @@ Design
   labels: ``uint32[3] = (z, Y, X)`` header, optionally followed by the tag
   ``uint32[2] = (stack, labels version)``, then ``Y*X`` ``uint16``
   Labels > 65535 cannot be edited in the widget (checked on input).
+  Ortho mode (``ortho="ZYX"`` etc.): three panels, each one plane through the
+  cursor. Panel 0 travels in ``image_to_js`` / ``labels_to_js``, panels 1 and
+  2 in ``panel1_*`` / ``panel2_*``; the header's first field is the plane's
+  index along the panel's normal axis, Y / X are the panel's rows / columns,
+  and the tag is ``uint32[3] = (stack, labels version, panel)``. Edits come
+  back as whole planes with that tag (one message per stroke).
 - Stale edits (R4-01): Python tags the shown slice (``labels_to_js``) with
   the stack index and that stack's labels version (bumped by ``set_labels``);
   the browser echoes the tag of the slice it painted on in every edit
@@ -39,6 +45,9 @@ Design
   range, as in the ortho viewers); a range change re-quantises the slice in
   Python, the browser applies gamma and colour.
 - Labels are always (Z)YX, whatever the spatial order of ``axes``.
+- Ortho mode: Python sends only the panels whose plane changed (a cursor move
+  along one axis re-sends one panel); the browser copies each edit into the
+  other panels where their planes intersect, so Python never echoes strokes.
 - The browser redraws only the dirty rectangle of each brush stamp and keeps
   its per-slice undo as bounding-box diffs. Keys act only while the image
   viewport has focus and do not reach the notebook; a plain wheel zooms only
@@ -100,6 +109,7 @@ _ASSETS = Path(__file__).parent
 _IMG_HDR = struct.Struct("<4I")
 _LBL_HDR = struct.Struct("<3I")
 _LBL_TAG = struct.Struct("<2I")  # optional (stack, labels version) after _LBL_HDR (R4-01)
+_LBL_TAG_PANEL = struct.Struct("<3I")  # ortho mode: (stack, labels version, panel) after _LBL_HDR
 _MAX_WIRE_LABEL = np.iinfo(np.uint16).max
 BACKGROUND_ID = _MAX_WIRE_LABEL  # reserved id for annotated background (background=True)
 _TRACK_UNDO_MAX = 20  # whole-volume operations kept for undo
@@ -508,6 +518,76 @@ def _restore_axes(labels_zyx: np.ndarray, spatial_axes: str) -> np.ndarray:
     return labels_zyx[0] if "Z" not in spatial_axes else labels_zyx
 
 
+def _check_ortho(ortho) -> str:
+    """``""`` for None, else ``ortho`` upper-cased: three different letters, each one of Z, Y, X.
+
+    Letters outside STCZYX, repeated letters and a length other than 3 raise
+    ``ValueError``; so do C (channels are composited, never an ortho axis)
+    and S / T (an ortho axis is a spatial axis of the label volume, and
+    labels have no S / T axis). Whether the input has the letters is checked
+    once the input is unpacked.
+    """
+    if ortho is None:
+        return ""
+    if not isinstance(ortho, str):
+        raise ValueError(f"ortho must be None or a string of three axis letters such as 'ZYX', got {ortho!r}")
+    o = ortho.upper()
+    if len(o) != 3 or len(set(o)) != 3 or set(o) - set(_AXES):
+        raise ValueError(f"ortho={ortho!r}: give three different axis letters from {_AXES}, e.g. 'ZYX'")
+    if "C" in o:
+        raise ValueError(f"ortho={ortho!r}: C is never an ortho axis (channels are composited in every panel)")
+    if set(o) & set("ST"):
+        raise ValueError(
+            f"ortho={ortho!r}: ortho axes must be the spatial axes Z, Y, X (in any order); "
+            "S / T as an ortho axis is not supported (labels have no S / T axis). "
+            "S and T stay entry axes: the stack selector shows one entry at a time")
+    return o
+
+
+def _ortho_panels(ortho: str) -> tuple:
+    """``(normal, rows, cols)`` axis letters of the three panels for ortho letters ``"ABC"``.
+
+    The layout of ``show_zyx`` (``"ZYX"``: XY, ZY, XZ): panel 0 (top left)
+    has rows B and columns C, at the cursor along A; panel 1 (right of it)
+    shares its rows B and has columns A, at the cursor along C; panel 2
+    (below panel 0) shares its columns C and has rows A, at the cursor along B.
+    """
+    a, b, c = ortho
+    return ((a, b, c), (c, b, a), (b, a, c))
+
+
+def _plane(vol: np.ndarray, normal: str, index: int, rows: str, cols: str, lead: int = 0) -> np.ndarray:
+    """View of the plane of ``vol`` (``lead`` leading axes, then Z, Y, X) at ``index`` along ``normal``.
+
+    The view has the leading axes, then ``rows``, then ``cols`` (basic
+    indexing and an axis swap only, so writing into it writes ``vol``).
+    """
+    idx = [slice(None)] * vol.ndim
+    idx[lead + "ZYX".index(normal)] = int(index)
+    v = vol[tuple(idx)]
+    rest = [a for a in "ZYX" if a != normal]
+    return np.swapaxes(v, -1, -2) if rest != [rows, cols] else v
+
+
+def _ortho_spacing(ps: dict) -> tuple[list[float], str]:
+    """``([Z, Y, X] sizes, unit)`` for the ortho panels' display aspect, from :attr:`pixel_sizes`.
+
+    Unknown sizes take the finest known one, with a ``UserWarning`` (the
+    viewers' rule for a missing Z); nothing known gives ``[1, 1, 1]`` in
+    ``"px"`` (square voxels).
+    """
+    vals = [ps.get(a) for a in "ZYX"]
+    known = [v for v in vals if v is not None]
+    if not known:
+        return [1.0, 1.0, 1.0], "px"
+    if len(known) < 3:
+        missing = "".join(a for a, v in zip("ZYX", vals) if v is None)
+        warnings.warn(f"ortho: the pixel size of {', '.join(missing)} is unknown; the panels use the finest "
+                      f"known size ({min(known):g} {ps.get('unit') or UM}) for it", UserWarning, stacklevel=3)
+    fill = min(known)
+    return [float(fill if v is None else v) for v in vals], (ps.get("unit") or UM)
+
+
 def _robust_limits(arr: np.ndarray, lo: float, hi: float, max_samples: int = 2_000_000, seed: int = 0):
     """Display limits from explicit ``(lo, hi)`` percentiles (``percentiles=``), in data units.
 
@@ -636,31 +716,44 @@ def encode_image_slice(slice_cyx_u8: np.ndarray, z: int) -> bytes:
     return _IMG_HDR.pack(z, c, y, x) + np.ascontiguousarray(slice_cyx_u8, dtype=np.uint8).tobytes()
 
 
-def encode_label_slice(labels_yx: np.ndarray, z: int, stack: int | None = None, epoch: int | None = None) -> bytes:
-    """Wire message of one label slice: ``(z, Y, X)`` header, optional ``(stack, epoch)`` tag, uint16 body.
+def encode_label_slice(labels_yx: np.ndarray, z: int, stack: int | None = None, epoch: int | None = None,
+                       panel: int | None = None) -> bytes:
+    """Wire message of one label slice: ``(z, Y, X)`` header, optional tag, uint16 body.
 
     ``stack`` and ``epoch`` (the stack's labels version) are given together or
     not at all; tagged edits from a stack or labels version that is no longer
-    shown are ignored by the widget (R4-01).
+    shown are ignored by the widget (R4-01). ``panel`` (ortho mode, with
+    ``stack`` and ``epoch``) makes it a panel's plane: the tag is then
+    ``(stack, epoch, panel)``, ``z`` is the plane's index along the panel's
+    normal axis and ``labels_yx`` is ``(rows, cols)`` of the panel.
     """
     if labels_yx.size and int(labels_yx.max()) > _MAX_WIRE_LABEL:
         raise ValueError(f"labels above {_MAX_WIRE_LABEL} cannot be edited in the widget; relabel first")
     if (stack is None) != (epoch is None):
         raise ValueError("pass both stack and epoch (the label message tag), or neither")
+    if panel is not None and stack is None:
+        raise ValueError("a panel message needs the stack and epoch too")
     y, x = labels_yx.shape
-    tag = b"" if stack is None else _LBL_TAG.pack(int(stack), int(epoch))
+    if stack is None:
+        tag = b""
+    elif panel is None:
+        tag = _LBL_TAG.pack(int(stack), int(epoch))
+    else:
+        tag = _LBL_TAG_PANEL.pack(int(stack), int(epoch), int(panel))
     return _LBL_HDR.pack(z, y, x) + tag + np.ascontiguousarray(labels_yx, dtype="<u2").tobytes()
 
 
-def _decode_label_message(buf) -> tuple[int, tuple[int, int] | None, np.ndarray]:
-    """``(z, (stack, epoch) or None, labels)`` of a label message, tagged or not."""
+def _decode_label_message(buf) -> tuple[int, tuple[int, ...] | None, np.ndarray]:
+    """``(z, tag, labels)`` of a label message; the tag is None, ``(stack, epoch)`` or ``(stack, epoch, panel)``."""
     data = bytes(buf)
     z, y, x = _LBL_HDR.unpack_from(data, 0)
     n = len(data) - _LBL_HDR.size
     tag = None
-    if n == 2 * y * x + _LBL_TAG.size:  # unambiguous: the body is Y*X uint16
-        tag = _LBL_TAG.unpack_from(data, _LBL_HDR.size)
-        n -= _LBL_TAG.size
+    for t in (_LBL_TAG, _LBL_TAG_PANEL):  # unambiguous: the body is Y*X uint16
+        if n == 2 * y * x + t.size:
+            tag = t.unpack_from(data, _LBL_HDR.size)
+            n -= t.size
+            break
     if n != 2 * y * x:
         raise ValueError(f"label message has {n / 2:g} values, expected {y * x}")
     body = np.frombuffer(data, dtype="<u2", offset=len(data) - n)
@@ -797,7 +890,9 @@ class LabelAnnotator(anywidget.AnyWidget):
         image without Z) or an isotropic size, in
         µm unless a ``'unit'`` says otherwise (known length units are
         converted). Stored as :attr:`pixel_sizes` and written by :meth:`save`
-        as TIFF resolution. Painting and display stay in pixels.
+        as TIFF resolution. Painting and display stay in pixels (in ortho
+        mode the panels are displayed at the physical aspect; painting stays
+        on the voxel grid).
     z : int, optional, keyword only
         First z-slice shown (default: the middle one); of stack ``stack``.
     auto_fill : bool, optional, keyword only
@@ -848,6 +943,37 @@ class LabelAnnotator(anywidget.AnyWidget):
         also be signed (negative values = background). Default False: 65535
         is an ordinary id and nothing changes. ``mode`` and ``background``
         cannot be changed after construction (``TraitError``).
+    ortho : str, optional, keyword only
+        **Orthogonal views** instead of one z slice: three letters naming the
+        spatial axes, any order of ``"ZYX"`` (e.g. ``"ZYX"``, ``"XZY"``). The
+        widget shows three linked panels, the three planes through a cursor
+        (``ortho_position``), laid out as ``show_zyx`` lays out XY / XZ / ZY:
+        for ``ortho="ABC"`` panel 0 (top left) has rows B and columns C,
+        panel 1 (right) rows B and columns A, panel 2 (below) rows A and
+        columns C. ``"ZYX"`` gives XY top left, ZY on the right, XZ below;
+        ``"YZX"`` gives XZ top left, YZ on the right, XY below. Every tool works in every
+        panel and edits the one label volume (the plane of that panel); the
+        other panels show the edit where they cross it. Panels are drawn at
+        the physical aspect of ``pixel_sizes`` (unknown sizes take the
+        finest known one, with a warning; none known: square voxels), while
+        painting stays on the voxel grid: a stroke in an XZ panel edits
+        voxels ``(z, y_cursor, x)``, whatever the display stretch. The brush
+        is a circle in **physical units**: ``brush_radius`` counts voxels of
+        the finest of the three sizes, so along a coarser axis it covers
+        fewer voxels (radius 2 on a 0.325 µm x / 1 µm z grid paints one z
+        row, 5 x voxels wide). Move the cursor with Alt+click / Alt+drag in
+        a panel (moves it along that panel's two axes), the ``c`` key over a
+        panel, ArrowUp / ArrowDown (step the plane of the panel under the
+        pointer), the axis sliders, or ``ortho_position`` from Python. Key
+        ``h`` (or the *crosshair* box, ``show_crosshair``) toggles the
+        crosshairs. ``z`` stays the cursor's Z (so ``counts``, ``save(slices=
+        "current")`` and the z±1 outlines, drawn in the panel whose normal is
+        Z, refer to it). Fill is a 2D flood fill in the clicked plane; delete
+        removes the mask in that plane (shift+click: all slices); split
+        splits at the clicked voxel's z. S and T keep their stack selector;
+        C, S and T cannot be ortho axes, letters must be different, and
+        the input must have Z (``ValueError``). Not with samples mode.
+        Default None: one z slice and a slider, as before.
     **kwargs
         Any other trait, e.g. ``opacity`` (0..1), ``display``, ``show_labels``,
         ``outline_px``, ``tool`` (one of the toolbar's tools),
@@ -871,6 +997,13 @@ class LabelAnnotator(anywidget.AnyWidget):
         65535, the reserved annotated-background id (with ``background=True``).
     active_label_extent : str
         z extent of the active id, e.g. ``"label 37: z 12-19 (8 slices)"``.
+    ortho_position : list of int
+        Ortho mode: the cursor, voxel indices in the order of the ``ortho``
+        letters (``[z, y, x]`` for ``"ZYX"``); settable (clamped to the
+        volume), and per stack.
+    ortho_spacing : list of float
+        Ortho mode: ``[Z, Y, X]`` voxel sizes the panels are displayed with
+        (``ortho_unit``: µm, or ``"px"`` without calibration).
     counts_text : str
         Readout of :meth:`counts` for the current slice and the volume.
 
@@ -920,6 +1053,12 @@ class LabelAnnotator(anywidget.AnyWidget):
     channel index; setting it to a channel name stores that channel's
     index.
 
+    Changed (ortho, 2026-12): new keyword ``ortho`` (three linked
+    orthogonal panels). The wire format gains a panel tag ``(stack, labels
+    version, panel)`` and two traits per extra panel; ``encode_label_slice``
+    takes ``panel``, :meth:`delete_id` takes ``axis``. Without ``ortho``
+    nothing changes.
+
     Changed (picker, 2026-12): after a pick, the next stroke used to
     advance the active id to a new id (whatever the stroke did), and
     ``fill stroke`` closed a stroke only against itself, so a bulge drawn
@@ -931,7 +1070,10 @@ class LabelAnnotator(anywidget.AnyWidget):
     slices), m/s merge/split track, n new id, [ / ] brush radius,
     ArrowUp/ArrowDown or Alt+ArrowRight/Alt+ArrowLeft z+1/z-1,
     PageUp/PageDown previous/next stack, 0 fit, ctrl+z undo, space+drag or
-    right/middle drag pan, 1-9 class (semantic mode). Keys the widget handles
+    right/middle drag pan, 1-9 class (semantic mode); ortho mode also: c
+    cursor to the pointer, Alt+click / Alt+drag move the cursor, h
+    crosshairs, ArrowUp / ArrowDown step the plane of the panel under the
+    pointer. Keys the widget handles
     do not reach the notebook (no JupyterLab command-mode side effects); other
     keys and modified letters (ctrl+s, ...) do. Mouse wheel: zooms once the
     viewport was clicked (focused), otherwise scrolls the page; ctrl+wheel and
@@ -1066,6 +1208,21 @@ class LabelAnnotator(anywidget.AnyWidget):
     # serials of the undoable track operations, oldest first (Python -> JS)
     track_undo_ids = traitlets.List(traitlets.Int()).tag(sync=True)
 
+    # ortho mode ("" = off): the three ortho letters (fixed at construction), the
+    # cursor in their order, the [Z, Y, X] display voxel sizes and their unit
+    ortho = traitlets.Unicode("").tag(sync=True)
+    ortho_position = traitlets.List(traitlets.Int()).tag(sync=True)
+    ortho_spacing = traitlets.List(traitlets.Float()).tag(sync=True)
+    ortho_unit = traitlets.Unicode("").tag(sync=True)
+    show_crosshair = traitlets.Bool(True).tag(sync=True)
+    # panels 1 and 2 (panel 0 uses image_to_js / labels_to_js); b"" outside ortho mode
+    panel1_image_to_js = traitlets.Bytes(b"").tag(sync=True)
+    panel1_labels_to_js = traitlets.Bytes(b"").tag(sync=True)
+    panel2_image_to_js = traitlets.Bytes(b"").tag(sync=True)
+    panel2_labels_to_js = traitlets.Bytes(b"").tag(sync=True)
+    _PANEL_TRAITS = (("image_to_js", "labels_to_js"), ("panel1_image_to_js", "panel1_labels_to_js"),
+                     ("panel2_image_to_js", "panel2_labels_to_js"))
+
     # the browser's tools (label_annotator.js ``tools``)
     _TOOLS = ("brush", "eraser", "fill", "picker", "background", "delete", "merge", "split")
 
@@ -1074,7 +1231,8 @@ class LabelAnnotator(anywidget.AnyWidget):
         "shape_zyx", "image_to_js", "labels_to_js", "labels_prev_to_js", "labels_next_to_js", "labels_rev",
         "undo_epoch", "labels_from_js", "labels_resync", "data_range", "class_names", "counts_text", "status",
         "active_label_extent", "track_request", "track_undo_ids", "new_label_trigger",
-        "sample_regions", "sample_name",
+        "sample_regions", "sample_name", "ortho_spacing", "ortho_unit",
+        "panel1_image_to_js", "panel1_labels_to_js", "panel2_image_to_js", "panel2_labels_to_js",
     })
 
     def __init__(
@@ -1103,8 +1261,10 @@ class LabelAnnotator(anywidget.AnyWidget):
         auto_fill: bool | None = None,
         samples=None,
         sample_names: list[str] | None = None,
+        ortho: str | None = None,
         **kwargs,
     ):
+        ortho = _check_ortho(ortho)
         if mode not in ("instance", "semantic"):
             raise ValueError("mode must be 'instance' or 'semantic'")
         background = bool(background)
@@ -1129,7 +1289,7 @@ class LabelAnnotator(anywidget.AnyWidget):
                 raise TypeError(f"LabelAnnotator got an unexpected keyword argument {k!r}")
         managed = {k: kwargs.pop(k) for k in
                    ("active_label", "class_colors", "stack", "channel_visible", "auto_increment", "instance_palette",
-                    "solo_channel")
+                    "solo_channel", "ortho_position")
                    if k in kwargs}
 
         given_ps = pixel_sizes
@@ -1156,6 +1316,8 @@ class LabelAnnotator(anywidget.AnyWidget):
                                                          else v) for v in labels]
                 else:
                     image, axes, stack_names = entries, letters, names_s_in
+        if samples is not None and ortho:
+            raise ValueError("ortho needs 3D stacks (Z > 1 somewhere); samples mode shows unrelated 2D samples")
         if samples is not None:
             if image is not None:
                 raise TypeError("pass image or samples, not both")
@@ -1227,6 +1389,10 @@ class LabelAnnotator(anywidget.AnyWidget):
             stacks.append((czyx, _parse_pixel_sizes(ps, has_z="Z" in in_axes)))
         czyx = stacks[0][0]
         c = czyx.shape[0]
+        if ortho and "Z" not in input_axes:
+            raise ValueError(f"ortho={ortho!r}: the input has no Z axis (axes {input_axes!r}); ortho needs Z, Y and X")
+        if "ortho_position" in managed and not ortho:
+            raise TypeError("ortho_position is for ortho mode (pass ortho='ZYX' or another order)")
 
         names = list(channel_names) if channel_names else [f"ch{i}" for i in range(c)]
         if len(names) != c:
@@ -1272,6 +1438,9 @@ class LabelAnnotator(anywidget.AnyWidget):
         # the browser can tell a new op from one it has mirrored already
         self._track_serial = 0
         self._ready = False
+        self._ortho = ortho
+        self._panel_axes = _ortho_panels(ortho) if ortho else ()
+        self._cursor_syncing = False
         self._spatial_axes = "".join(a for a in input_axes if a in "ZYX")
         # every stack's state; the shown one is unparked into self._image & co below
         self._stack_idx = 0
@@ -1295,6 +1464,9 @@ class LabelAnnotator(anywidget.AnyWidget):
                 image=s_img, labels=sl, limits=auto, vmin=lo, vmax=hi, data_range=drange,
                 ps=ps if sample_ps is None else sample_ps,
                 hist=[None] * sz, undo=[], z=0 if regions else sz // 2,
+                pos={"Z": sz // 2, "Y": sy // 2, "X": sx // 2},
+                # ortho display sizes (warns once here if a size is unknown)
+                spacing=_ortho_spacing(ps if sample_ps is None else sample_ps) if ortho else None,
             ))
         # samples mode: [y0, y1, x0, x1] per z (empty otherwise)
         self._regions = [list(map(int, r)) for r in regions]
@@ -1323,11 +1495,12 @@ class LabelAnnotator(anywidget.AnyWidget):
             self.brush_radius = brush_radius
             self.show_adjacent = bool(show_adjacent)
             self.background = background
+            self.ortho = ortho
             self.active_label = self._next_label() if mode == "instance" else 1
             self.z = st["z"]
             self._update_sample_name()
             self._ready = True
-            self._frozen = True  # mode / background are fixed from here on
+            self._frozen = True  # mode / background / ortho are fixed from here on
             self._send_slice()
             self._update_extent()
             self._update_counts()
@@ -1339,6 +1512,12 @@ class LabelAnnotator(anywidget.AnyWidget):
             if not 0 <= int(z) < nz:
                 raise ValueError(f"z={z} out of range [0, {nz - 1}]")
             self.z = int(z)
+        pos = managed.pop("ortho_position", None)
+        if pos is not None:
+            try:
+                self.ortho_position = list(pos)
+            except traitlets.TraitError as e:
+                raise ValueError(str(e)) from None
         if active is not None:
             self.active_label = int(active)
         solo = managed.pop("solo_channel", None)
@@ -1357,11 +1536,24 @@ class LabelAnnotator(anywidget.AnyWidget):
         slice is cached per channel: a range change re-reads only the
         channels whose ``vmin``/``vmax`` changed.
         """
-        key = (id(self._image), int(z))
-        cache = getattr(self, "_u8_cache", None)
+        return self._u8((id(self._image), int(z)), lambda i: self._image[i, z],
+                        self._image.shape[:1] + self._image.shape[2:], "_u8_cache")
+
+    def _plane_u8(self, k: int) -> np.ndarray:
+        """The 8-bit display plane of ortho panel ``k`` (``(C, rows, cols)``), cached like :meth:`_slice_u8`."""
+        normal, rows, cols = self._panel_axes[k]
+        index = self._cursor[normal]
+        n = dict(zip("ZYX", self._image.shape[1:]))
+        return self._u8((id(self._image), normal, index),
+                        lambda i: _plane(self._image[i], normal, index, rows, cols),
+                        (self._image.shape[0], n[rows], n[cols]), f"_u8_cache_panel{k}")
+
+    def _u8(self, key, channel, shape, slot: str) -> np.ndarray:
+        """``(C, h, w)`` 8-bit planes, channel ``i`` read by ``channel(i)`` only when its range changed (cache in ``slot``)."""
+        cache = getattr(self, slot, None)
         if cache is not None and cache[0] != key:
             cache = None
-        out = np.empty(self._image.shape[:1] + self._image.shape[2:], dtype=np.uint8)
+        out = np.empty(shape, dtype=np.uint8)
         ranges = []
         for i in range(out.shape[0]):
             lo, hi = float(self.vmin[i]), float(self.vmax[i])
@@ -1369,7 +1561,7 @@ class LabelAnnotator(anywidget.AnyWidget):
             if cache is not None and cache[1][i] == (lo, hi):
                 out[i] = cache[2][i]
                 continue
-            s = np.asarray(self._image[i, z], dtype=np.float64)
+            s = np.asarray(channel(i), dtype=np.float64)
             if hi > lo:
                 s = (s - lo) * (255.0 / (hi - lo))
             else:  # crossed sliders: a threshold
@@ -1378,7 +1570,7 @@ class LabelAnnotator(anywidget.AnyWidget):
             np.nan_to_num(s, copy=False, nan=0.0, posinf=255.0, neginf=0.0)
             np.clip(s, 0, 255, out=s)
             out[i] = s.astype(np.uint8)
-        self._u8_cache = (key, ranges, out)
+        setattr(self, slot, (key, ranges, out))
         return out
 
     @traitlets.validate("vmin", "vmax", "gamma")
@@ -1407,7 +1599,11 @@ class LabelAnnotator(anywidget.AnyWidget):
         with self.hold_sync():
             if changed:  # the sliders must be able to show the new value
                 self.data_range = dr
-            self.image_to_js = encode_image_slice(self._slice_u8(self.z), self.z)
+            if self._ortho:
+                for k in range(3):
+                    self._send_panel(k, labels=False)
+            else:
+                self.image_to_js = encode_image_slice(self._slice_u8(self.z), self.z)
 
     @traitlets.validate("solo_channel")
     def _valid_solo(self, proposal):
@@ -1425,7 +1621,7 @@ class LabelAnnotator(anywidget.AnyWidget):
                 f"solo_channel must be None, a channel index in [0, {self._image.shape[0] - 1}] or a name; got {v!r}")
         return int(v)
 
-    @traitlets.validate("mode", "background")
+    @traitlets.validate("mode", "background", "ortho")
     def _valid_fixed(self, proposal):
         name, v = proposal["trait"].name, proposal["value"]
         if getattr(self, "_frozen", False) and v != getattr(self, name):
@@ -1454,7 +1650,77 @@ class LabelAnnotator(anywidget.AnyWidget):
 
     def _encode_shown(self) -> bytes:
         """``labels_to_js`` for the shown slice: its labels, tagged with :meth:`_label_tag`."""
+        if self._ortho:
+            return self._encode_panel(0)
         return encode_label_slice(self._labels[self.z], self.z, *self._label_tag())
+
+    # ------------------------------------------------------------ ortho mode
+    def _encode_panel(self, k: int) -> bytes:
+        """Labels message of ortho panel ``k``: its plane, tagged ``(stack, labels version, k)``."""
+        normal, rows, cols = self._panel_axes[k]
+        index = self._cursor[normal]
+        return encode_label_slice(_plane(self._labels, normal, index, rows, cols), index, *self._label_tag(), panel=k)
+
+    def _send_panel(self, k: int, image: bool = True, labels: bool = True) -> None:
+        """Send ortho panel ``k``'s 8-bit image and / or its labels (its plane through the cursor)."""
+        img_trait, lab_trait = self._PANEL_TRAITS[k]
+        if image:
+            setattr(self, img_trait, encode_image_slice(self._plane_u8(k), self._cursor[self._panel_axes[k][0]]))
+        if labels:
+            setattr(self, lab_trait, self._encode_panel(k))
+
+    def _sync_ortho_traits(self) -> None:
+        """``ortho_position`` / ``ortho_spacing`` / ``ortho_unit`` of the shown stack (ortho mode)."""
+        self._cursor_syncing = True
+        try:
+            self.ortho_position = [self._cursor[a] for a in self._ortho]
+        finally:
+            self._cursor_syncing = False
+        self.ortho_spacing, self.ortho_unit = self._spacing
+
+    @traitlets.validate("ortho_position")
+    def _valid_ortho_position(self, proposal):
+        v = list(proposal["value"])
+        if not getattr(self, "_ortho", ""):
+            if v:
+                raise traitlets.TraitError("ortho_position is for ortho mode (LabelAnnotator(..., ortho='ZYX'))")
+            return v
+        if len(v) != 3 or any(isinstance(i, (bool, np.bool_)) for i in v):
+            raise traitlets.TraitError(f"ortho_position needs 3 voxel indices (order {self._ortho!r}), got {v!r}")
+        n = dict(zip("ZYX", self._labels.shape))
+        return [int(min(max(int(i), 0), n[a] - 1)) for a, i in zip(self._ortho, v)]
+
+    @traitlets.observe("ortho_position")
+    def _on_ortho_position(self, change):
+        if self._ortho and not self._cursor_syncing and getattr(self, "_ready", False):
+            self._move_cursor(dict(zip(self._ortho, change["new"])))
+
+    def _move_cursor(self, upd: dict) -> None:
+        """Move the ortho cursor (``{letter: index}``, clamped) and send the panels whose plane changed.
+
+        A move along axis A changes only the panel whose normal is A (the
+        other two show planes that contain A: only their crosshair moves,
+        which the browser draws from ``ortho_position``).
+        """
+        n = dict(zip("ZYX", self._labels.shape))
+        new = dict(self._cursor)
+        for a, v in upd.items():
+            new[a] = int(min(max(int(v), 0), n[a] - 1))
+        changed = [a for a in "ZYX" if new[a] != self._cursor[a]]
+        self._cursor = new
+        with self.hold_sync():
+            self._cursor_syncing = True
+            try:
+                self.ortho_position = [new[a] for a in self._ortho]
+                self.z = new["Z"]
+            finally:
+                self._cursor_syncing = False
+            for k, (normal, _, _) in enumerate(self._panel_axes):
+                if normal in changed:
+                    self._send_panel(k)
+            if "Z" in changed:
+                self._send_adjacent()
+                self._update_counts()
 
     def _stale(self, tag, what: str) -> bool:
         """True (and a status message) when an edit's tag is not the shown labels' (R4-01).
@@ -1464,7 +1730,7 @@ class LabelAnnotator(anywidget.AnyWidget):
         slice arrived) or from labels that ``set_labels`` replaced must not be
         applied to the shown stack. Untagged edits (Python API) pass.
         """
-        if tag is None or tuple(int(t) for t in tag) == self._label_tag():
+        if tag is None or tuple(int(t) for t in tag[:2]) == self._label_tag():
             return False
         s = int(tag[0])
         if s != self._stack_idx:
@@ -1477,8 +1743,13 @@ class LabelAnnotator(anywidget.AnyWidget):
     def _send_slice(self):
         z = self.z
         with self.hold_sync():
-            self.image_to_js = encode_image_slice(self._slice_u8(z), z)
-            self.labels_to_js = self._encode_shown()
+            if self._ortho:  # every panel, and the cursor / display sizes of the shown stack
+                self._sync_ortho_traits()
+                for k in range(3):
+                    self._send_panel(k)
+            else:
+                self.image_to_js = encode_image_slice(self._slice_u8(z), z)
+                self.labels_to_js = self._encode_shown()
             self._send_adjacent()
 
     def _send_labels(self):
@@ -1491,7 +1762,11 @@ class LabelAnnotator(anywidget.AnyWidget):
         and later send back, its stale slice.
         """
         with self.hold_sync():
-            self.labels_to_js = self._encode_shown()
+            if self._ortho:
+                for k in range(3):
+                    self._send_panel(k, image=False)
+            else:
+                self.labels_to_js = self._encode_shown()
             self._send_adjacent()
             self.labels_rev += 1
 
@@ -1514,7 +1789,7 @@ class LabelAnnotator(anywidget.AnyWidget):
     def _park(self) -> dict:
         return dict(
             image=self._image, labels=self._labels, limits=self._limits, hist=self._slice_hist,
-            undo=self._track_undo, z=int(self.z), ps=self._ps,
+            undo=self._track_undo, z=int(self.z), ps=self._ps, pos=dict(self._cursor), spacing=self._spacing,
             vmin=list(self.vmin), vmax=list(self.vmax), data_range=[list(r) for r in self.data_range],
         )
 
@@ -1525,6 +1800,8 @@ class LabelAnnotator(anywidget.AnyWidget):
         self._stack_idx = k
         self._image, self._labels, self._limits = st["image"], st["labels"], st["limits"]
         self._slice_hist, self._track_undo, self._ps = st["hist"], st["undo"], st["ps"]
+        self._cursor = dict(st["pos"])  # the ortho cursor (Z is z); every stack keeps its own
+        self._spacing = st["spacing"]
         return st
 
     @property
@@ -1584,6 +1861,11 @@ class LabelAnnotator(anywidget.AnyWidget):
 
     @traitlets.observe("z")
     def _on_z(self, change):
+        if hasattr(self, "_image") and self._ortho:
+            # z is the cursor's Z: only the panel whose normal is Z changes
+            if not self._cursor_syncing:
+                self._move_cursor({"Z": int(self.z)})
+            return
         if hasattr(self, "_image"):
             self._send_slice()
             self._update_counts()
@@ -1682,6 +1964,10 @@ class LabelAnnotator(anywidget.AnyWidget):
             if len(bytes(buf)) == 0:
                 return
             z, tag, lab = _decode_label_message(buf)
+            if tag is not None and len(tag) == 3:  # an ortho panel's plane
+                if not self._stale(tag, f"an edit of panel {tag[2]}"):
+                    self._apply_panel_edit(int(tag[2]), z, lab)
+                return
             if self._stale(tag, f"an edit of z={z}"):
                 return
             if lab.shape != self._labels.shape[1:] or not 0 <= z < self._labels.shape[0]:
@@ -1707,16 +1993,59 @@ class LabelAnnotator(anywidget.AnyWidget):
                 self.status = f"dropped {dropped} labelled px in the padding of {self.sample_names[z]} (outside the sample)"
                 if z == self.z:
                     self._send_labels()  # the browser must not keep showing them
+            if self._ortho:  # a z slice written from Python: the other panels cross it
+                self._send_labels()
         finally:
             # traitlets (and the hosts) drop a value equal to the current one, so a
             # second identical message (e.g. "clear slice" again after set_labels or
             # a stack switch changed the slice) would be lost: forget this one
             self.labels_from_js = None
 
+    def _apply_panel_edit(self, k: int, index: int, lab: np.ndarray) -> None:
+        """Write an edited plane of ortho panel ``k`` (at ``index`` along its normal) into the volume."""
+        if not self._ortho or not 0 <= k < 3:
+            self.status = f"ignored an edit of panel {k}: " + ("not in ortho mode" if not self._ortho else "no such panel")
+            return
+        normal, rows, cols = self._panel_axes[k]
+        n = dict(zip("ZYX", self._labels.shape))
+        if lab.shape != (n[rows], n[cols]) or not 0 <= index < n[normal]:
+            self.status = f"ignored label message for panel {k} ({normal}={index}) with shape {lab.shape}"
+            return
+        view = _plane(self._labels, normal, index, rows, cols)  # writes the volume
+        diff = view != lab
+        if not diff.any():
+            return
+        advance = self.mode == "instance" and self.auto_increment
+        before = self._cell_ids() if advance else None
+        new_ids = np.unique(lab[diff]) if advance else None
+        # z slices the edit touched: their cached histograms are stale
+        if normal == "Z":
+            zs = [index]
+        else:
+            zs = np.flatnonzero(diff.any(axis=1 if rows == "Z" else 0)).tolist()
+        view[...] = lab
+        for z in zs:
+            self._slice_hist[int(z)] = None
+        if advance:  # as for a z slice: advance only after an edit that created a new object
+            new_ids = new_ids[new_ids != 0]
+            if self.background:
+                new_ids = new_ids[new_ids != BACKGROUND_ID]
+            if np.setdiff1d(new_ids, before).size:
+                self.active_label = self._next_label()
+        if self.show_adjacent and set(zs) & {self.z - 1, self.z + 1}:
+            self._send_adjacent()  # the z±1 outlines show slices this edit changed
+        self._update_extent()
+        self._update_counts()
+
     @traitlets.observe("labels_resync")
     def _on_labels_resync(self, change):
         """A newly rendered view starts from ``labels_to_js``: re-send it if browser strokes made it stale."""
-        if hasattr(self, "_image") and bytes(self.labels_to_js) != self._encode_shown():
+        if not hasattr(self, "_image"):
+            return
+        if self._ortho:
+            if any(bytes(getattr(self, self._PANEL_TRAITS[k][1])) != self._encode_panel(k) for k in range(3)):
+                self._send_labels()
+        elif bytes(self.labels_to_js) != self._encode_shown():
             self._send_labels()
 
     @traitlets.observe("new_label_trigger")
@@ -1877,7 +2206,7 @@ class LabelAnnotator(anywidget.AnyWidget):
             self.split_id(int(req["id"]), int(req["z"]))
         elif op == "delete":
             zr = req.get("z")
-            self.delete_id(int(req["id"]), None if zr is None else int(zr))
+            self.delete_id(int(req["id"]), None if zr is None else int(zr), axis=str(req.get("axis") or "Z"))
         elif op == "undo":
             serial = req.get("serial")
             if self._track_undo and (serial is None or int(serial) == self._track_undo[-1][0]):
@@ -2001,7 +2330,7 @@ class LabelAnnotator(anywidget.AnyWidget):
             self.active_label = self._next_label()  # the active id must not silently join the new track
         return new
 
-    def delete_id(self, label: int, z: int | None = None) -> bool:
+    def delete_id(self, label: int, z: int | None = None, *, axis: str = "Z") -> bool:
         """Remove a whole mask: set ``label`` to 0 on slice ``z`` (``None``: every slice).
 
         Undoable like merge / split (ctrl+z in the widget, :meth:`undo_track_op`).
@@ -2013,6 +2342,13 @@ class LabelAnnotator(anywidget.AnyWidget):
             Id to remove (e.g. the clicked mask's id).
         z : int, optional
             Slice to remove it from; None (default) removes it from all slices.
+            With ``axis``, the index of the plane along that axis.
+        axis : {"Z", "Y", "X"}
+            Normal of the plane ``z`` indexes (default ``"Z"``: a z slice). The
+            ortho panels' delete tool sends the clicked panel's normal, so a
+            click removes the mask in that plane only.
+
+        Changed (ortho, 2026-12): new keyword ``axis``.
 
         Returns
         -------
@@ -2024,18 +2360,30 @@ class LabelAnnotator(anywidget.AnyWidget):
         if label == 0:
             self.status = "delete refused: id 0 is already unannotated"
             return False
-        nz = self._labels.shape[0]
+        axis = str(axis).upper()
+        if axis not in ("Z", "Y", "X"):
+            raise ValueError(f"axis must be 'Z', 'Y' or 'X', got {axis!r}")
+        nz = self._labels.shape["ZYX".index(axis)]
         if z is None:
             idx = np.flatnonzero(self._labels.reshape(-1) == label)
             where = "all slices"
         else:
             z = int(z)
             if not 0 <= z < nz:
-                self.status = f"delete refused: z={z} out of range [0, {nz - 1}]"
+                self.status = f"delete refused: {axis.lower()}={z} out of range [0, {nz - 1}]"
                 return False
-            plane = self._labels.shape[1] * self._labels.shape[2]
-            idx = np.flatnonzero(self._labels[z].reshape(-1) == label) + z * plane
-            where = f"z={z}"
+            if axis == "Z":
+                plane = self._labels.shape[1] * self._labels.shape[2]
+                idx = np.flatnonzero(self._labels[z].reshape(-1) == label) + z * plane
+            else:  # flat indices of the plane's voxels holding label (plane axes: Z, then X or Y)
+                ax = "ZYX".index(axis)
+                sel = [slice(None)] * 3
+                sel[ax] = z
+                a, b = np.nonzero(self._labels[tuple(sel)] == label)
+                coords = [a, b]
+                coords.insert(ax, np.full(a.shape, z))
+                idx = np.ravel_multi_index(tuple(coords), self._labels.shape)
+            where = f"{axis.lower()}={z}"
         if idx.size == 0:
             self.status = f"delete refused: label {label} not present on {where}"
             return False

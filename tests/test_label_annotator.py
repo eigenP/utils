@@ -2495,3 +2495,295 @@ def test_solo_channel_is_display_only_and_round_trips():
     w = LabelAnnotator([img, img[:, :4, :5].copy()], solo_channel="perox", **kw)
     w.stack = 1
     assert w.solo_channel == 2 and w.channel_visible == [True, False, True]
+
+
+# ------------------------------------------------------------- ortho mode (2026-12)
+_ORDERS = ("ZYX", "ZXY", "YZX", "YXZ", "XZY", "XYZ")
+
+
+def _ortho_widget(ortho, labels=None, ps=(1.0, 0.25, 0.25), **kw):
+    """A 2-channel (5, 6, 7) volume whose voxel values encode their own (c, z, y, x)."""
+    c, z, y, x = np.meshgrid(*(np.arange(n) for n in (2, 5, 6, 7)), indexing="ij")
+    img = (1000 * c + 100 * z + 10 * y + x).astype(np.float32)
+    return LabelAnnotator(img, axes="CZYX", labels=labels, ortho=ortho, pixel_sizes=ps, **kw)
+
+
+def _panel_msg(w, k):
+    """``(index, tag, labels)`` of ortho panel ``k``'s labels message."""
+    from eigenp_utils.label_annotator import _decode_label_message
+
+    return _decode_label_message(getattr(w, w._PANEL_TRAITS[k][1]))
+
+
+def test_ortho_letter_validation():
+    """``ortho`` accepts three different spatial letters (any order, any case) and refuses the rest.
+
+    Strategy: construct widgets on a CZYX volume with every order of ZYX and a
+    lower-case spelling; then pass malformed values: wrong length, a repeated
+    letter, C, T, S, a letter outside STCZYX, a non-string; an input without
+    Z; samples mode; ``ortho_position`` without ``ortho``; and change
+    ``ortho`` after construction.
+    Expected outcome: (+) the six orders and ``"zyx"`` are stored upper-case
+    in the ``ortho`` trait; (−) each malformed value raises ``ValueError``
+    (C names channels; S / T say they are not supported as ortho axes);
+    ``ortho_position`` alone is a ``TypeError``; ``ortho`` is read-only.
+    """
+    import traitlets
+
+    for o in _ORDERS:
+        assert _ortho_widget(o).ortho == o
+    assert _ortho_widget("zyx").ortho == "ZYX"
+    for bad, msg in (("ZY", "three"), ("ZYXZ", "three"), ("ZZY", "three"), ("CYX", "C is never"),
+                     ("TYX", "S / T"), ("SZY", "S / T"), ("ZYQ", "three"), (3, "string")):
+        with pytest.raises(ValueError, match=msg):
+            _ortho_widget(bad)
+    with pytest.raises(ValueError, match="no Z axis"):
+        LabelAnnotator(np.zeros((6, 7), np.float32), ortho="ZYX")
+    with pytest.raises(ValueError, match="samples"):
+        LabelAnnotator(samples=[np.zeros((4, 5)), np.zeros((6, 7))], ortho="ZYX")
+    with pytest.raises(TypeError, match="ortho_position"):
+        LabelAnnotator(np.zeros((3, 6, 7), np.float32), axes="ZYX", ortho_position=[0, 0, 0])
+    w = _ortho_widget("ZYX")
+    with pytest.raises(traitlets.TraitError):
+        w.ortho = "XYZ"
+
+
+def test_ortho_panels_follow_the_show_zyx_layout_for_every_order():
+    """Panel k shows the plane through the cursor with the layout of ``show_zyx`` for each letter order.
+
+    Strategy: for each of the six orders "ABC" read the three panels' image
+    and label messages of a volume whose voxel values encode (c, z, y, x).
+    The oracle is the layout rule: panel 0 = rows B, cols C at the cursor
+    along A; panel 1 = rows B, cols A at C; panel 2 = rows A, cols C at B
+    (``"ZYX"``: XY, ZY, XZ). Each image panel must equal the 8-bit
+    quantisation of the same plane cut from the XY slices (``_slice_u8`` of
+    every z), and each label panel the plane of ``labels``.
+    Expected outcome: headers carry the index along the normal and the
+    panel's (rows, cols) shape in voxels (not resampled); the label tag is
+    ``(stack, version, panel)``; every pixel matches the XY-slice oracle.
+    """
+    from eigenp_utils.label_annotator import _ortho_panels
+
+    lab = np.random.default_rng(1).integers(0, 9, (5, 6, 7)).astype(np.uint16)
+    for o in _ORDERS:
+        w = _ortho_widget(o, labels=lab)
+        a, b, c = o
+        assert _ortho_panels(o) == ((a, b, c), (c, b, a), (b, a, c))
+        cur = dict(zip(o, w.ortho_position))
+        assert cur == {"Z": 2, "Y": 3, "X": 3} and w.z == 2
+        # the XY-slice oracle: (C, Z, Y, X) of 8-bit slices
+        u8 = np.stack([w._slice_u8(z) for z in range(5)], axis=1)
+        for k, (normal, rows, cols) in enumerate(_ortho_panels(o)):
+            sel = {normal: cur[normal], rows: slice(None), cols: slice(None)}
+            want_img = u8[(slice(None),) + tuple(sel[ax] for ax in "ZYX")]
+            want_lab = lab[tuple(sel[ax] for ax in "ZYX")]
+            if "ZYX".index(rows) > "ZYX".index(cols):
+                want_img, want_lab = want_img.swapaxes(-1, -2), want_lab.T
+            hdr = _IMG_HDR.unpack_from(bytes(getattr(w, w._PANEL_TRAITS[k][0])), 0)
+            assert hdr == (cur[normal], 2) + want_lab.shape
+            img = np.frombuffer(bytes(getattr(w, w._PANEL_TRAITS[k][0])), np.uint8, offset=16).reshape((2,) + want_lab.shape)
+            np.testing.assert_array_equal(img, want_img)
+            index, tag, got = _panel_msg(w, k)
+            assert index == cur[normal] and tag == (0, 0, k)
+            np.testing.assert_array_equal(got, want_lab)
+
+
+def test_ortho_panel_edit_equals_the_same_edit_made_in_xy_slices():
+    """An edit sent from any panel, for any letter order, writes the volume exactly as XY-slice edits would.
+
+    Strategy: for each order and each panel, encode a random plane (ids 0..6,
+    the panel's (rows, cols) shape) with the panel tag, at a cursor moved off
+    the centre, and send it to an ortho widget. Oracle: a plain (non-ortho)
+    widget on the same data receives the same voxels as untagged XY-slice
+    messages, one per z, built by writing the plane's voxels into each XY
+    slice by explicit indexing.
+    Expected outcome: both widgets end with identical label volumes, and the
+    panel that was edited now re-encodes to the sent plane.
+    """
+    from eigenp_utils.label_annotator import _ortho_panels
+
+    rng = np.random.default_rng(2)
+    base = rng.integers(0, 4, (5, 6, 7)).astype(np.uint16)
+    for o in _ORDERS:
+        for k, (normal, rows, cols) in enumerate(_ortho_panels(o)):
+            w = _ortho_widget(o, labels=base)
+            w.ortho_position = [{"Z": 1, "Y": 4, "X": 5}[a] for a in o]
+            index = {"Z": 1, "Y": 4, "X": 5}[normal]
+            n = dict(zip("ZYX", base.shape))
+            plane = rng.integers(0, 7, (n[rows], n[cols])).astype(np.uint16)
+            w.labels_from_js = encode_label_slice(plane, index, 0, 0, panel=k)
+            ref = LabelAnnotator(np.zeros((5, 6, 7), np.float32), axes="ZYX", labels=base)
+            for z in range(5):
+                xy = ref.labels[z].astype(np.uint16)
+                for i in range(n[rows]):
+                    for j in range(n[cols]):
+                        co = {normal: index, rows: i, cols: j}
+                        if co["Z"] == z:
+                            xy[co["Y"], co["X"]] = plane[i, j]
+                ref.labels_from_js = encode_label_slice(xy, z)
+            np.testing.assert_array_equal(w.labels, ref.labels, err_msg=f"ortho={o} panel {k}")
+            # the volume now holds the sent plane (the panel re-encodes to it)
+            assert w._encode_panel(k)[-plane.size * 2:] == plane.astype("<u2").tobytes()
+
+
+def test_ortho_displays_physical_sizes_but_panels_stay_voxel_grids():
+    """Anisotropic data: the panels' display sizes come from pixel_sizes, their planes are voxel grids.
+
+    Strategy: z step 1 µm, y / x 0.25 µm (z four times coarser, as the CAGE
+    crops); read ``ortho_spacing`` / ``ortho_unit`` and the XZ panel's
+    message; paint a z row in the XZ panel and read the volume. Repeat with
+    no pixel sizes and with only Y / X known.
+    Expected outcome: ``ortho_spacing == [1, 0.25, 0.25]`` µm; the XZ panel
+    has 5 rows (one per z voxel, not repeated) and an edit of row 2 changes
+    voxels (2, y_cursor, x) only; without sizes the spacing is
+    ``[1, 1, 1]`` in px; a missing Z takes the finest known size with a
+    ``UserWarning``.
+    """
+    w = _ortho_widget("ZYX")
+    assert w.ortho_spacing == [1.0, 0.25, 0.25] and w.ortho_unit == "µm"
+    index, tag, xz = _panel_msg(w, 2)
+    assert xz.shape == (5, 7) and index == 3
+    edit = np.zeros((5, 7), np.uint16)
+    edit[2, 1:6] = 9
+    w.labels_from_js = encode_label_slice(edit, 3, 0, 0, panel=2)
+    want = np.zeros((5, 6, 7), np.uint32)
+    want[2, 3, 1:6] = 9
+    np.testing.assert_array_equal(w.labels, want)
+    w = _ortho_widget("ZYX", ps=None)
+    assert w.ortho_spacing == [1.0, 1.0, 1.0] and w.ortho_unit == "px"
+    with pytest.warns(UserWarning, match="pixel size of Z is unknown"):
+        w = _ortho_widget("ZYX", ps={"Y": 0.5, "X": 0.25})
+    assert w.ortho_spacing == [0.25, 0.5, 0.25]
+
+
+def test_ortho_cursor_moves_resend_only_the_changed_panel():
+    """Moving the cursor along one axis re-sends only the panel whose normal is that axis.
+
+    Strategy: an ortho ``"ZYX"`` widget; record which panel traits change
+    while ``ortho_position`` moves along X, then Y, then Z, then by setting
+    ``z``; set an out-of-range position and one of the wrong length.
+    Expected outcome: an X move re-sends panel 1 (ZY) only, Y panel 2 (XZ)
+    only, Z panel 0 (XY) only; ``z`` and ``ortho_position[0]`` agree both
+    ways; out-of-range values are clamped; a wrong length raises
+    ``TraitError``.
+    """
+    import traitlets
+
+    w = _ortho_widget("ZYX")
+    seen = []
+    names = [t for pair in w._PANEL_TRAITS for t in pair]
+    w.observe(lambda ch: seen.append(ch["name"]), names=names)
+    for pos, want in (([2, 3, 6], {"panel1_image_to_js", "panel1_labels_to_js"}),
+                      ([2, 0, 6], {"panel2_image_to_js", "panel2_labels_to_js"}),
+                      ([4, 0, 6], {"image_to_js", "labels_to_js"})):
+        seen.clear()
+        w.ortho_position = pos
+        assert set(seen) == want, pos
+    assert w.z == 4
+    seen.clear()
+    w.z = 1
+    assert w.ortho_position == [1, 0, 6] and set(seen) == {"image_to_js", "labels_to_js"}
+    w.ortho_position = [99, -3, 99]
+    assert w.ortho_position == [4, 0, 6] and w.z == 4
+    with pytest.raises(traitlets.TraitError):
+        w.ortho_position = [1, 2]
+    w2 = _ortho_widget("ZYX", z=0, ortho_position=[3, 1, 2])
+    assert w2.ortho_position == [3, 1, 2] and w2.z == 3
+
+
+def test_ortho_stale_panel_edits_are_refused():
+    """Each panel's edits carry the (stack, labels version) tag; stale ones are ignored (R4-01).
+
+    Strategy: two ortho stacks; for each panel send an edit tagged with the
+    other stack, then one predating ``set_labels`` (old version), then a
+    current one; and a panel message to a non-ortho widget.
+    Expected outcome: stale edits change nothing and set a status saying
+    "ignored"; the current edit is applied; a non-ortho widget ignores a
+    panel message.
+    """
+    img = np.zeros((5, 6, 7), np.float32)
+    w = LabelAnnotator([img, img.copy()], axes="ZYX", ortho="ZYX")
+    w.stack = 1
+    for k in range(3):
+        index, tag, plane = _panel_msg(w, k)
+        version = tag[1]
+        assert tag == (1, version, k)
+        edit = np.full(plane.shape, 3, np.uint16)
+        w.labels_from_js = encode_label_slice(edit, index, 0, version, panel=k)  # made on stack 0
+        assert not w.labels.any() and "ignored" in w.status
+        w.set_labels(np.zeros((5, 6, 7), np.uint32))
+        w.labels_from_js = encode_label_slice(edit, index, 1, version, panel=k)  # predates set_labels
+        assert not w.labels.any() and "ignored" in w.status
+        w.labels_from_js = encode_label_slice(edit, index, 1, version + 1, panel=k)
+        assert (w.labels == 3).sum() == edit.size
+        w.set_labels(np.zeros((5, 6, 7), np.uint32))
+    plain = LabelAnnotator(img, axes="ZYX")
+    plain.labels_from_js = encode_label_slice(np.ones((6, 7), np.uint16), 2, 0, 0, panel=0)
+    assert not plain.labels.any() and "not in ortho mode" in plain.status
+
+
+def test_ortho_edit_bookkeeping_ids_counts_and_track_ops():
+    """Panel edits keep the id / histogram bookkeeping; delete works per plane, split at the clicked z.
+
+    Strategy: ortho ``"ZYX"``: paint a new id through several z slices from
+    the XZ panel (auto-increment on), read the active id, the extent readout
+    and ``counts``; delete it in one ZY plane (``axis="X"``) and undo; split
+    it from the XZ panel's row z = 2 via ``track_request``; delete all.
+    Expected outcome: the active id advances after creating id 1; the extent
+    and volume counts match the painted voxels (the per-slice histograms of
+    every touched z were invalidated); the plane delete removes exactly that
+    plane's voxels and undo restores them; split gives z >= 2 a new id.
+    """
+    w = _ortho_widget("ZYX")
+    edit = np.zeros((5, 7), np.uint16)
+    edit[0:4, 2:5] = 1
+    w.labels_from_js = encode_label_slice(edit, 3, 0, 0, panel=2)
+    assert w.active_label == 2
+    assert w.label_extent(1) == [0, 1, 2, 3]
+    assert w.counts()["cell_px"] == 12
+    w.delete_id(1, 3, axis="X")
+    assert (w.labels[:, :, 3] == 1).sum() == 0 and (w.labels == 1).sum() == 8
+    w.undo_track_op()
+    assert (w.labels == 1).sum() == 12
+    w.track_request = {"op": "split", "id": 1, "z": 2, "stack": 0, "epoch": 0, "n": 1}
+    assert (w.labels[2:] == 1).sum() == 0 and (w.labels[:2] == 1).sum() == 6
+    w.track_request = {"op": "delete", "id": 1, "z": 3, "axis": "Y", "stack": 0, "epoch": 0, "n": 2}
+    assert (w.labels == 1).sum() == 0
+    with pytest.raises(ValueError):
+        w.delete_id(2, 0, axis="C")
+
+
+def test_ortho_stacks_keep_their_own_cursor_and_sizes():
+    """With a list of stacks each stack keeps its cursor and display sizes; panels follow the shown stack.
+
+    Strategy: two ortho stacks of different shapes and pixel sizes; move
+    stack 0's cursor, switch to stack 1 and back.
+    Expected outcome: stack 1 starts at its own centre with its own
+    ``ortho_spacing`` and panel shapes; switching back restores stack 0's
+    moved cursor.
+    """
+    a, b = np.zeros((5, 6, 7), np.float32), np.zeros((3, 8, 4), np.float32)
+    w = LabelAnnotator([a, b], axes="ZYX", ortho="ZYX", pixel_sizes=(2.0, 0.5, 0.5))
+    w.ortho_position = [4, 1, 2]
+    w.stack = 1
+    assert w.ortho_position == [1, 4, 2] and _panel_msg(w, 2)[2].shape == (3, 4)
+    w.stack = 0
+    assert w.ortho_position == [4, 1, 2] and w.z == 4 and w.ortho_spacing == [2.0, 0.5, 0.5]
+
+
+def test_ortho_none_keeps_the_single_slice_widget():
+    """Without ``ortho`` the ortho traits stay empty and the wire format is the untouched (z, Y, X) slice.
+
+    Strategy: a plain CZYX widget; read the ortho traits, the panel traits
+    and the labels tag; send a z-slice edit.
+    Expected outcome: ``ortho`` is ``""``, ``ortho_position`` /
+    ``ortho_spacing`` are empty, panel traits are ``b""``, ``labels_to_js``
+    carries the 2-int tag, and the edit is applied as before.
+    """
+    w = LabelAnnotator(np.zeros((2, 4, 6, 7), np.float32), axes="CZYX")
+    assert w.ortho == "" and w.ortho_position == [] and w.ortho_spacing == []
+    assert all(bytes(getattr(w, t)) == b"" for pair in w._PANEL_TRAITS[1:] for t in pair)
+    assert len(bytes(w.labels_to_js)) == _LBL_HDR.size + 8 + 6 * 7 * 2
+    edit = np.ones((6, 7), np.uint16)
+    w.labels_from_js = encode_label_slice(edit, 1, 0, 0)
+    assert (w.labels[1] == 1).all() and w.labels.sum() == 42
