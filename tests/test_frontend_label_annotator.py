@@ -241,6 +241,26 @@ def test_semantic_fill_tool_and_class_hotkeys(page, serve):
     assert (lab == 2).all(), "flood fill of an empty slice labels every pixel"
 
 
+def test_hidden_classes_left_out_of_menu_and_hotkeys(page, serve):
+    """Hidden classes are not offered: the class menu omits them (ids unchanged) and their
+    number key is refused with a status message; shown classes' keys still work."""
+    w = LabelAnnotator(np.zeros((H, W), np.float32), mode="semantic", classes=["mito", "perox", "cytosol"],
+                       hidden_classes=["perox"], brush_radius=0)
+    _open(page, serve(w))
+    opts = page.evaluate("[...document.querySelector('select.lbl-class').options].map(o => [o.value, o.text])")
+    assert opts == [["0", "0: unlabelled"], ["1", "1: mito"], ["3", "3: cytosol"]]
+    page.locator(".lbl-viewport").focus()
+    page.keyboard.press("3")
+    assert _get_model(page, "active_label") == 3
+    page.keyboard.press("2")
+    assert _get_model(page, "active_label") == 3
+    assert "hidden" in page.locator(".lbl-status").inner_text()
+
+
+def _get_model(page, name):
+    return page.evaluate(f"window.mockModel.get('{name}')")
+
+
 # ---------------------------------------------------------------- z-linking
 def _widget3d(**kw):
     img = np.random.default_rng(1).random((3, H, W)).astype(np.float32)
