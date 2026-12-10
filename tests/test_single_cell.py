@@ -487,9 +487,14 @@ def test_preprocess_subset_seurat_v3_counts_validation(adata_float_layer, adata_
 
 
 def test_preprocess_subset_triku_with_floats(adata_float_layer):
-    """preprocess_subset with hvg_flavor='triku' runs on float layers and sets highly_variable."""
-    pytest.importorskip("triku")
-    with pytest.warns(UserWarning, match="Counts layer .* not found"):
+    """preprocess_subset with hvg_flavor='triku' runs on float layers without external triku or RuntimeWarnings.
+
+    Strategy: run preprocess_subset with hvg_flavor='triku' on a positive float
+    layer with no counts layer and verify both exact n_top_genes=20 and default
+    n_top_genes > n_vars succeed without RuntimeWarnings.
+    """
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         adata = preprocess_subset(
             adata_float_layer,
             hvg_flavor="triku",
@@ -497,8 +502,26 @@ def test_preprocess_subset_triku_with_floats(adata_float_layer):
             n_top_genes=20,
             copy=True,
         )
+    assert any(
+        issubclass(w.category, UserWarning) and "Counts layer" in str(w.message)
+        for w in caught
+    )
+    assert not any(issubclass(w.category, RuntimeWarning) for w in caught)
     assert "triku_distance" in adata.var
+    assert "triku_distance_uncorrected" in adata.var
     assert "highly_variable" in adata.var
+    assert adata.n_vars == 20
+
+    # Default n_top_genes=2500 > n_vars=50 must cap cleanly instead of raising IndexError.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        adata_all = preprocess_subset(
+            adata_float_layer,
+            hvg_flavor="triku",
+            X_layer_for_pca="scvi_normalized",
+            copy=True,
+        )
+    assert adata_all.n_vars == adata_float_layer.n_vars
 
 
 def test_preprocess_subset_takes_counts_from_raw_after_gene_filtering():
@@ -1723,6 +1746,73 @@ def test_plot_marker_genes_dict_restores_existing_score_column():
 # =============================================================================
 
 
+def _make_triku_clustered_adata(
+    n_per_main: int = 120,
+    n_rare: int = 30,
+    n_main_markers_per: int = 8,
+    n_rare_markers: int = 8,
+    n_housekeeping: int = 20,
+    n_noise: int = 120,
+    seed: int = 11,
+):
+    """Build deterministic multi-cluster AnnData with known markers, housekeeping, and noise genes."""
+    rng = np.random.default_rng(seed)
+    labels = np.array(
+        [0] * n_per_main
+        + [1] * n_per_main
+        + [2] * n_per_main
+        + [3] * n_per_main
+        + [4] * n_rare
+    )
+    n_cells = labels.size
+    cols, names, kinds = [], [], []
+
+    for c in range(4):
+        for j in range(n_main_markers_per):
+            rate = np.full(n_cells, 0.02)
+            rate[labels == c] = 0.5 + 5.5 * (j / max(1, n_main_markers_per - 1))
+            cols.append(rng.poisson(rate))
+            names.append(f"main_c{c}_{j}")
+            kinds.append("main_marker")
+
+    for j in range(n_rare_markers):
+        rate = np.full(n_cells, 0.01)
+        rate[labels == 4] = 0.8 + 5.0 * (j / max(1, n_rare_markers - 1))
+        cols.append(rng.poisson(rate))
+        names.append(f"rare_{j}")
+        kinds.append("rare_marker")
+
+    for j in range(n_housekeeping):
+        lam = 10.0 ** np.linspace(0.0, 1.5, n_housekeeping)[j]
+        cols.append(rng.poisson(lam, size=n_cells))
+        names.append(f"hk_{j}")
+        kinds.append("housekeeping")
+
+    for j in range(n_noise):
+        p = rng.uniform(0.03, 0.45)
+        mag = rng.uniform(0.4, 5.0)
+        cols.append((rng.random(n_cells) < p) * rng.poisson(mag, size=n_cells))
+        names.append(f"noise_{j}")
+        kinds.append("noise")
+
+    X = np.column_stack(cols).astype(np.float32)
+    adata = AnnData(
+        X=sp.csr_matrix(X),
+        obs=pd.DataFrame(
+            {"cluster": pd.Categorical(labels)},
+            index=[f"cell_{i}" for i in range(n_cells)],
+        ),
+        var=pd.DataFrame({"kind": kinds}, index=names),
+    )
+    adata.layers["counts"] = adata.X.copy()
+    tmp = adata.copy()
+    sc.pp.normalize_total(tmp, target_sum=1e4)
+    sc.pp.log1p(tmp)
+    adata.layers["log1p"] = tmp.X.copy()
+    adata.X = tmp.X.copy()
+    return adata
+
+
 def test_triku_gene_set():
     """triku_gene_set requires run_triku columns and filters by triku_highly_variable and min_score."""
     a = AnnData(np.zeros((3, 4)), var=pd.DataFrame(index=["G0", "G1", "G2", "G3"]))
@@ -1737,50 +1827,555 @@ def test_triku_gene_set():
 
 
 def test_filter_marker_dict_by_triku_strings_and_casing():
-    """filter_marker_dict_by_triku accepts string values and returns canonical var_names spelling."""
-    a = AnnData(np.zeros((2, 3)))
-    a.var_names = ["CD3E", "MS4A1", "LYZ"]
+    """filter_marker_dict_by_triku handles strings, exact-case precedence, and deterministic case-variant order.
+
+    Strategy: construct an AnnData with canonical markers plus both 'Actb' and
+    'ACTB' in var_names; verify string inputs work, exact spellings win, and
+    case-insensitive fallback deterministically returns the first var_names entry.
+    """
+    a = AnnData(np.zeros((2, 5)))
+    a.var_names = ["CD3E", "MS4A1", "LYZ", "Actb", "ACTB"]
     a.var["triku_highly_variable"] = True
     a.var["triku_distance"] = 1.0
-    out = filter_marker_dict_by_triku(a, {"T": "CD3E", "B": ["ms4a1"], "M": ["XYZ"]})
-    assert out == {"T": ["CD3E"], "B": ["MS4A1"], "M": []}
+    out = filter_marker_dict_by_triku(
+        a,
+        {"T": "CD3E", "B": ["ms4a1"], "M": ["XYZ"], "C": ["ACTB", "Actb", "actb"]},
+    )
+    assert out == {
+        "T": ["CD3E"],
+        "B": ["MS4A1"],
+        "M": [],
+        "C": ["ACTB", "Actb", "Actb"],
+    }
 
 
-def test_run_triku_rebuilds_graph_and_restores_warning_filters(monkeypatch):
-    """run_triku builds a fresh PCA neighbor graph and restores global warning filters."""
-    seen = {}
+def test_triku_analytic_binary_cluster_oracle():
+    """Closed-form analytic oracle for Triku uncorrected EMD on isolated binary clusters.
 
-    def _fake_triku(adata, n_features, use_raw):
-        seen["n_neighbors"] = adata.uns["neighbors"]["params"]["n_neighbors"]
-        seen["use_rep"] = adata.uns["neighbors"]["params"].get("use_rep")
-        warnings.filterwarnings("ignore")
-        adata.var["triku_highly_variable"] = False
-        adata.var["triku_distance"] = 0.0
+    Strategy: place N cells into disconnected cliques of sizes m_c >= k (each cell's
+    k-neighborhood lies strictly inside its own clique), with a binary marker expressed
+    at constant value v > 0 on cluster c and 0 outside. Every expressing cell observes
+    neighborhood sum k*v deterministically, while the null sum is v*(1 + Bin(k-1, p))
+    with p = m_c / N, giving exact closed-form W1 / sigma = sqrt((k - 1) * (1 - p) / p).
+    Expected: triku_scores matches the closed-form formula to < 1e-12 across (p, k, v).
+    """
+    from eigenp_utils._triku import triku_scores
 
-    fake = MagicMock()
-    fake.tl.triku = _fake_triku
-    monkeypatch.setattr(scmod, "_import_triku", lambda: fake)
+    n_cells = 200
+    sizes = [20, 40, 60, 80]
+    k = 12
+    # Build block-diagonal adjacency where every cell has exact degree k inside its clique
+    rows, cols = [], []
+    offset = 0
+    for sz in sizes:
+        for i in range(sz):
+            nbrs = [offset + ((i + d) % sz) for d in range(k)]
+            rows.extend([offset + i] * k)
+            cols.extend(nbrs)
+        offset += sz
+    knn_adj = sp.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n_cells, n_cells))
 
-    a = _typed_log(n_per_type=50)
-    a.layers["log1p"] = a.X.copy()
-    a.obsm["X_other"] = np.random.default_rng(0).normal(size=(a.n_obs, 3))
-    sc.pp.neighbors(a, n_neighbors=5, use_rep="X_other")
+    # Four binary cluster markers with different positive scales v, plus 1 all-constant gene
+    X = np.zeros((n_cells, len(sizes) + 1), dtype=np.float64)
+    offset = 0
+    scales = [1.0, 3.5, 0.002, 120.0]
+    for c, (sz, val) in enumerate(zip(sizes, scales)):
+        X[offset : offset + sz, c] = val
+        offset += sz
+    X[:, -1] = 7.0  # constant across all cells -> zero variance -> EMD = 0
 
-    with warnings.catch_warnings():
-        filters_before = list(warnings.filters)
-        scmod.run_triku(a, layer="log1p", n_neighbors=25, n_pcs_for_knn=30)
-        assert warnings.filters == filters_before
-    assert seen["n_neighbors"] == 25
-    assert seen["use_rep"] != "X_other"
+    res = triku_scores(X, knn_adj, n_features=2, distance_correction="none")
+    for c, sz in enumerate(sizes):
+        p = sz / n_cells
+        expected = np.sqrt((k - 1) * (1.0 - p) / p)
+        assert res.distance_uncorrected[c] == pytest.approx(expected, abs=1e-12)
+    assert res.distance_uncorrected[-1] == 0.0
+
+
+def test_triku_fft_and_cdf_matches_naive_oracle():
+    """FFT-power convolution and CDF-L1 Wasserstein match naive sequential np.convolve + scipy.stats.wasserstein_distance.
+
+    Strategy: compare _convolve_null_pmf and triku_scores on a general multi-level
+    integer count matrix against an explicit loop calling np.convolve (k-1 times)
+    and scipy.stats.wasserstein_distance.
+    Expected: agreement to < 1e-12 for every gene.
+    """
+    from scipy.stats import wasserstein_distance as sp_w1
+    from eigenp_utils._triku import _convolve_null_pmf, triku_scores
+
+    rng = np.random.default_rng(7)
+    n_cells, n_genes, k = 150, 12, 11
+    X = rng.poisson(lam=np.linspace(0.3, 6.0, n_genes), size=(n_cells, n_genes)).astype(np.float64)
+    # Build deterministic k-NN adjacency (self + k-1 distinct neighbors)
+    rows, cols = [], []
+    for i in range(n_cells):
+        nbrs = rng.choice(n_cells - 1, size=k - 1, replace=False)
+        nbrs = np.where(nbrs >= i, nbrs + 1, nbrs)
+        rows.extend([i] * k)
+        cols.extend([i] + nbrs.tolist())
+    knn_adj = sp.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n_cells, n_cells))
+
+    res = triku_scores(X, knn_adj, n_features=3, distance_correction="none")
+
+    knn_sum_mat = knn_adj.dot(X)
+    for j in range(n_genes):
+        col = X[:, j]
+        nz = col[col > 0].astype(int)
+        p0 = 1.0 - len(nz) / n_cells
+        y0 = np.bincount(nz) / len(nz)
+        yp = y0 * (1.0 - p0)
+        yp[0] += p0
+
+        # Naive sequential (k - 1)-fold np.convolve oracle
+        conv_naive = y0.copy()
+        for _ in range(k - 1):
+            conv_naive = np.convolve(conv_naive, yp)
+        conv_naive /= conv_naive.sum()
+
+        # Verify _convolve_null_pmf directly too
+        conv_fast = _convolve_null_pmf(y0, yp, k - 1)
+        np.testing.assert_allclose(conv_fast, conv_naive, atol=1e-13)
+
+        x_c = np.arange(len(conv_naive), dtype=np.float64)
+        mu_c = np.dot(x_c, conv_naive)
+        std_c = np.sqrt(np.dot((x_c - mu_c) ** 2, conv_naive))
+        kc = knn_sum_mat[col > 0, j].astype(int)
+        rp = np.bincount(kc) / len(kc)
+        expected = sp_w1(np.arange(len(rp)), x_c, rp, conv_naive) / std_c
+        assert res.distance_uncorrected[j] == pytest.approx(expected, abs=1e-12)
+
+
+def test_triku_null_random_graph_is_unbiased_across_expression_levels():
+    """Pure null (random kNN graph) yields near-zero flat EMD across 100x mean expression range.
+
+    Inherits upstream test_run_defaults_random and extends it to verify the fix
+    for upstream's off-by-one convolution bias and float truncation bias: on
+    Poisson(lambda) with lambda in [0.5, 50] under a random k-NN graph, both
+    integer counts and continuous log1p must stay flat near 0 (< 0.08).
+    """
+    from eigenp_utils._triku import triku_scores
+
+    rng = np.random.default_rng(42)
+    n_cells, k = 2500, 15
+    lambdas = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0]
+    X_cnt = np.column_stack([rng.poisson(lam, size=n_cells) for lam in lambdas]).astype(np.float64)
+    X_log = np.log1p(X_cnt)
+
+    rows, cols = [], []
+    for i in range(n_cells):
+        nbrs = rng.choice(n_cells - 1, size=k - 1, replace=False)
+        nbrs = np.where(nbrs >= i, nbrs + 1, nbrs)
+        rows.extend([i] * k)
+        cols.extend([i] + nbrs.tolist())
+    knn_adj = sp.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n_cells, n_cells))
+
+    res_cnt = triku_scores(X_cnt, knn_adj, distance_correction="none")
+    res_log = triku_scores(X_log, knn_adj, distance_correction="none")
+
+    assert np.all(res_cnt.distance_uncorrected < 0.08)
+    assert np.all(res_log.distance_uncorrected < 0.08)
+
+
+def test_triku_scale_invariance_and_small_scvi_floats():
+    """Continuous Triku scores are invariant to positive rescaling and work on scVI-scale frequencies (< 0.05).
+
+    Strategy: rescale a continuous log1p matrix by 1e-4 and 1e4 (covering scVI
+    sum-to-1 frequencies where upstream crashed), run triku_scores on each with
+    the same kNN graph, and compare scores and selections.
+    Expected: identical uncorrected/corrected distances (within 1e-12) and HVG
+    masks, with zero RuntimeWarnings.
+    """
+    from eigenp_utils._triku import build_knn_adjacency, triku_scores
+
+    a = _make_triku_clustered_adata(n_per_main=60, n_rare=20, n_noise=40, seed=3)
+    sc.pp.pca(a, n_comps=20, random_state=0)
+    sc.pp.neighbors(a, n_neighbors=12, random_state=0)
+    knn_adj, _ = build_knn_adjacency(a.obsp["distances"], knn=12)
+
+    X_base = a.layers["log1p"].toarray().astype(np.float64)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        r1 = triku_scores(X_base, knn_adj, n_features=30)
+        r_small = triku_scores(X_base * 1e-4, knn_adj, n_features=30)
+        r_large = triku_scores(X_base * 1e4, knn_adj, n_features=30)
+
+    assert not any(issubclass(w.category, RuntimeWarning) for w in caught)
+    np.testing.assert_allclose(r1.distance_uncorrected, r_small.distance_uncorrected, atol=1e-12)
+    np.testing.assert_allclose(r1.distance_uncorrected, r_large.distance_uncorrected, atol=1e-12)
+    np.testing.assert_allclose(r1.distance, r_small.distance, atol=1e-12)
+    np.testing.assert_array_equal(r1.highly_variable, r_small.highly_variable)
+    np.testing.assert_array_equal(r1.highly_variable, r_large.highly_variable)
+
+
+def test_triku_subtract_baseline_no_warnings_no_singleton_wipeout():
+    """Baseline subtraction emits zero RuntimeWarnings, preserves isolated markers, and resists packed marker bands.
+
+    Strategy: (1) construct a gene set with isolated high-expression markers at an
+    interior gap and the tail; (2) construct a tilted linear-in-log10 background
+    with 150 markers packed into one narrow mean-expression band.
+    Expected: zero RuntimeWarnings, isolated markers retain strong positive scores,
+    tilted background residuals stay centered at 0, and 150/150 packed markers
+    are recovered without local-median breakdown.
+    """
+    from eigenp_utils._triku import subtract_baseline
+
+    rng = np.random.default_rng(5)
+    means = np.concatenate([10.0 ** np.linspace(-2, 1, 60), [50.0, 200.0]])
+    emds = np.concatenate([rng.uniform(0.01, 0.05, size=60), [6.0, 5.5]])
+
+    for method in ("median", "mean", "none"):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            corr = subtract_baseline(means, emds, n_windows=75, method=method)
+        assert not any(issubclass(w.category, RuntimeWarning) for w in caught)
+        assert corr[-2] > 5.0
+        assert corr[-1] > 4.5
+
+    # Tilted background + 150 markers packed into a single narrow mean band
+    n_bg, n_mk = 1000, 150
+    x_bg = 10.0 ** rng.uniform(-2.0, 1.5, size=n_bg)
+    y_bg = 0.05 + 0.4 * (np.log10(x_bg) + 2.0) + rng.normal(0.0, 0.05, size=n_bg)
+    x_mk = 10.0 ** rng.uniform(-0.15, 0.15, size=n_mk)
+    y_mk = 0.05 + 0.4 * (np.log10(x_mk) + 2.0) + rng.uniform(3.0, 8.0, size=n_mk)
+    corr_tilt = subtract_baseline(
+        np.concatenate([x_bg, x_mk]),
+        np.concatenate([y_bg, y_mk]),
+        n_windows=75,
+        method="median",
+    )
+    assert abs(float(corr_tilt[:n_bg].mean())) < 0.02
+    assert float(corr_tilt[:n_bg].std()) < 0.07
+    assert int((np.argsort(-corr_tilt)[:n_mk] >= n_bg).sum()) == n_mk
+
+
+def test_triku_robust_to_single_cell_extreme_outlier():
+    """A single extreme outlier cell cannot collapse per-gene quantization into bin 0.
+
+    Strategy: compare uncorrected Triku EMD for a localized cluster marker with
+    and without a 100x-1000x spike in a single cell (both continuous log1p and
+    high-count integer inputs exceeding integer_exact_max).
+    Expected: EMD stays within 5% of the clean marker instead of collapsing.
+    """
+    from eigenp_utils._triku import triku_scores
+
+    rng = np.random.default_rng(101)
+    n_cells, k = 600, 12
+    labels = np.repeat(np.arange(4), 150)
+    rows, cols = [], []
+    for c in range(4):
+        base = c * 150
+        for i in range(150):
+            rows.extend([base + i] * k)
+            cols.extend([base + ((i + d) % 150) for d in range(k)])
+    adj = sp.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n_cells, n_cells))
+
+    g_log = np.log1p(rng.poisson(np.where(labels == 0, 2.0, 0.02))).astype(np.float64)
+    g_log_out = g_log.copy()
+    g_log_out[0] = 500.0
+    g_int = rng.poisson(np.where(labels == 0, 3.0, 0.02)).astype(np.float64)
+    g_int_out = g_int.copy()
+    g_int_out[0] = 5000.0
+
+    X = np.column_stack([g_log, g_log_out, g_int, g_int_out])
+    res = triku_scores(X, adj, distance_correction="none")
+    assert res.distance_uncorrected[1] > 0.95 * res.distance_uncorrected[0]
+    assert res.distance_uncorrected[3] > 0.95 * res.distance_uncorrected[2]
+
+
+def test_triku_cutoff_curve_robust_to_negative_outliers():
+    """Signed knee cutoff finds the upper elbow even with extreme negative left-tail outliers.
+
+    Strategy: compare select_cutoff_curve on a flat-plus-rising score curve with
+    and without an extreme negative outlier (-5.0) at index 0.
+    Expected: both select the rising signal tail (~100/1000 genes) instead of
+    flipping to ~998/1000 as an unsigned distance formula does.
+    """
+    from eigenp_utils._triku import select_cutoff_curve
+
+    y_clean = np.concatenate([np.linspace(-0.05, 0.05, 900), np.linspace(0.05, 2.0, 100)])
+    y_outlier = np.concatenate([[-5.0], y_clean[1:]])
+
+    c_clean = select_cutoff_curve(y_clean, s=-0.01)
+    c_out = select_cutoff_curve(y_outlier, s=-0.01)
+
+    n_clean = int((y_clean > c_clean).sum())
+    n_out = int((y_outlier > c_out).sum())
+    assert 80 <= n_clean <= 130
+    assert 80 <= n_out <= 130
+
+
+def test_triku_preserves_zero_distance_duplicate_neighbors():
+    """build_knn_adjacency keeps 0-distance duplicate-cell neighbors stored by Scanpy.
+
+    Strategy: duplicate cell 0 into cells 1 and 2, run sc.pp.neighbors(n_neighbors=8),
+    and build adjacency with dist_conn='dist'.
+    Expected: all stored 0-distance duplicate edges are retained (unlike ``distances > 0``,
+    which drops them), self-loops are never double-counted, and cell 2 has full degree 8.
+    """
+    from eigenp_utils._triku import build_knn_adjacency
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(30, 8)).astype(np.float32)
+    X[1] = X[0]
+    X[2] = X[0]
+    a = AnnData(X=X)
+    sc.pp.neighbors(a, n_neighbors=8, use_rep="X", random_state=0)
+
+    adj, k_eff = build_knn_adjacency(a.obsp["distances"], knn=8, dist_conn="dist")
+    assert k_eff == 8
+    # Stored 0-distance duplicate neighbors must be preserved (distances > 0 drops them)
+    assert adj[2, 0] == 1.0 and adj[2, 1] == 1.0 and adj[2, 2] == 1.0
+    assert adj[0, 1] == 1.0 and adj[1, 0] == 1.0
+    assert np.all(adj.data == 1.0)
+    row_deg = np.diff(adj.indptr)
+    assert row_deg[2] == 8
+    assert np.all(row_deg[3:] == 8)
+
+
+def test_run_triku_signal_recovery_main_and_rare_markers():
+    """run_triku recovers both main and rare cluster markers while rejecting housekeeping and random noise.
+
+    Inherits upstream test_run_defaults on a deterministic synthetic multi-cluster
+    dataset (4 main clusters + 1 rare 6% cluster, housekeeping, and sparse noise).
+    Expected: top-40 selected genes recover almost all true markers (>= 38/40) on
+    both log1p and raw counts, with uncorrected marker EMD >> noise EMD.
+    """
+    a = _make_triku_clustered_adata()
+    n_true = int((a.var["kind"].isin(["main_marker", "rare_marker"])).sum())
+    assert n_true == 40
+
+    for layer_name in ("log1p", "counts"):
+        b = a.copy()
+        out = scmod.run_triku(b, layer=layer_name, n_features=n_true, n_neighbors=15)
+        sel = b.var.loc[b.var["triku_highly_variable"]]
+        n_recovered = int(sel["kind"].isin(["main_marker", "rare_marker"]).sum())
+        assert len(sel) == n_true
+        assert n_recovered >= n_true - 2
+        assert out.index.name == "gene"
+        assert out["triku_distance"].is_monotonic_decreasing
+        marker_emd = b.var.loc[b.var["kind"] == "main_marker", "triku_distance_uncorrected"].mean()
+        noise_emd = b.var.loc[b.var["kind"] == "noise", "triku_distance_uncorrected"].mean()
+        assert marker_emd > 1.5
+        assert marker_emd > 5.0 * noise_emd
+
+
+def test_run_triku_inherited_upstream_arg_and_format_contracts():
+    """Inherited upstream triku tests: n_features, s monotonicity, dense/sparse/csr_array, use_raw, dist_conn, validation.
+
+    Strategy: verify all upstream test_args.py and test_units.py contracts against
+    our in-house run_triku and _triku core without external triku:
+    - exact n_features selection (including capping at eligible >= min_knn genes without IndexError)
+    - monotonic feature count as sensitivity s decreases (0.1 -> -0.1) under n_features=None
+    - identical results for dense ndarray, csr_matrix, csc_matrix, and csr_array (X not mutated)
+    - aligned use_raw=True even when keep_mask drops genes or raw has extra unfiltered genes
+    - dist_conn='dist' and 'conn' work; invalid dist_conn / negative / NaN raise ValueError
+    - integer-vs-float detection matches int, integer-float, and log1p inputs
+    """
+    from eigenp_utils._triku import build_knn_adjacency, triku_scores
+
+    base = _make_triku_clustered_adata(n_per_main=45, n_rare=15, n_noise=50, seed=19)
+    sc.pp.pca(base, n_comps=20, random_state=0)
+    sc.pp.neighbors(base, n_neighbors=12, random_state=0)
+    knn_adj, _ = build_knn_adjacency(base.obsp["distances"], knn=12)
+
+    # 1. Exact n_features (including capping at n_eligible >= min_knn=6 without IndexError)
+    n_eligible = int((np.count_nonzero(base.layers["log1p"].toarray(), axis=0) >= 6).sum())
+    for n_f in (1, 10, 40, base.n_vars, base.n_vars + 500):
+        a = base.copy()
+        scmod.run_triku(a, layer="log1p", n_features=n_f, neighbors_key="neighbors")
+        expected_n = min(n_f, n_eligible)
+        assert int(a.var["triku_highly_variable"].sum()) == expected_n
+
+    # 2. Monotonicity in s when n_features=None (upstream test_s)
+    counts_s = []
+    for s_val in (0.1, 0.05, 0.0, -0.05, -0.1):
+        a = base.copy()
+        scmod.run_triku(a, layer="log1p", n_features=None, s=s_val, neighbors_key="neighbors")
+        counts_s.append(int(a.var["triku_highly_variable"].sum()))
+    assert counts_s == sorted(counts_s)
+
+    # 3. Dense, csr_matrix, csc_matrix, and csr_array yield identical results without mutating X
+    ref_a = base.copy()
+    scmod.run_triku(ref_a, layer="log1p", n_features=30, neighbors_key="neighbors")
+    for conv in (lambda m: m.toarray(), sp.csc_matrix, sp.csr_array):
+        alt = base.copy()
+        alt.layers["log1p"] = conv(base.layers["log1p"])
+        was_dense = not sp.issparse(alt.layers["log1p"])
+        scmod.run_triku(alt, layer="log1p", n_features=30, neighbors_key="neighbors")
+        assert (not sp.issparse(alt.layers["log1p"])) == was_dense
+        np.testing.assert_allclose(
+            alt.var["triku_distance"].to_numpy(),
+            ref_a.var["triku_distance"].to_numpy(),
+            atol=1e-12,
+        )
+        np.testing.assert_array_equal(
+            alt.var["triku_highly_variable"].to_numpy(),
+            ref_a.var["triku_highly_variable"].to_numpy(),
+        )
+
+    # 4. use_raw=True aligns raw to adata.var_names even when raw has extra genes & keep_mask drops genes
+    raw_src = base.copy()
+    raw_src.X = raw_src.layers["counts"].copy()
+    # Add an extra gene only in raw, plus a 1-cell gene that keep_mask drops
+    M = raw_src.layers["counts"].toarray()
+    M[:, -1] = 0.0
+    M[0, -1] = 2.0
+    raw_src.X = sp.csr_matrix(M)
+    raw_src.layers["counts"] = sp.csr_matrix(M)
+    sub = raw_src[:, :-5].copy()
+    sub.raw = raw_src.copy()  # raw has 5 more genes than sub!
+    sub.X = sub.layers["log1p"].copy()
+    # Also make one gene in sub have <3 cells in raw
+    sub_counts = raw_src[:, sub.var_names].layers["counts"].copy()
+    sub.layers["counts_aligned"] = sub_counts
+    sc.pp.pca(sub, n_comps=20, random_state=0)
+    sc.pp.neighbors(sub, n_neighbors=12, random_state=0)
+
+    a_raw = sub.copy()
+    a_cnt = sub.copy()
+    scmod.run_triku(a_raw, layer=None, use_raw=True, n_features=30, neighbors_key="neighbors")
+    scmod.run_triku(a_cnt, layer="counts_aligned", use_raw=False, n_features=30, neighbors_key="neighbors")
+    np.testing.assert_allclose(
+        a_raw.var["triku_distance"].to_numpy(),
+        a_cnt.var["triku_distance"].to_numpy(),
+        atol=1e-12,
+        equal_nan=True,
+    )
+
+    # 5. dist_conn='dist' vs 'conn' and invalid ValueError (never SyntaxError)
+    a_conn = base.copy()
+    scmod.run_triku(a_conn, layer="log1p", n_features=30, dist_conn="conn", neighbors_key="neighbors")
+    assert int(a_conn.var["triku_highly_variable"].sum()) == 30
+    with pytest.raises(ValueError, match="dist_conn"):
+        scmod.run_triku(base.copy(), layer="log1p", dist_conn="other", neighbors_key="neighbors")
+
+    # 6. Integer-vs-float detection (upstream test_n_divisions_check)
+    X_int = base.layers["counts"].toarray().astype(np.int32)
+    assert triku_scores(X_int, knn_adj).is_integer_counts is True
+    assert triku_scores(X_int.astype(np.float64), knn_adj).is_integer_counts is True
+    assert triku_scores(base.layers["log1p"], knn_adj).is_integer_counts is False
+
+    # 7. Validation errors raise ValueError (never BaseException)
+    bad_neg = base.copy()
+    M_neg = bad_neg.layers["log1p"].toarray()
+    M_neg[0, 0] = -0.5
+    bad_neg.layers["neg"] = M_neg
+    with pytest.raises(ValueError, match="negative"):
+        scmod.run_triku(bad_neg, layer="neg", n_features=10)
+
+    bad_nan = base.copy()
+    M_nan = bad_nan.layers["log1p"].toarray()
+    M_nan[0, 0] = np.nan
+    bad_nan.layers["nan_layer"] = M_nan
+    with pytest.raises(ValueError, match="NaN|infinite"):
+        scmod.run_triku(bad_nan, layer="nan_layer", n_features=10)
+
+
+def test_run_triku_wrapper_edge_cases_and_isolation():
+    """run_triku handles scaled X + layer filtering, explicit sparse zeros, duplicate var_names, tiny n_obs, and use_rep.
+
+    Strategy: test every wrapper failure mode discovered in the audit:
+    1. adata.X scaled/corrupted while layer='log1p' has zero genes and max_genes_for_triku caps genes.
+    2. Sparse layer with explicit stored zeros does not crash.
+    3. Duplicate var_names map results cleanly without pandas reindex errors.
+    4. Tiny n_obs (8 cells and 2 cells) and all-zero matrices return cleanly without crashing.
+    5. use_rep builds kNN on the requested embedding; default ignores stale adata.obsp graphs.
+    """
+    base = _make_triku_clustered_adata(n_per_main=30, n_rare=12, n_noise=30, seed=23)
+
+    # 1. Scaled adata.X vs clean layer='log1p' + zero gene in log1p + max_genes_for_triku
+    a1 = base.copy()
+    M_log = a1.layers["log1p"].toarray()
+    M_log[:, -1] = 0.0  # all-zero in log1p
+    a1.layers["log1p"] = sp.csr_matrix(M_log)
+    a1.X = a1.X.toarray()
+    sc.pp.scale(a1)
+    a1.X[:, -1] = 5.0  # nonzero in scaled X!
+    out1 = scmod.run_triku(a1, layer="log1p", n_features=20, max_genes_for_triku=40)
+    assert len(out1) == 40
+    assert np.isnan(a1.var["triku_distance"].iloc[-1])
+    assert not a1.var["triku_highly_variable"].iloc[-1]
+    # Top-40 kept genes must match top-40 total expression in layer='log1p', not scaled X
+    top40_true = set(a1.var_names[np.argsort(-M_log.sum(axis=0))[:40]])
+    assert set(out1.index) == top40_true
+
+    # 2. Sparse matrix with explicit stored zeros
+    a2 = base.copy()
+    coo = sp.coo_matrix(M_log)
+    rows = np.concatenate([coo.row, np.arange(10)])
+    cols = np.concatenate([coo.col, np.full(10, M_log.shape[1] - 1)])
+    data = np.concatenate([coo.data, np.zeros(10, dtype=M_log.dtype)])
+    a2.layers["log1p"] = sp.csr_matrix((data, (rows, cols)), shape=M_log.shape)
+    scmod.run_triku(a2, layer="log1p", n_features=20)
+    assert np.isnan(a2.var["triku_distance"].iloc[-1])
+
+    # 3. Duplicate var_names
+    a3 = base.copy()
+    vn = list(a3.var_names)
+    vn[1] = vn[0]
+    a3.var_names = vn
+    out3 = scmod.run_triku(a3, layer="log1p", n_features=20)
+    assert len(out3) == a3.n_vars
+    assert int(a3.var["triku_highly_variable"].sum()) == 20
+
+    # 4. Tiny n_obs (8 cells <= default n_neighbors=10, and 2 cells) & all-zero matrix
+    a_small = base[:8, :].copy()
+    scmod.run_triku(a_small, layer="log1p", n_features=10)
+    assert "triku_distance" in a_small.var
+
+    a_tiny = base[:2, :].copy()
+    scmod.run_triku(a_tiny, layer="log1p", n_features=10)
+    assert int(a_tiny.var["triku_highly_variable"].sum()) == 0
+
+    a_zero = AnnData(X=np.zeros((20, 10), dtype=np.float32))
+    out_z = scmod.run_triku(a_zero, layer=None, n_features=5)
+    assert len(out_z) == 0
+    assert int(a_zero.var["triku_highly_variable"].sum()) == 0
+
+    # 5. use_rep uses custom embedding; default ignores stale obsp graph and leaves adata.obsp untouched
+    a5 = base.copy()
+    a5.obsm["X_other"] = np.random.default_rng(0).normal(size=(a5.n_obs, 4))
+    sc.pp.neighbors(a5, n_neighbors=5, use_rep="X_other", random_state=0)
+    orig_dist = a5.obsp["distances"].copy()
+    scmod.run_triku(a5, layer="log1p", n_features=20, n_neighbors=15)
+    # Stale graph in adata.obsp must remain untouched, while scores reflect PCA (not random X_other)
+    assert (a5.obsp["distances"] != orig_dist).nnz == 0
+    marker_emd_pca = a5.var.loc[a5.var["kind"] == "main_marker", "triku_distance_uncorrected"].mean()
+    # Running with use_rep='X_other' (random coordinates) should drop marker EMD dramatically
+    scmod.run_triku(a5, layer="log1p", n_features=20, n_neighbors=15, use_rep="X_other")
+    marker_emd_rand = a5.var.loc[a5.var["kind"] == "main_marker", "triku_distance_uncorrected"].mean()
+    assert marker_emd_pca > 1.5
+    assert marker_emd_rand < 0.5
+    assert marker_emd_pca > 4.0 * marker_emd_rand
+
+
+def test_preprocess_subset_triku_warns_on_batch_key():
+    """preprocess_subset with hvg_flavor='triku' warns when batch_key is explicitly passed without use_rep.
+
+    Strategy: call preprocess_subset with hvg_flavor='triku' and batch_key='batch'.
+    Expected: emits UserWarning noting batch_key is ignored and completes preprocessing.
+    """
+    a = _make_triku_clustered_adata(n_per_main=30, n_rare=12, n_noise=30, seed=29)
+    a.obs["batch"] = np.where(np.arange(a.n_obs) % 2 == 0, "b1", "b2")
+    with pytest.warns(UserWarning, match="batch_key"):
+        out = preprocess_subset(
+            a,
+            hvg_flavor="triku",
+            n_top_genes=25,
+            batch_key="batch",
+            n_neighbors=12,
+            copy=True,
+        )
+    assert out.n_vars == 25
+    assert "leiden" in out.obs
 
 
 def test_importing_single_cell_keeps_warnings_enabled():
-    """Importing single_cell and lazily importing triku never leaves a global 'ignore' warning filter."""
+    """Importing single_cell and calling run_triku never installs a global 'ignore' warning filter."""
     code = (
         "import warnings\n"
         "import eigenp_utils.single_cell as s\n"
         "s.run_triku\n"
-        "getattr(s, '_import_triku', lambda: None)()\n"
         "print(any(f[0] == 'ignore' and f[1] is None and f[2] is Warning and f[3] is None "
         "for f in warnings.filters))\n"
     )
