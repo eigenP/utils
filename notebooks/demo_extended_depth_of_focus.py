@@ -174,20 +174,22 @@ def _(best_focus_image, membrane_stack, patch_size_slider):
 
 @app.cell
 def _(edof_img, height_map, max_proj, plt):
-    _fig, _axes = plt.subplots(1, 3, figsize=(15, 5))
+    _fig, _axes = plt.subplot_mosaic(
+        [["max_proj", "edof", "height_map"]], figsize=(12, 4)
+    )
 
-    _axes[0].imshow(max_proj, cmap='gray')
-    _axes[0].set_title("Standard Max Projection")
-    _axes[0].axis('off')
+    _axes["max_proj"].imshow(max_proj, cmap='gray')
+    _axes["max_proj"].set_title("Standard Max Projection")
+    _axes["max_proj"].axis('off')
 
-    _axes[1].imshow(edof_img, cmap='gray')
-    _axes[1].set_title("EDOF (best_focus_image)")
-    _axes[1].axis('off')
+    _axes["edof"].imshow(edof_img, cmap='gray')
+    _axes["edof"].set_title("EDOF (best_focus_image)")
+    _axes["edof"].axis('off')
 
-    _im2 = _axes[2].imshow(height_map, cmap='viridis')
-    _axes[2].set_title("Height Map (Z-index)")
-    _axes[2].axis('off')
-    plt.colorbar(_im2, ax=_axes[2], orientation='vertical')
+    _im2 = _axes["height_map"].imshow(height_map, cmap='viridis')
+    _axes["height_map"].set_title("Height Map (Z-index)")
+    _axes["height_map"].axis('off')
+    _fig.colorbar(_im2, ax=_axes["height_map"], orientation='vertical')
 
     _fig.tight_layout()
     _fig
@@ -257,26 +259,25 @@ def _(mean_energy):
 
 @app.cell
 def _(lap, mean_energy, plt, slice_img, std_grid):
-    _fig, _axes = plt.subplots(1, 4, figsize=(15, 5))
+    _fig, _axes = plt.subplot_mosaic(
+        [["original", "lap"], ["energy", "patch_std"]], figsize=(8, 8)
+    )
 
-    _axes[0].imshow(slice_img, cmap='gray')
-    _axes[0].set_title("Original Image")
-    _axes[0].axis('off')
+    _axes["original"].imshow(slice_img, cmap='gray')
+    _axes["original"].set_title("Original Image")
+    _axes["original"].axis('off')
 
-    _axes[1].imshow(lap, cmap='gray')
-    _axes[1].set_title("Lap")
-    _axes[1].axis('off')
+    _axes["lap"].imshow(lap, cmap='gray')
+    _axes["lap"].set_title("Lap")
+    _axes["lap"].axis('off')
 
-    _axes[2].imshow(mean_energy, cmap='gray')
-    _axes[2].set_title("Energy")
-    _axes[2].axis('off')
+    _axes["energy"].imshow(mean_energy, cmap='gray')
+    _axes["energy"].set_title("Energy")
+    _axes["energy"].axis('off')
 
-    _axes[3].imshow(std_grid, cmap='gray')
-    _axes[3].set_title("Patch STD")
-    _axes[3].axis('off')
-
-
-    # plt.colorbar(im2, ax=_axes[2], orientation='vertical')
+    _axes["patch_std"].imshow(std_grid, cmap='gray')
+    _axes["patch_std"].set_title("Patch STD")
+    _axes["patch_std"].axis('off')
 
     _fig.tight_layout()
     _fig

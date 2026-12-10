@@ -95,28 +95,35 @@ async def _(apply_basic_shading, fit_basic_shading, mo, np, plt, skimage):
     res = fit_basic_shading(degraded, is_3d=False, get_darkfield=True, fitting_mode='approximate')
     corrected = apply_basic_shading(degraded, res['flatfield'], res['darkfield'], res['baseline'])
 
-    fig, axes = plt.subplots(1, 5, figsize=(25, 5))
-    axes[0].imshow(cells3d[30], cmap='gray')
-    axes[0].set_title('Original')
-    axes[0].axis('off')
+    _fig_images, _axes_images = plt.subplot_mosaic(
+        [["original", "degraded", "corrected"]], figsize=(12, 4)
+    )
+    _axes_images["original"].imshow(cells3d[30], cmap='gray')
+    _axes_images["original"].set_title('Original')
+    _axes_images["original"].axis('off')
 
-    axes[1].imshow(degraded[30], cmap='gray')
-    axes[1].set_title('Degraded')
-    axes[1].axis('off')
+    _axes_images["degraded"].imshow(degraded[30], cmap='gray')
+    _axes_images["degraded"].set_title('Degraded')
+    _axes_images["degraded"].axis('off')
 
-    axes[2].imshow(res['flatfield'], cmap='gray')
-    axes[2].set_title('Estimated Flatfield')
-    axes[2].axis('off')
+    _axes_images["corrected"].imshow(corrected[30], cmap='gray')
+    _axes_images["corrected"].set_title('Corrected')
+    _axes_images["corrected"].axis('off')
+    _fig_images.tight_layout()
 
-    axes[3].imshow(res['darkfield'], cmap='gray')
-    axes[3].set_title('Estimated Darkfield')
-    axes[3].axis('off')
+    _fig_fields, _axes_fields = plt.subplot_mosaic(
+        [["flatfield", "darkfield"]], figsize=(8, 4)
+    )
+    _axes_fields["flatfield"].imshow(res['flatfield'], cmap='gray')
+    _axes_fields["flatfield"].set_title('Estimated Flatfield')
+    _axes_fields["flatfield"].axis('off')
 
-    axes[4].imshow(corrected[30], cmap='gray')
-    axes[4].set_title('Corrected')
-    axes[4].axis('off')
+    _axes_fields["darkfield"].imshow(res['darkfield'], cmap='gray')
+    _axes_fields["darkfield"].set_title('Estimated Darkfield')
+    _axes_fields["darkfield"].axis('off')
+    _fig_fields.tight_layout()
 
-    plot = mo.as_html(fig)
+    plot = mo.vstack([mo.as_html(_fig_images), mo.as_html(_fig_fields)])
     return cells3d, plot
 
 
@@ -182,24 +189,27 @@ def _(apply_basic_shading, cells3d_vol, fit_basic_shading, mo, np, plt, run_3d):
 
     mid_z = cells3d_vol.shape[0] // 2
 
-    fig_3d, axes_3d = plt.subplots(1, 4, figsize=(20, 5))
-    axes_3d[0].imshow(cells3d_vol[mid_z], cmap='gray')
-    axes_3d[0].set_title('Original 3D (mid z-slice)')
-    axes_3d[0].axis('off')
+    _fig_3d, _axes_3d = plt.subplot_mosaic(
+        [["original", "degraded"], ["flatfield", "corrected"]], figsize=(8, 8)
+    )
+    _axes_3d["original"].imshow(cells3d_vol[mid_z], cmap='gray')
+    _axes_3d["original"].set_title('Original 3D (mid z-slice)')
+    _axes_3d["original"].axis('off')
 
-    axes_3d[1].imshow(degraded_3d[mid_z], cmap='gray')
-    axes_3d[1].set_title('Degraded 3D')
-    axes_3d[1].axis('off')
+    _axes_3d["degraded"].imshow(degraded_3d[mid_z], cmap='gray')
+    _axes_3d["degraded"].set_title('Degraded 3D')
+    _axes_3d["degraded"].axis('off')
 
-    axes_3d[2].imshow(res_3d['flatfield'][mid_z], cmap='gray')
-    axes_3d[2].set_title('Estimated Flatfield 3D')
-    axes_3d[2].axis('off')
+    _axes_3d["flatfield"].imshow(res_3d['flatfield'][mid_z], cmap='gray')
+    _axes_3d["flatfield"].set_title('Estimated Flatfield 3D')
+    _axes_3d["flatfield"].axis('off')
 
-    axes_3d[3].imshow(corrected_3d[mid_z], cmap='gray')
-    axes_3d[3].set_title('Corrected 3D')
-    axes_3d[3].axis('off')
+    _axes_3d["corrected"].imshow(corrected_3d[mid_z], cmap='gray')
+    _axes_3d["corrected"].set_title('Corrected 3D')
+    _axes_3d["corrected"].axis('off')
+    _fig_3d.tight_layout()
 
-    plot_3d = mo.as_html(fig_3d)
+    plot_3d = mo.as_html(_fig_3d)
     return (plot_3d,)
 
 
@@ -254,28 +264,35 @@ def _(apply_basic_shading, cells3d_vol, fit_basic_shading, mo, np, plt, run_3d):
 
     mid_z_tile = tile_shape[0] // 2
 
-    fig_tiles, axes_tiles = plt.subplots(1, 5, figsize=(25, 5))
-    axes_tiles[0].imshow(tiles[0][mid_z_tile], cmap='gray')
-    axes_tiles[0].set_title('Original Tile 0 (mid z)')
-    axes_tiles[0].axis('off')
+    _fig_tiles_img, _axes_tiles_img = plt.subplot_mosaic(
+        [["original", "degraded", "corrected"]], figsize=(12, 4)
+    )
+    _axes_tiles_img["original"].imshow(tiles[0][mid_z_tile], cmap='gray')
+    _axes_tiles_img["original"].set_title('Original Tile 0 (mid z)')
+    _axes_tiles_img["original"].axis('off')
 
-    axes_tiles[1].imshow(degraded_tiles[0][mid_z_tile], cmap='gray')
-    axes_tiles[1].set_title('Degraded Tile 0')
-    axes_tiles[1].axis('off')
+    _axes_tiles_img["degraded"].imshow(degraded_tiles[0][mid_z_tile], cmap='gray')
+    _axes_tiles_img["degraded"].set_title('Degraded Tile 0')
+    _axes_tiles_img["degraded"].axis('off')
 
-    axes_tiles[2].imshow(res_tiles['flatfield'][mid_z_tile], cmap='gray')
-    axes_tiles[2].set_title('Estimated Shared Flatfield 3D')
-    axes_tiles[2].axis('off')
+    _axes_tiles_img["corrected"].imshow(corrected_tile0[mid_z_tile], cmap='gray')
+    _axes_tiles_img["corrected"].set_title('Corrected Tile 0')
+    _axes_tiles_img["corrected"].axis('off')
+    _fig_tiles_img.tight_layout()
 
-    axes_tiles[3].imshow(res_tiles['darkfield'][mid_z_tile], cmap='gray')
-    axes_tiles[3].set_title('Estimated Shared Darkfield 3D')
-    axes_tiles[3].axis('off')
+    _fig_tiles_fields, _axes_tiles_fields = plt.subplot_mosaic(
+        [["flatfield", "darkfield"]], figsize=(8, 4)
+    )
+    _axes_tiles_fields["flatfield"].imshow(res_tiles['flatfield'][mid_z_tile], cmap='gray')
+    _axes_tiles_fields["flatfield"].set_title('Estimated Shared Flatfield 3D')
+    _axes_tiles_fields["flatfield"].axis('off')
 
-    axes_tiles[4].imshow(corrected_tile0[mid_z_tile], cmap='gray')
-    axes_tiles[4].set_title('Corrected Tile 0')
-    axes_tiles[4].axis('off')
+    _axes_tiles_fields["darkfield"].imshow(res_tiles['darkfield'][mid_z_tile], cmap='gray')
+    _axes_tiles_fields["darkfield"].set_title('Estimated Shared Darkfield 3D')
+    _axes_tiles_fields["darkfield"].axis('off')
+    _fig_tiles_fields.tight_layout()
 
-    plot_tiles = mo.as_html(fig_tiles)
+    plot_tiles = mo.vstack([mo.as_html(_fig_tiles_img), mo.as_html(_fig_tiles_fields)])
     return (plot_tiles,)
 
 
@@ -376,18 +393,21 @@ def _(mo, mosaic, mosaic_raw, mosaic_stage, plt, true_px, tiled_volume):
     def _mip(da):
         return da.isel(S=0, T=0, C=0).max(dim='Z').values
 
-    _panels = [
-        (_truth, 'Ground truth (max over Z)'),
-        (_mip(mosaic_raw), 'Registered, no shading correction'),
-        (_mip(mosaic_stage), 'Stage positions only (corrected tiles)'),
-        (_mip(mosaic), 'Registered (corrected tiles)'),
-    ]
-    fig_stitch, axes_stitch = plt.subplots(1, 4, figsize=(24, 6))
-    for _ax, (_img, _title) in zip(axes_stitch, _panels):
-        _ax.imshow(_img, cmap='gray')
-        _ax.set_title(_title)
-        _ax.axis('off')
-    plot_stitch = mo.as_html(fig_stitch)
+    _panels = {
+        "truth": (_truth, 'Ground truth (max over Z)'),
+        "raw": (_mip(mosaic_raw), 'Registered, no shading correction'),
+        "stage": (_mip(mosaic_stage), 'Stage positions only (corrected tiles)'),
+        "registered": (_mip(mosaic), 'Registered (corrected tiles)'),
+    }
+    _fig_stitch, _axes_stitch = plt.subplot_mosaic(
+        [["truth", "raw"], ["stage", "registered"]], figsize=(8, 8)
+    )
+    for _key, (_img, _title) in _panels.items():
+        _axes_stitch[_key].imshow(_img, cmap='gray')
+        _axes_stitch[_key].set_title(_title)
+        _axes_stitch[_key].axis('off')
+    _fig_stitch.tight_layout()
+    plot_stitch = mo.as_html(_fig_stitch)
     return (plot_stitch,)
 
 

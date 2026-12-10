@@ -3422,3 +3422,34 @@ def test_archetype_plots_return_figures_and_do_not_print(capsys):
     fig = plot_archetype_assignments(a, res, show=False)
     assert isinstance(fig, plt.Figure) and len([ax for ax in fig.axes if ax.get_title()]) >= 2
     assert capsys.readouterr().out == ""
+
+
+def test_single_cell_computed_figsizes_capped_at_12_inches():
+    """Verify computed figure heights in plot_clustering_tree and barplot_cluster_uncertainty stay <= 12 in.
+
+    Strategy: pass 10 clustering resolutions to plot_clustering_tree (uncapped would be 17 in)
+    and 60 clusters with top_k=60 to barplot_cluster_uncertainty (uncapped would be 18 in).
+    Expected outcome: both returned figures have width <= 12 in and height <= 12 in.
+    """
+    adata = AnnData(X=np.zeros((20, 3)))
+    keys = [f"leiden_{i}" for i in range(10)]
+    for k in keys:
+        adata.obs[k] = pd.Categorical(np.repeat(["0", "1"], 10))
+    fig_tree = plot_clustering_tree(adata, keys)
+    try:
+        w, h = fig_tree.get_size_inches()
+        assert w <= 12.0 and h <= 12.0
+    finally:
+        plt.close(fig_tree)
+
+    df = pd.DataFrame(
+        {"uncertainty": np.linspace(0.0, 1.0, 60)},
+        index=[f"c{i}" for i in range(60)],
+    )
+    fig_bar, _ = barplot_cluster_uncertainty(df, top_k=60)
+    try:
+        w, h = fig_bar.get_size_inches()
+        assert w <= 12.0 and h <= 12.0
+    finally:
+        plt.close(fig_bar)
+

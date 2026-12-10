@@ -818,7 +818,7 @@ def plot_clustering_tree(
     # 3. Plotting
     # -----------
     fig, ax = plt.subplots(
-        figsize=(12, len(cluster_keys) * 1.5 + 2)
+        figsize=(12, min(12, len(cluster_keys) * 1.5 + 2))
     )  # Adjust figsize for better readability
 
     # -- Define Colors per Node based on adata.uns --
@@ -2253,7 +2253,7 @@ def _figure_of(axes):
     if axes is None:
         return None
     if isinstance(axes, (list, tuple)):
-        axes = axes[0] if len(axes) else None
+        axes = next(iter(axes), None)
     return getattr(axes, "figure", None)
 
 
@@ -4465,7 +4465,7 @@ def barplot_cluster_uncertainty(
     Bar plot of cluster uncertainty.
     """
     df = cluster_df.sort_values("uncertainty").head(top_k)
-    fig, ax = plt.subplots(figsize=(7, 3 + 0.25 * len(df)))
+    fig, ax = plt.subplots(figsize=(7, min(12, 3 + 0.25 * len(df))))
     ax.barh(df.index.astype(str), df["uncertainty"], color="#4444aa")
     ax.invert_yaxis()
     ax.set_xlabel("Uncertainty (lower is better)")
