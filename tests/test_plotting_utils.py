@@ -1697,16 +1697,17 @@ def test_describe_image_dataarray_info_panel_wrapping_and_return_image_only():
     da = set_channel_info(da, {"DAPI": {"role": "dna"}, "WGA": {"role": "membrane"}, "TOMM20": {"role": "mito"}})
 
     # return_image_only extracts the 2D middle slice directly as an ndarray
+    # (C of 3 -> 1; Z of 4 -> 1, the lower middle)
     slice_only = describe_image(da, return_image_only=True)
     assert isinstance(slice_only, np.ndarray) and slice_only.shape == (32, 40)
-    np.testing.assert_allclose(slice_only, arr[1, 2])
+    np.testing.assert_allclose(slice_only, arr[1, 1])
 
     res = describe_image(da)
     try:
         info = res["info"]
         assert "pixel size: Z=2 Y=0.108 X=0.108 µm" in info
         assert "C[2] TOMM20  role=mito" in info
-        assert "shown: S=0, T=0, C=WGA, Z=2" in info
+        assert "shown: S=0, T=0, C=WGA, Z=1" in info
 
         fig = res["fig"]
         fig.canvas.draw()
@@ -1926,7 +1927,7 @@ def test_describe_image_dataarray_picks_y_x_by_name():
     assert "shown: C=1" in res["info"]
     # dims ending in Y, X (STCZYX) are unchanged
     da2 = xr.DataArray(np.arange(2 * 4 * 5).reshape(2, 4, 5), dims=("Z", "Y", "X"))
-    np.testing.assert_array_equal(describe_image(da2, return_image_only=True), da2.values[1])
+    np.testing.assert_array_equal(describe_image(da2, return_image_only=True), da2.values[0])
 
 
 def _hist_counts(monkeypatch, *args, **kwargs):
@@ -2059,7 +2060,7 @@ def test_describe_image_indexes_lazy_volumes_before_loading():
 
     Strategy: pass an array stand-in of shape (2**24, 2**24, 3, 4) whose __array__ fails
     the test, with return_image_only=True and for the full figure.
-    Expected: only the middle plane (2**23, 2**23, :, :) is requested, the slice is
+    Expected: only the middle plane (2**23 - 1, 2**23 - 1, :, :) is requested, the slice is
     returned as an ndarray, and the info lists the full shape and dtype without loading or
     allocating the volume.
     """
@@ -2067,13 +2068,75 @@ def test_describe_image_indexes_lazy_volumes_before_loading():
     plane = describe_image(vol, return_image_only=True)
     assert isinstance(plane, np.ndarray)
     np.testing.assert_array_equal(plane, np.arange(12).reshape(3, 4))
-    assert vol.requested == [(2**23, 2**23, slice(None), slice(None))]
+    assert vol.requested == [(2**23 - 1, 2**23 - 1, slice(None), slice(None))]
 
     res = describe_image(vol)
     try:
         assert f"shape: {vol.shape}" in res["info"] and "dtype: uint16" in res["info"]
-        assert "shown: middle slice (8388608, 8388608)" in res["info"]
+        assert "shown: middle slice (8388607, 8388607)" in res["info"]
         np.testing.assert_array_equal(res["axes"]["Image"].images[0].get_array(), plane)
+    finally:
+        plt.close(res["fig"])
+
+
+def test_describe_image_even_length_axes_show_the_lower_middle_slice():
+    """Verify an extra axis of even length shows slice (n - 1) // 2, the lower middle.
+
+    Strategy: ndarrays with 1, 2, 3 and 6 leading slices, each slice filled with its own
+    index; an RGB stack with 2 leading frames; a 2-channel DataArray.
+    Expected: slices 0, 0, 1, 2 (2 channels show channel 0, not 1; 6 show 2, not 3;
+    odd lengths unchanged), the info names slice (0,), the RGB stack shows frame 0, and
+    the DataArray shows its first channel by name.
+    """
+    for n, expected in [(1, 0), (2, 0), (3, 1), (6, 2)]:
+        img = np.broadcast_to(np.arange(n, dtype=np.uint16)[:, None, None], (n, 4, 5)).copy()
+        assert np.all(describe_image(img, return_image_only=True) == expected), n
+    res = describe_image(np.zeros((2, 4, 5)))
+    try:
+        assert "shown: middle slice (0,) of the leading dims" in res["info"]
+    finally:
+        plt.close(res["fig"])
+
+    rgb = np.zeros((2, 4, 5, 3), dtype=np.uint8)
+    rgb[1] = 255
+    np.testing.assert_array_equal(describe_image(rgb, return_image_only=True), rgb[0])
+
+    xr = pytest.importorskip("xarray")
+    da = xr.DataArray(np.arange(2.0)[:, None, None] * np.ones((2, 4, 5)), dims=("C", "Y", "X"),
+                      coords={"C": ["DAPI", "GFP"]})
+    assert np.all(describe_image(da, return_image_only=True) == 0)
+    res = describe_image(da)
+    try:
+        assert "shown: C=DAPI" in res["info"]
+    finally:
+        plt.close(res["fig"])
+
+
+def test_describe_image_info_table_is_bold_only_in_monospace():
+    """Verify the info table requests bold only for monospace text.
+
+    Only Inter Regular is bundled: under set_plotting_style, bold sans-serif text resolves
+    to Inter Regular (Matplotlib matches the family before the weight) and logs
+    'findfont: Failed to find font weight bold for Inter'. DejaVu Sans Mono Bold ships
+    with Matplotlib, so the shown channel's monospace row may stay bold.
+    Strategy: a 3-channel DataArray with channel metadata (key/value rows, channel
+    header, shown channel row).
+    Expected: every bold text in the Info axes is monospace, and the shown channel's
+    row is still bold.
+    """
+    pytest.importorskip("xarray")
+    from eigenp_utils.image_io import array_to_stczyx_xarray, set_channel_info
+
+    arr = np.random.default_rng(3).random((3, 16, 20)).astype(np.float32)
+    da = array_to_stczyx_xarray(arr, input_axes="CYX", channel_names=["DAPI", "WGA", "TOMM20"])
+    da = set_channel_info(da, {"DAPI": {"color": "blue"}, "WGA": {"color": "green"}, "TOMM20": {"color": "red"}})
+    res = describe_image(da)
+    try:
+        texts = res["axes"]["Info"].texts
+        bold = [t for t in texts if t.get_fontweight() in ("bold", 700)]
+        assert bold and all(t.get_fontfamily() == ["monospace"] for t in bold)
+        assert "WGA" in {t.get_text() for t in bold}
+        assert any(t.get_text() == "dtype" and t.get_fontweight() == "normal" for t in texts)
     finally:
         plt.close(res["fig"])
 

@@ -63,11 +63,17 @@ def set_plotting_style(editable_text=True):
     The style changes global rcParams, so every later figure in the session
     uses it; the returned handle undoes that.
 
-    Text uses the bundled Inter font with DejaVu Sans as fallback (for glyphs
-    and weights Inter-Regular lacks, e.g. bold), and math text uses
+    Text uses the bundled Inter font with DejaVu Sans as fallback for glyphs
+    Inter lacks, and math text uses
     DejaVu Sans (``mathtext.fontset='dejavusans'``), so labels like
     ``'Distance ($\\mu$m)'`` stay sans-serif and editable SVGs reference no
     Computer Modern fonts.
+
+    Only Inter Regular is bundled. The fallback is per glyph, not per weight:
+    Matplotlib matches the family before the weight, so ``fontweight='bold'``
+    text is drawn in Inter Regular (not DejaVu Sans Bold) and Matplotlib logs
+    ``findfont: Failed to find font weight bold for Inter`` (unless a full
+    Inter family is installed on the system).
 
     Parameters
     ----------
@@ -429,7 +435,10 @@ def _draw_info_table(ax, rows, channels, width_pt, fontsize, shown_channel=None,
 
     fs = fontsize
     cw = 0.61 * fs  # monospace advance (DejaVu Sans Mono: 0.602 em), small safety margin
-    kw = 0.66 * fs  # conservative average advance of bold proportional text
+    # conservative average advance of proportional text. Keys are not bold: only Inter
+    # Regular is bundled, so bold sans-serif would fall back to it with a findfont warning
+    # (the monospace bold of the shown channel is DejaVu Sans Mono Bold, shipped with Matplotlib)
+    kw = 0.66 * fs
     pad = 0.5 * fs
     ink, muted, rule, zebra, highlight = "#2B2B2B", "#6B6B6B", "#C8C8C8", "#F3F3F3", "#E1ECFA"
 
@@ -450,7 +459,7 @@ def _draw_info_table(ax, rows, channels, width_pt, fontsize, shown_channel=None,
         h = row_height(len(lines), fs)
         if i % 2 == 0:
             ax.add_patch(Rectangle((0, y), width_pt, h, fc=zebra, ec="none"))
-        text(pad, y, key, fs, color=muted, fontweight="bold")
+        text(pad, y, key, fs, color=muted)
         text(key_w, y, "\n".join(lines), fs, color=ink, family="monospace")
         y += h
 
@@ -477,7 +486,7 @@ def _draw_info_table(ax, rows, channels, width_pt, fontsize, shown_channel=None,
 
         h = row_height(1, cfs)
         for x, name in zip(xs, columns):
-            text(x + cpad, y, name, cfs, color=muted, fontweight="bold")
+            text(x + cpad, y, name, cfs, color=muted)
         y += h
         ax.plot([0, min(width_pt, sum(col_w))], [y, y], color=rule, lw=0.8, solid_capstyle="butt", clip_on=True)
         for i, row in enumerate(cells):
@@ -560,6 +569,12 @@ def _yx_dims(dims):
     return dims[-2], dims[-1]
 
 
+def _middle_index(n):
+    """Index of the middle of ``n`` slices, the lower one when ``n`` is even:
+    ``(n - 1) // 2`` (0 of 2 channels, 2 of 6, 1 of 3)."""
+    return (int(n) - 1) // 2
+
+
 def _rgb_plane(image, shape, strict=False):
     """``(plane, leading_index)`` when ``image`` holds RGB(A) in a trailing axis of 3 or 4, else None.
 
@@ -575,7 +590,7 @@ def _rgb_plane(image, shape, strict=False):
             raise ValueError("rgb=True needs a trailing axis of length 3 or 4 holding uint8 "
                              f"or floats in [0, 1]; got shape {shape}, dtype {dtype}")
         return None
-    lead = tuple(s // 2 for s in shape[:-3])
+    lead = tuple(_middle_index(s) for s in shape[:-3])
     plane = np.asarray(image[lead + (slice(None),) * 3] if lead else image)
     if dtype.kind == "f":
         finite = plane[np.isfinite(plane)]
@@ -616,7 +631,9 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     full-width info table.
 
     For inputs with more than two dimensions the middle slice of every extra
-    dimension is shown; it is indexed before conversion to NumPy, so a lazy
+    dimension is shown, the lower of the two middles for an even length
+    (``(n - 1) // 2``: index 0 of 2 channels, 2 of 6, 1 of 3); it is indexed
+    before conversion to NumPy, so a lazy
     (dask, zarr, memmap) volume loads only that plane. A DataArray shows its
     dims named Y and X (case-insensitive; else its last two dims). An array
     whose trailing axis of length 3 or 4 holds uint8 or floats in [0, 1] is
@@ -682,6 +699,11 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     RGB(A) arrays are shown as colour (``rgb='auto'``; they were sliced into a
     strip 3 pixels wide). DataArrays pick Y/X by name.
     Changed (R5-09, 2026-11): integer histograms use level-aligned bins.
+    Changed (2026-12): an extra dimension of even length shows its lower middle
+    slice, ``(n - 1) // 2`` (was ``n // 2``: channel 1 of 2, 3 of 6); odd
+    lengths are unchanged. Info-table keys and channel headers are no longer
+    bold (bold Inter is not bundled: it rendered as Inter Regular with a
+    findfont warning).
     """
     ### SET DEFAULT KWARGS
     imshow_kwargs.setdefault('origin', 'upper')
@@ -697,7 +719,7 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
         da = image
         ydim, xdim = _yx_dims(da.dims)
         extra = [d for d in da.dims if d not in (ydim, xdim)]
-        sel = {d: da.sizes[d] // 2 for d in extra}
+        sel = {d: _middle_index(da.sizes[d]) for d in extra}
         if sel:
             parts = []
             for d, i in sel.items():
@@ -720,7 +742,7 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
                 shown = ("RGBA" if im_shape[-1] == 4 else "RGB") + (
                     f", middle slice {lead} of the leading dims" if lead else "")
         if not is_rgb and len(im_shape) > 2:
-            middle_indices = [s // 2 for s in im_shape[:-2]]
+            middle_indices = [_middle_index(s) for s in im_shape[:-2]]
             shown = "middle slice " + str(tuple(middle_indices)) + " of the leading dims"
             # index before converting: a lazy (dask/zarr/memmap) volume loads one plane only
             image = image[tuple(middle_indices + [slice(None), slice(None)])]
