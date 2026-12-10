@@ -5,6 +5,7 @@ import warnings
 
 import numpy as np
 import pytest
+import traitlets
 
 pytest.importorskip("anywidget")
 
@@ -181,6 +182,34 @@ def test_labels_from_js_is_race_safe_across_z_and_ignores_oob_z():
     assert "ignored" in w.status
     np.testing.assert_array_equal(w.labels[0], edit)
     assert w.labels[1:].max() == 0
+
+
+def test_hidden_classes_keep_ids_and_move_the_active_class():
+    """``hidden_classes`` hides names from the menu but never renumbers classes.
+
+    Strategy: a semantic annotator with class 1 hidden; then hide the active class;
+    then pass invalid lists.
+    Expected outcome: the first shown class (2) starts active; ``class_names`` is
+    unchanged (stored ids keep their meaning); hiding the active class moves the
+    active id to the first shown class; unknown names, instance mode, hiding every
+    class and starting on a hidden class raise.
+    """
+    img = np.random.default_rng(4).random((6, 7))
+    w = LabelAnnotator(img, mode="semantic", classes=["mito", "perox", "cytosol"], hidden_classes=["mito"])
+    assert w.class_names == ["mito", "perox", "cytosol"] and w.hidden_classes == ["mito"]
+    assert w.active_label == 2
+    w.hidden_classes = ["perox", "mito"]
+    assert w.hidden_classes == ["mito", "perox"] and w.active_label == 3
+    w.hidden_classes = []
+    assert w.active_label == 3
+    with pytest.raises(traitlets.TraitError):
+        w.hidden_classes = ["nucleus"]
+    with pytest.raises(ValueError, match="every class"):
+        LabelAnnotator(img, mode="semantic", classes=["mito"], hidden_classes=["mito"])
+    with pytest.raises(ValueError, match="semantic"):
+        LabelAnnotator(img, hidden_classes=["mito"])
+    with pytest.raises(ValueError, match="hidden class"):
+        LabelAnnotator(img, mode="semantic", classes=["mito", "perox"], hidden_classes=["mito"], active_label=1)
 
 
 def test_semantic_mode_does_not_auto_increment():

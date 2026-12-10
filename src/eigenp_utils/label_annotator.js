@@ -1480,7 +1480,9 @@ function render({ model, el: root }) {
     if (k === "0") { fit(); return true; }
     if (/^[1-9]$/.test(k) && model.get("mode") === "semantic") {
       const id = parseInt(k);
-      if (id <= (model.get("class_names") || []).length) { model.set("active_label", id); model.save_changes(); }
+      const cn = model.get("class_names") || [];
+      if (id <= cn.length && (model.get("hidden_classes") || []).includes(cn[id - 1])) setStatus(`class ${id} (${cn[id - 1]}) is hidden`);
+      else if (id <= cn.length) { model.set("active_label", id); model.save_changes(); }
       return true;
     }
     if (k === "PageUp" || k === "PageDown") { if (!state.painting) stepStack(k === "PageDown" ? 1 : -1); return true; }
@@ -1509,12 +1511,18 @@ function render({ model, el: root }) {
     countsBar.textContent = model.get("counts_text") || "";
     classSelect.style.display = sem ? "" : "none";
     const names = model.get("class_names") || [];
-    if (classSelect.options.length !== names.length + 1) {
+    const a = model.get("active_label") ?? 1;
+    // hidden classes (hidden_classes) are left out of the menu, ids unchanged; a hidden class
+    // that is active (the picker tool picked one) stays listed while it is active
+    const hidden = new Set(model.get("hidden_classes") || []);
+    const shown = names.map((n, i) => [n, i + 1]).filter(([n, id]) => !hidden.has(n) || id === a);
+    const selKey = JSON.stringify(shown);
+    if (classSelect.dataset.key !== selKey) {
+      classSelect.dataset.key = selKey;
       classSelect.innerHTML = "";
       classSelect.appendChild(el("option", { value: "0", text: "0: unlabelled" }));
-      names.forEach((n, i) => classSelect.appendChild(el("option", { value: String(i + 1), text: `${i + 1}: ${n}` })));
+      shown.forEach(([n, id]) => classSelect.appendChild(el("option", { value: String(id), text: `${id}: ${n}` + (hidden.has(n) ? " (hidden)" : "") })));
     }
-    const a = model.get("active_label") ?? 1;
     labelInput.value = String(a);
     classSelect.value = String(a);
     radius.value = String(model.get("brush_radius") ?? 2);
@@ -1621,7 +1629,7 @@ function render({ model, el: root }) {
       syncLoading();
     }],
     ["change:labels_from_js", onForeignLabels],
-    ["change:tool change:active_label change:brush_radius change:auto_fill change:auto_increment change:overwrite change:z change:stack change:stack_names change:shape_zyx change:class_names change:status change:active_label_extent change:counts_text", () => { syncControls(); drawCursor(); }],
+    ["change:tool change:active_label change:brush_radius change:auto_fill change:auto_increment change:overwrite change:z change:stack change:stack_names change:shape_zyx change:class_names change:hidden_classes change:status change:active_label_extent change:counts_text", () => { syncControls(); drawCursor(); }],
     ["change:channel_names", buildChannels],
     ["change:sample_regions change:sample_names", () => { panels.forEach(compose); syncControls(); }],
   ];

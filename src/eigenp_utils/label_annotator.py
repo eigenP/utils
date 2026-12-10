@@ -128,6 +128,24 @@ _STORE = np.uint16
 _DEFAULT_CHANNEL_COLORS = PALETTE
 
 
+def _check_hidden_classes(hidden, classes: list[str], mode: str) -> list[str]:
+    """Validated ``hidden_classes``: names of ``classes`` (semantic mode), no duplicates, at least
+    one class left shown. Returns the names in class order."""
+    if isinstance(hidden, (str, bytes)):
+        raise ValueError(f"hidden_classes must be a list of class names, got {hidden!r}")
+    hidden = [str(h) for h in hidden]
+    if not hidden:
+        return []
+    if mode != "semantic":
+        raise ValueError("hidden_classes is for semantic mode (classes)")
+    unknown = [h for h in hidden if h not in classes]
+    if unknown:
+        raise ValueError(f"hidden_classes {unknown} are not classes {classes}")
+    if set(classes) <= set(hidden):
+        raise ValueError("hidden_classes would hide every class")
+    return [c for c in classes if c in set(hidden)]
+
+
 def _class_palette(n: int) -> list[str]:
     """Distinct colours for semantic classes (golden-ratio hue steps)."""
     out = []
@@ -894,6 +912,13 @@ class LabelAnnotator(anywidget.AnyWidget):
         scribbles); 0 means unlabelled.
     classes : list of str, optional
         Class names for semantic mode.
+    hidden_classes : list of str, optional, keyword only
+        Semantic mode: classes left out of the class menu and the number keys
+        (e.g. classes not annotated yet). Ids are unchanged, so stored labels
+        keep their meaning, and existing pixels of a hidden class are still
+        drawn and counted; the picker tool can still pick one. A trait: set it
+        later to change what the menu offers (a hidden active class moves to
+        the first shown one).
     channel_names, channel_colors : list of str, optional
         Colours may be any matplotlib colour (name, hex, RGB tuple) or
         colormap name or registered Colormap (a colormap such as ``"gray"``
@@ -1239,6 +1264,8 @@ class LabelAnnotator(anywidget.AnyWidget):
     mode = traitlets.Unicode("instance").tag(sync=True)
     class_names = traitlets.List(traitlets.Unicode()).tag(sync=True)
     class_colors = traitlets.List(traitlets.Unicode()).tag(sync=True)
+    # semantic mode: class names left out of the class menu and the number keys (ids unchanged)
+    hidden_classes = traitlets.List(traitlets.Unicode()).tag(sync=True)
     # instance colours: labels_cmap palette, id k -> palette[(k - 1) % len]
     instance_palette = traitlets.List(traitlets.Unicode()).tag(sync=True)
     active_label = traitlets.Int(1).tag(sync=True)
@@ -1353,7 +1380,7 @@ class LabelAnnotator(anywidget.AnyWidget):
                 raise TypeError(f"LabelAnnotator got an unexpected keyword argument {k!r}")
         managed = {k: kwargs.pop(k) for k in
                    ("active_label", "class_colors", "stack", "channel_visible", "auto_increment", "instance_palette",
-                    "solo_channel", "ortho_position")
+                    "solo_channel", "ortho_position", "hidden_classes")
                    if k in kwargs}
 
         given_ps = pixel_sizes
@@ -1508,6 +1535,9 @@ class LabelAnnotator(anywidget.AnyWidget):
         active = managed.pop("active_label", None)
         if active is not None and mode == "semantic" and not 0 <= int(active) <= len(classes):
             raise ValueError(f"active_label={active} out of range [0, {len(classes)}] (semantic classes)")
+        hidden = _check_hidden_classes(managed.pop("hidden_classes", None) or [], classes, mode)
+        if active is not None and mode == "semantic" and 0 < int(active) and classes[int(active) - 1] in hidden:
+            raise ValueError(f"active_label={active} is a hidden class ({classes[int(active) - 1]!r})")
 
         # cached (nonzero ids, pixel counts) per slice: extent / counts readouts, next id
         # (serial, flat idx, old values, value written, what) per track op
@@ -1572,6 +1602,7 @@ class LabelAnnotator(anywidget.AnyWidget):
             self.gamma = gamma
             self.mode = mode
             self.class_names = classes
+            self.hidden_classes = hidden
             self.class_colors = class_colors if class_colors is not None else _class_palette(len(classes))
             self.instance_palette = palette if palette is not None else [_rgb_hex(c) for c in LABELS_CMAP_COLORS]
             self.auto_fill = (mode == "instance") if auto_fill is None else bool(auto_fill)
@@ -1580,7 +1611,7 @@ class LabelAnnotator(anywidget.AnyWidget):
             self.show_adjacent = bool(show_adjacent)
             self.background = background
             self.ortho = ortho
-            self.active_label = self._next_label() if mode == "instance" else 1
+            self.active_label = self._next_label() if mode == "instance" else self._first_shown_class()
             self.z = st["z"]
             self._update_sample_name()
             self._ready = True
@@ -2351,6 +2382,26 @@ class LabelAnnotator(anywidget.AnyWidget):
         if v == BACKGROUND_ID and self.background:
             raise traitlets.TraitError(f"id {BACKGROUND_ID} is reserved for annotated background; use the background tool")
         return v
+
+    @traitlets.validate("hidden_classes")
+    def _valid_hidden_classes(self, proposal):
+        try:
+            return _check_hidden_classes(proposal["value"], list(self.class_names), self.mode)
+        except ValueError as e:
+            raise traitlets.TraitError(str(e)) from None
+
+    @traitlets.observe("hidden_classes")
+    def _on_hidden_classes(self, change):
+        # the active class was just hidden: move to the first shown class (a class the picker
+        # tool picks later may still be hidden; it stays active until another is chosen)
+        a = int(self.active_label)
+        if self.mode == "semantic" and 0 < a <= len(self.class_names) and self.class_names[a - 1] in change["new"]:
+            self.active_label = self._first_shown_class()
+
+    def _first_shown_class(self) -> int:
+        """Id of the first class not in ``hidden_classes`` (semantic mode)."""
+        hidden = set(self.hidden_classes)
+        return next(i for i, n in enumerate(self.class_names, 1) if n not in hidden)
 
     @traitlets.observe("active_label")
     def _on_active_label(self, change):
