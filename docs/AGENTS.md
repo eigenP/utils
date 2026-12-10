@@ -54,6 +54,8 @@ Each persona file starts with a charter (mission, scope, operating procedure, de
 - Widgets render with `matplotlib.figure.Figure` (not `plt.figure`/`plt.subplots`), so they never register figures with pyplot.
 - Functions that draw take `fig`/`ax` explicitly and return the figure (and axes) they drew on. Lay out only figures the function created itself (e.g. `layout='tight'` at creation), never one passed in by the caller.
 - Save with `savefig_svg(path, fig=fig)`; omitting `fig` is deprecated (FutureWarning) until 0.1.0. The static ortho viewers default to `use_plt=False` and return a plain `Figure` that pyplot does not track.
+- Multi-panel figures name their axes: `fig.subplot_mosaic([["image", "histogram"]])` (on a `Figure`; `plt.subplot_mosaic` in notebooks) or a dict, then `axes["image"]`, never `axes[0]` / `axes[1, 2]`; a grid of like panels is keyed by the looped value (`axes[channel]`). Axes placed with `fig.add_axes` are attached as named attributes (`fig.axXY`), as the ortho viewers do.
+- Figures stay within 12 in on either side (~4 in for the smaller side); a bigger view is split into several figures (in marimo `mo.vstack`, or `mo.carousel` as a slideshow), never enlarged.
 
 ## Output, warnings and deprecations
 - Library code never calls `print` and never logs on the root logger: information goes to a module logger (`logging.getLogger(__name__)`), anything the user can act on is a `warnings.warn(..., UserWarning)`. `tests/test_package_metadata.py` enforces this for `src/` (`task_calendar_scheduler.py` is exempt). A function that stops printing gets a `Changed (D07, ...)` docstring note.
