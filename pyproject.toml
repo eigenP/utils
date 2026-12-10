@@ -47,7 +47,6 @@ single-cell = [
     "scanpy", "anndata",
     "esda",
     "libpysal",
-    "triku",
     "leidenalg",
     "adjustText",
     # scanpy's default seurat_v3 HVG flavor (preprocess_subset, kknn_ingest)
