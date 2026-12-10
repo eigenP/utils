@@ -345,15 +345,18 @@ def _(fig_panels, log_ticks, mo, np, pal, plt, wasserstein_distance):
 
         A = gene(0.35)
         rows = [("gene B", gene(0.55)), ("shuffled A", rng.permutation(A))]
-        fig, axes = plt.subplots(2, 3, figsize=(12, 6.6))
+        cols = ["pearson", "hist", "pseudotime"]
+        fig, axes = plt.subplot_mosaic(
+            [[f"{name}:{col}" for col in cols] for name, _ in rows], figsize=(12, 6.6)
+        )
         bins = np.linspace(0, max(A.max(), rows[0][1].max()) + 0.1, 30)
-        for row, (name, Y) in enumerate(rows):
-            ax = axes[row, 0]
+        for name, Y in rows:
+            ax = axes[f"{name}:pearson"]
             ax.scatter(A, Y, s=6, color=pal["dark"], alpha=0.45, lw=0)
             ax.set(xlabel="gene A expression [a.u.]", ylabel=f"{name} expression [a.u.]")
             ax.set_title(f"Pearson r = {np.corrcoef(A, Y)[0, 1]:+.2f}", fontsize=11)
 
-            ax = axes[row, 1]
+            ax = axes[f"{name}:hist"]
             ax.hist(A, bins=bins, histtype="step", color=pal["a"], lw=2, label="gene A")
             ax.hist(Y, bins=bins, histtype="step", color=pal["b"], lw=2, ls="--", label=name)
             ax.set(xlabel="expression [a.u.]", ylabel="number of cells (log scale)", yscale="log")
@@ -361,7 +364,7 @@ def _(fig_panels, log_ticks, mo, np, pal, plt, wasserstein_distance):
             ax.set_title(f"$W_1$(values) = {wasserstein_distance(A, Y):.2f}", fontsize=11)
             ax.legend(loc="upper right")
 
-            ax = axes[row, 2]
+            ax = axes[f"{name}:pseudotime"]
             ax.scatter(t, A, s=5, color=pal["a"], alpha=0.5, lw=0, label="gene A")
             ax.scatter(t, Y, s=5, color=pal["b"], alpha=0.5, lw=0, label=name)
             ax.set(xlabel="pseudotime, cell order [0–1]", ylabel="expression [a.u.]")
@@ -369,8 +372,9 @@ def _(fig_panels, log_ticks, mo, np, pal, plt, wasserstein_distance):
             ax.legend(loc="upper right", markerscale=2.5)
         fig.tight_layout()
         fig.subplots_adjust(top=0.88)
-        for col, question in enumerate(["same cells?", "same histogram?", "same place in cell space?"]):
-            box = axes[0, col].get_position()
+        top_row = rows[0][0]
+        for col, question in zip(cols, ["same cells?", "same histogram?", "same place in cell space?"]):
+            box = axes[f"{top_row}:{col}"].get_position()
             fig.text((box.x0 + box.x1) / 2, 0.965, question, ha="center", fontsize=14, fontweight="bold")
         return fig
 
@@ -469,19 +473,22 @@ def _(adata, fig_row, gene_a_dd, gene_b_dd, genes_eval, mo, np, pal, plt):
     _fig1 = _matrix_panel(np.arange(adata.n_obs), "X, cells as acquired")
     _fig2 = _matrix_panel(_order, "rows sorted by t")
 
-    _fig3, _axs = plt.subplots(1, 2, figsize=(3.2, 4.4), sharey=True, gridspec_kw={"wspace": 0.08})
+    _fig3, _axs = plt.subplot_mosaic(
+        [["a", "b"]], figsize=(3.2, 4.4), sharey=True, gridspec_kw={"wspace": 0.08}
+    )
     _ypos = np.arange(adata.n_obs)
     _k = max(adata.n_obs // 40, 5)
-    for _ax, _j, _c, _lab in ((_axs[0], _ia, pal["a"], "x = X[:, A]"), (_axs[1], _ib, pal["b"], "y = X[:, B]")):
+    for _key, _j, _c, _lab in (("a", _ia, pal["a"], "x = X[:, A]"), ("b", _ib, pal["b"], "y = X[:, B]")):
+        _ax = _axs[_key]
         _v = _Xs[_order, _j]
         _ax.scatter(_v, _ypos, s=1.5, color=_c, alpha=0.25, rasterized=True, lw=0)
         _ax.plot(np.convolve(_v, np.ones(_k) / _k, mode="same"), _ypos, color=_c, lw=2)
         _ax.set_title(_lab, color=_c, fontsize=11)
         _ax.set_xlabel("expression\n[log(1 + CP10k)]")
         _ax.tick_params(labelsize=9)
-    _axs[0].set_ylim(adata.n_obs - 0.5, -0.5)
-    _axs[0].set_yticks([])
-    _axs[0].set_ylabel("cells, sorted by t")
+    _axs["a"].set_ylim(adata.n_obs - 0.5, -0.5)
+    _axs["a"].set_yticks([])
+    _axs["a"].set_ylabel("cells, sorted by t")
     _fig3.suptitle("the two columns we compare", fontsize=12, y=1.02)
 
     mo.vstack([
@@ -582,14 +589,14 @@ def _(dropout_sl, noise_sl, np, relation_dd):
 @app.cell(hide_code=True)
 def _(fig_panels, mo, pair_metrics, pair_x, pair_y, pal, plt, rankdata):
     _m = pair_metrics(pair_x, pair_y)
-    _fig, _axes = plt.subplots(1, 2, figsize=(9.5, 3.9))
-    _axes[0].scatter(pair_x, pair_y, s=6, alpha=0.5, color=pal["dark"], lw=0)
-    _axes[0].set(xlabel="gene x expression [a.u.]", ylabel="gene y expression [a.u.]")
-    _axes[0].set_title(f"raw values: Pearson r = {_m['pearson r']:+.2f}", fontsize=11)
-    _axes[1].scatter(rankdata(pair_x), rankdata(pair_y), s=6, alpha=0.5, color=pal["dark"], lw=0)
-    _axes[1].set(xlabel="rank of x among cells", ylabel="rank of y among cells")
-    _axes[1].set_title(f"ranks: Spearman ρ = {_m['spearman ρ']:+.2f}", fontsize=11)
-    for _ax in _axes:
+    _fig, _axes = plt.subplot_mosaic([["raw", "ranks"]], figsize=(9.5, 3.9))
+    _axes["raw"].scatter(pair_x, pair_y, s=6, alpha=0.5, color=pal["dark"], lw=0)
+    _axes["raw"].set(xlabel="gene x expression [a.u.]", ylabel="gene y expression [a.u.]")
+    _axes["raw"].set_title(f"raw values: Pearson r = {_m['pearson r']:+.2f}", fontsize=11)
+    _axes["ranks"].scatter(rankdata(pair_x), rankdata(pair_y), s=6, alpha=0.5, color=pal["dark"], lw=0)
+    _axes["ranks"].set(xlabel="rank of x among cells", ylabel="rank of y among cells")
+    _axes["ranks"].set_title(f"ranks: Spearman ρ = {_m['spearman ρ']:+.2f}", fontsize=11)
+    for _ax in _axes.values():
         _ax.set_box_aspect(1)
     _fig.tight_layout()
     fig_panels(_fig)
@@ -688,23 +695,27 @@ def _(mo):
 def _(fig_panels, mo, np, pair_metrics, pair_x, pair_y, pal, plt, zscore_pop):
     _zx, _zy = zscore_pop(pair_x), zscore_pop(pair_y)
     _w1 = pair_metrics(pair_x, pair_y)["W1(z_x, z_y)"]
-    _fig, _axes = plt.subplots(1, 3, figsize=(12, 3.5), gridspec_kw={"width_ratios": [1.1, 1, 1]})
+    _fig, _axes = plt.subplot_mosaic(
+        [["quantiles", "observed", "sorted"]],
+        figsize=(12, 3.5),
+        gridspec_kw={"width_ratios": [1.1, 1, 1]},
+    )
     _u = (np.arange(_zx.size) + 0.5) / _zx.size
-    _axes[0].fill_between(_u, np.sort(_zx), np.sort(_zy), color=pal["faint"], lw=0)
-    _axes[0].plot(_u, np.sort(_zx), color=pal["a"], lw=2, label="gene x")
-    _axes[0].plot(_u, np.sort(_zy), color=pal["b"], lw=2, ls="--", label="gene y")
-    _axes[0].set(xlabel="quantile u, fraction of cells [0–1]", ylabel="z-score [SD] (top 1% clipped)")
-    _axes[0].set_ylim(np.quantile(np.r_[_zx, _zy], 0.001) - 0.2, np.quantile(np.r_[_zx, _zy], 0.99) + 0.5)
-    _axes[0].set_title(f"shaded area = $W_1$ = {_w1:.2f}", fontsize=11)
-    _axes[0].legend(loc="upper left")
+    _axes["quantiles"].fill_between(_u, np.sort(_zx), np.sort(_zy), color=pal["faint"], lw=0)
+    _axes["quantiles"].plot(_u, np.sort(_zx), color=pal["a"], lw=2, label="gene x")
+    _axes["quantiles"].plot(_u, np.sort(_zy), color=pal["b"], lw=2, ls="--", label="gene y")
+    _axes["quantiles"].set(xlabel="quantile u, fraction of cells [0–1]", ylabel="z-score [SD] (top 1% clipped)")
+    _axes["quantiles"].set_ylim(np.quantile(np.r_[_zx, _zy], 0.001) - 0.2, np.quantile(np.r_[_zx, _zy], 0.99) + 0.5)
+    _axes["quantiles"].set_title(f"shaded area = $W_1$ = {_w1:.2f}", fontsize=11)
+    _axes["quantiles"].legend(loc="upper left")
 
     _rng = np.random.default_rng(0)
     _idx = _rng.choice(_zx.size, 30, replace=False)
     _sx, _sy = _zx[_idx], _zy[_idx]
     _lo, _hi = np.quantile(np.r_[_zx, _zy], [0.005, 0.995])
     for _ax, _top, _bot, _title in [
-        (_axes[1], _sx, _sy, "observed pairing (cell i ↔ cell i)"),
-        (_axes[2], np.sort(_sx), np.sort(_sy), "sorted pairing (k-th ↔ k-th)"),
+        (_axes["observed"], _sx, _sy, "observed pairing (cell i ↔ cell i)"),
+        (_axes["sorted"], np.sort(_sx), np.sort(_sy), "sorted pairing (k-th ↔ k-th)"),
     ]:
         for _a, _b in zip(_top, _bot):
             _ax.plot([_a, _b], [1, 0], color=pal["mid"], lw=0.8, alpha=0.7)
@@ -831,18 +842,18 @@ def _(fig_panels, mo, np, pal, plt, shift_sl):
     _grid = np.linspace(0, 0.8, 81)
     _curves = np.array([_path_metrics(s)[3:] for s in _grid])
     _xs, _a, _b, _r, _w1 = _path_metrics(shift_sl.value)
-    _fig, _axes = plt.subplots(1, 2, figsize=(10.5, 3.5))
-    _axes[0].fill_between(_xs, _a, color=pal["a"], alpha=0.5, lw=0, label="gene A")
-    _axes[0].fill_between(_xs, _b, color=pal["b"], alpha=0.5, lw=0, label="gene B")
-    _axes[0].set(xlabel="pseudotime, cell order [0–1]", ylabel="expression [a.u.]", yticks=[])
-    _axes[0].set_title(f"s = {shift_sl.value:.2f}: Pearson {_r:+.2f}, $W_1$ = {_w1:.2f}", fontsize=11)
-    _axes[0].legend(loc="upper left")
-    _axes[1].plot(_grid, _curves[:, 1], color=pal["dark"], lw=2)
-    _axes[1].plot(_grid, 1 - _curves[:, 0], color=pal["mid"], lw=2, ls="--")
-    _axes[1].text(0.6, 0.72, "$W_1$", fontsize=11)
-    _axes[1].text(0.42, 1.27, "1 − Pearson (saturated)", fontsize=10)
-    _axes[1].axvline(shift_sl.value, color=pal["light"], ls=":")
-    _axes[1].set(xlabel="true separation s [pseudotime units]", ylabel="reported distance\n($W_1$ in pseudotime units; 1 − r unitless)", ylim=(0, 1.45))
+    _fig, _axes = plt.subplot_mosaic([["profiles", "distance"]], figsize=(10.5, 3.5))
+    _axes["profiles"].fill_between(_xs, _a, color=pal["a"], alpha=0.5, lw=0, label="gene A")
+    _axes["profiles"].fill_between(_xs, _b, color=pal["b"], alpha=0.5, lw=0, label="gene B")
+    _axes["profiles"].set(xlabel="pseudotime, cell order [0–1]", ylabel="expression [a.u.]", yticks=[])
+    _axes["profiles"].set_title(f"s = {shift_sl.value:.2f}: Pearson {_r:+.2f}, $W_1$ = {_w1:.2f}", fontsize=11)
+    _axes["profiles"].legend(loc="upper left")
+    _axes["distance"].plot(_grid, _curves[:, 1], color=pal["dark"], lw=2)
+    _axes["distance"].plot(_grid, 1 - _curves[:, 0], color=pal["mid"], lw=2, ls="--")
+    _axes["distance"].text(0.6, 0.72, "$W_1$", fontsize=11)
+    _axes["distance"].text(0.42, 1.27, "1 − Pearson (saturated)", fontsize=10)
+    _axes["distance"].axvline(shift_sl.value, color=pal["light"], ls=":")
+    _axes["distance"].set(xlabel="true separation s [pseudotime units]", ylabel="reported distance\n($W_1$ in pseudotime units; 1 − r unitless)", ylim=(0, 1.45))
     _fig.tight_layout()
     fig_panels(_fig)
     return
@@ -1079,34 +1090,38 @@ def _(
         w1_graph, J, er, ec = beckmann_w1(W, a - b)
         m = pair_metrics(X[:, 0], X[:, 1])
 
-        fig, axes = plt.subplots(1, 3, figsize=(13.5, 3.8), gridspec_kw={"width_ratios": [1, 1.1, 1.1]})
+        fig, axes = plt.subplot_mosaic(
+            [["matrix", "euclidean", "graph"]],
+            figsize=(12, 3.8),
+            gridspec_kw={"width_ratios": [1, 1.1, 1.1]},
+        )
         order = np.lexsort((P[:, 0], np.array([{"a": 0, "c": 1, "b": 2}[l] for l in lab])))
         # cells (observations) as rows, genes as columns, like X in the pipeline above
-        axes[0].imshow(X[order][:, :14], aspect="auto", cmap="Purples", interpolation="nearest")
-        axes[0].set_xticks(range(14), ["gene A", "gene B"] + [f"bg {i}" for i in range(1, 13)], fontsize=8, rotation=90)
-        axes[0].axvline(1.5, color=pal["dark"], lw=1)
+        axes["matrix"].imshow(X[order][:, :14], aspect="auto", cmap="Purples", interpolation="nearest")
+        axes["matrix"].set_xticks(range(14), ["gene A", "gene B"] + [f"bg {i}" for i in range(1, 13)], fontsize=8, rotation=90)
+        axes["matrix"].axvline(1.5, color=pal["dark"], lw=1)
         _bounds = np.cumsum([np.sum(lab == g) for g in ["a", "c", "b"]])
         for y in _bounds[:-1]:
-            axes[0].axhline(y - 0.5, color=pal["dark"], lw=1)
-        axes[0].set_yticks((np.r_[0, _bounds[:-1]] + _bounds) / 2 - 0.5, ["a cells", "c cells", "b cells"], fontsize=9)
-        axes[0].set_title("simulated matrix X (log expression)", fontsize=11)
+            axes["matrix"].axhline(y - 0.5, color=pal["dark"], lw=1)
+        axes["matrix"].set_yticks((np.r_[0, _bounds[:-1]] + _bounds) / 2 - 0.5, ["a cells", "c cells", "b cells"], fontsize=9)
+        axes["matrix"].set_title("simulated matrix X (log expression)", fontsize=11)
 
         cols = {"a": pal["a"], "b": pal["b"], "c": pal["light"]}
-        for ax in axes[1:]:
+        for ax in (axes["euclidean"], axes["graph"]):
             ax.scatter(P[:, 0], P[:, 1], s=12, c=[cols[l] for l in lab], zorder=3, lw=0)
             ax.set_aspect("equal")
             ax.set_axis_off()
         for i, j in zip(*np.nonzero(plan > 1e-3 * plan.max())):
             if i != j:
-                axes[1].plot(*P[[i, j]].T, color=pal["flow"], lw=0.3 + 20 * plan[i, j], alpha=0.6)
-        axes[1].set_title(f"Euclidean in PCA: $W_1$ = {w1_euc:.2f}", fontsize=11)
+                axes["euclidean"].plot(*P[[i, j]].T, color=pal["flow"], lw=0.3 + 20 * plan[i, j], alpha=0.6)
+        axes["euclidean"].set_title(f"Euclidean in PCA: $W_1$ = {w1_euc:.2f}", fontsize=11)
         Tw = sp.triu(W).tocoo()
         for u, v in zip(Tw.row, Tw.col):
-            axes[2].plot(*P[[u, v]].T, color=pal["faint"], lw=0.5, zorder=1)
+            axes["graph"].plot(*P[[u, v]].T, color=pal["faint"], lw=0.5, zorder=1)
         flow = np.abs(J) > 1e-9
         for u, v, f in zip(er[flow], ec[flow], np.abs(J[flow])):
-            axes[2].plot(*P[[u, v]].T, color=pal["flow"], lw=0.5 + 6 * f, zorder=2)
-        axes[2].set_title(f"kNN graph: $W_1$ = {w1_graph:.2f}", fontsize=11)
+            axes["graph"].plot(*P[[u, v]].T, color=pal["flow"], lw=0.5 + 6 * f, zorder=2)
+        axes["graph"].set_title(f"kNN graph: $W_1$ = {w1_graph:.2f}", fontsize=11)
         fig.tight_layout()
         table = pd.DataFrame(
             {
@@ -1302,23 +1317,25 @@ def _(
 
 @app.cell(hide_code=True)
 def _(adata, fig_panels, mo, np, pal, plt):
-    _fig, _axes = plt.subplots(1, 2, figsize=(12, 4.2), gridspec_kw={"width_ratios": [1, 1.25]})
+    _fig, _axes = plt.subplot_mosaic(
+        [["pca", "program"]], figsize=(12, 4.2), gridspec_kw={"width_ratios": [1, 1.25]}
+    )
     _pc = adata.obsm["X_pca"]
     _t = adata.obs["t"].to_numpy()
-    _scat = _axes[0].scatter(_pc[:, 0], _pc[:, 1], s=3, c=_t, cmap="viridis", lw=0)
-    _fig.colorbar(_scat, ax=_axes[0], label="position along the drawing, t [0–1]")
+    _scat = _axes["pca"].scatter(_pc[:, 0], _pc[:, 1], s=3, c=_t, cmap="viridis", lw=0)
+    _fig.colorbar(_scat, ax=_axes["pca"], label="position along the drawing, t [0–1]")
     for _sel, _name in [(_t < 0.03, "start (t = 0)"), (_t > 0.97, "end (t = 1)")]:
         _cx, _cy = np.median(_pc[_sel, :2], axis=0)
-        _axes[0].annotate(_name, (_cx, _cy), fontsize=11, fontweight="bold", ha="center",
-                          bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=pal["faint"], alpha=0.85))
-    _axes[0].set(xlabel="PC1", ylabel="PC2")
-    _axes[0].set_title("cells in PCA, oriented like your drawing", fontsize=12)
+        _axes["pca"].annotate(_name, (_cx, _cy), fontsize=11, fontweight="bold", ha="center",
+                              bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=pal["faint"], alpha=0.85))
+    _axes["pca"].set(xlabel="PC1", ylabel="PC2")
+    _axes["pca"].set_title("cells in PCA, oriented like your drawing", fontsize=12)
 
     _traj = adata[:, adata.var["kind"] == "trajectory"]
-    _im = _axes[1].imshow(_traj.X[np.argsort(_t)].T, aspect="auto", cmap="Purples", interpolation="nearest")
-    _fig.colorbar(_im, ax=_axes[1], label="expression [log(1 + CP10k)]")
-    _axes[1].set(xlabel="cells, ordered by t", ylabel="trajectory genes,\nordered by peak", xticks=[])
-    _axes[1].set_title("expression program", fontsize=12)
+    _im = _axes["program"].imshow(_traj.X[np.argsort(_t)].T, aspect="auto", cmap="Purples", interpolation="nearest")
+    _fig.colorbar(_im, ax=_axes["program"], label="expression [log(1 + CP10k)]")
+    _axes["program"].set(xlabel="cells, ordered by t", ylabel="trajectory genes,\nordered by peak", xticks=[])
+    _axes["program"].set_title("expression program", fontsize=12)
     _fig.tight_layout()
     fig_panels(_fig)
     return
@@ -1385,18 +1402,20 @@ def _(adata, fig_panels, meta, mo, np, pal, pd, pdist, plt, squareform):
     _pc = adata.obsm["X_pca"]
     _t = pd.Series(adata.obs["t"].to_numpy()).groupby(meta["labels"]).mean().to_numpy()
     _root = int(np.argmin(_t))
-    _fig, _axes = plt.subplots(1, 2, figsize=(9, 3.9), gridspec_kw={"width_ratios": [1, 1.2]})
+    _fig, _axes = plt.subplot_mosaic(
+        [["graph", "geodesic"]], figsize=(9, 3.9), gridspec_kw={"width_ratios": [1, 1.2]}
+    )
     _r, _c = meta["W"].nonzero()
-    for _ax in _axes[:2]:
+    for _ax in _axes.values():
         _ax.scatter(_pc[:, 0], _pc[:, 1], s=1, color=pal["faint"], lw=0, zorder=0)
         _ax.plot(np.c_[_xy[_r, 0], _xy[_c, 0]].T, np.c_[_xy[_r, 1], _xy[_c, 1]].T, color=pal["light"], lw=0.5, zorder=1)
         _ax.set(xlabel="PC1", ylabel="PC2")
-    _axes[0].scatter(*_xy.T, s=12, color=pal["dark"], zorder=2, lw=0)
-    _axes[0].set_title("metacells and their kNN graph", fontsize=11)
-    _sc = _axes[1].scatter(*_xy.T, s=16, c=meta["D_geo"][_root], cmap="viridis", zorder=2, lw=0)
-    _axes[1].scatter(*_xy[_root], s=110, marker="*", color="black", zorder=3)
-    _fig.colorbar(_sc, ax=_axes[1], label="geodesic distance\nfrom ★ [PCA units]")
-    _axes[1].set_title("distance along the graph from the start", fontsize=11)
+    _axes["graph"].scatter(*_xy.T, s=12, color=pal["dark"], zorder=2, lw=0)
+    _axes["graph"].set_title("metacells and their kNN graph", fontsize=11)
+    _sc = _axes["geodesic"].scatter(*_xy.T, s=16, c=meta["D_geo"][_root], cmap="viridis", zorder=2, lw=0)
+    _axes["geodesic"].scatter(*_xy[_root], s=110, marker="*", color="black", zorder=3)
+    _fig.colorbar(_sc, ax=_axes["geodesic"], label="geodesic distance\nfrom ★ [PCA units]")
+    _axes["geodesic"].set_title("distance along the graph from the start", fontsize=11)
 
     _De = squareform(pdist(meta["centroids"]))
     _iu = np.triu_indices(len(_xy), 1)
@@ -1470,16 +1489,18 @@ def _(
     _w1_plan = float((_plan * meta["D_geo"]).sum())
     _w1_flow, _J, _er, _ec = beckmann_w1(meta["W"], _a - _b)
     _xy = meta["centroids"][:, :2]
-    _fig, _axes = plt.subplots(1, 3, figsize=(13.5, 4), sharex=True, sharey=True)
+    _fig, _axes = plt.subplot_mosaic(
+        [["expression", "plan", "flow"]], figsize=(12, 4), sharex=True, sharey=True
+    )
     _r, _c = meta["W"].nonzero()
-    for _ax in _axes:
+    for _ax in _axes.values():
         _ax.plot(np.c_[_xy[_r, 0], _xy[_c, 0]].T, np.c_[_xy[_r, 1], _xy[_c, 1]].T, color=pal["faint"], lw=0.5, zorder=0)
         _ax.set_xlabel("PC1")
-    _axes[0].set_ylabel("PC2")
-    _axes[0].scatter(*_xy.T, s=_a * 100 * len(_a), color=pal["a"], alpha=0.55, lw=0, label="gene A")
-    _axes[0].scatter(*_xy.T, s=_b * 100 * len(_b), color=pal["b"], alpha=0.55, lw=0, label="gene B")
-    _axes[0].legend(loc=(1.02, 0.7), markerscale=0.6)
-    _axes[0].set_title("expression of A and B per metacell", fontsize=11)
+    _axes["expression"].set_ylabel("PC2")
+    _axes["expression"].scatter(*_xy.T, s=_a * 100 * len(_a), color=pal["a"], alpha=0.55, lw=0, label="gene A")
+    _axes["expression"].scatter(*_xy.T, s=_b * 100 * len(_b), color=pal["b"], alpha=0.55, lw=0, label="gene B")
+    _axes["expression"].legend(loc=(1.02, 0.7), markerscale=0.6)
+    _axes["expression"].set_title("expression of A and B per metacell", fontsize=11)
     # Exact OT plans are sparse (at most 2M - 1 nonzero entries), but every gene also has low-level
     # expression spread over all metacells, which gets moved in many small pieces. Draw only the largest
     # off-diagonal entries that together carry 80% of the moved mass, line width proportional to mass.
@@ -1491,14 +1512,14 @@ def _(
     _w = _off.ravel()[_order]
     _keep = _order[: int(np.searchsorted(np.cumsum(_w) / _w.sum(), 0.8)) + 1]
     for _i, _j in zip(*np.unravel_index(_keep, _off.shape)):
-        _axes[1].plot(*np.c_[_xy[_i], _xy[_j]], color=pal["flow"], lw=0.4 + 4 * _off[_i, _j] / _w[0], alpha=0.7)
-    _axes[1].scatter(*_xy.T, s=3, color=pal["mid"], lw=0)
-    _axes[1].set_title(f"plan: {len(_keep)} largest pairings (80% of moved mass)\n$W_1$ = {_w1_plan:.4f}", fontsize=11)
+        _axes["plan"].plot(*np.c_[_xy[_i], _xy[_j]], color=pal["flow"], lw=0.4 + 4 * _off[_i, _j] / _w[0], alpha=0.7)
+    _axes["plan"].scatter(*_xy.T, s=3, color=pal["mid"], lw=0)
+    _axes["plan"].set_title(f"plan: {len(_keep)} largest pairings (80% of moved mass)\n$W_1$ = {_w1_plan:.4f}", fontsize=11)
     _on = np.abs(_J) > 1e-6
     for _u, _v, _f in zip(_er[_on], _ec[_on], np.abs(_J[_on])):
-        _axes[2].plot(*np.c_[_xy[_u], _xy[_v]], color=pal["flow"], lw=0.4 + 12 * _f, solid_capstyle="round")
-    _axes[2].scatter(*_xy.T, s=3, color=pal["mid"], lw=0)
-    _axes[2].set_title(f"flow: traffic along each graph edge\n$W_1$ = {_w1_flow:.4f}", fontsize=11)
+        _axes["flow"].plot(*np.c_[_xy[_u], _xy[_v]], color=pal["flow"], lw=0.4 + 12 * _f, solid_capstyle="round")
+    _axes["flow"].scatter(*_xy.T, s=3, color=pal["mid"], lw=0)
+    _axes["flow"].set_title(f"flow: traffic along each graph edge\n$W_1$ = {_w1_flow:.4f}", fontsize=11)
     _fig.tight_layout()
     fig_panels(_fig)
     return
@@ -1713,24 +1734,26 @@ def _(
     _acc = [_rho_gt(r["D"]) for r in level_w1]
     _agree = [_rho(r["D"][_iu_all], dists["W1_graph"][_iu_all]) for r in level_w1]
     _M = meta["Xm"].shape[0]
-    _fig, _axes = plt.subplots(1, 3, figsize=(13, 3.6))
-    _axes[0].plot(_nodes, _acc, "-o", color=pal["dark"], label="Leiden levels")
-    _axes[0].plot([_M], [_rho_gt(dists["W1_graph"])], "o", mfc="white", mec=pal["dark"], mew=1.5, ms=8, label=f"k-means, M = {_M}")
-    _axes[0].set(xscale="log", xlabel="number of metacells, M (log scale)", ylabel="Spearman ρ with true distance")
-    _axes[0].set_title("accuracy (simulation only)", fontsize=11)
-    _axes[1].plot(_nodes, _agree, "-o", color=pal["dark"])
-    _axes[1].set(xscale="log", xlabel="number of metacells, M (log scale)", ylabel=f"Spearman ρ with distances\nfrom k-means, M = {_M}")
-    _axes[1].set_title("agreement with fine scale (no truth needed)", fontsize=11)
-    _axes[2].plot(_nodes, [r["secs"] for r in level_w1], "-o", color=pal["dark"])
-    _axes[2].plot([_M], [dist_secs["W1_graph (exact OT per pair)"]], "o", mfc="white", mec=pal["dark"], mew=1.5, ms=8)
-    _axes[2].set(xscale="log", yscale="log", xlabel="number of metacells, M (log scale)", ylabel="runtime, all gene pairs [s]")
-    _axes[2].set_title("cost of exact graph $W_1$", fontsize=11)
-    for _ax in _axes:
+    _fig, _axes = plt.subplot_mosaic(
+        [["accuracy", "agreement", "runtime"]], figsize=(12, 3.6)
+    )
+    _axes["accuracy"].plot(_nodes, _acc, "-o", color=pal["dark"], label="Leiden levels")
+    _axes["accuracy"].plot([_M], [_rho_gt(dists["W1_graph"])], "o", mfc="white", mec=pal["dark"], mew=1.5, ms=8, label=f"k-means, M = {_M}")
+    _axes["accuracy"].set(xscale="log", xlabel="number of metacells, M (log scale)", ylabel="Spearman ρ with true distance")
+    _axes["accuracy"].set_title("accuracy (simulation only)", fontsize=11)
+    _axes["agreement"].plot(_nodes, _agree, "-o", color=pal["dark"])
+    _axes["agreement"].set(xscale="log", xlabel="number of metacells, M (log scale)", ylabel=f"Spearman ρ with distances\nfrom k-means, M = {_M}")
+    _axes["agreement"].set_title("agreement with fine scale (no truth needed)", fontsize=11)
+    _axes["runtime"].plot(_nodes, [r["secs"] for r in level_w1], "-o", color=pal["dark"])
+    _axes["runtime"].plot([_M], [dist_secs["W1_graph (exact OT per pair)"]], "o", mfc="white", mec=pal["dark"], mew=1.5, ms=8)
+    _axes["runtime"].set(xscale="log", yscale="log", xlabel="number of metacells, M (log scale)", ylabel="runtime, all gene pairs [s]")
+    _axes["runtime"].set_title("cost of exact graph $W_1$", fontsize=11)
+    for _ax in _axes.values():
         log_ticks(_ax.xaxis)
         _ax.invert_xaxis()  # fine (left) to coarse (right)
-    log_ticks(_axes[2].yaxis)
+    log_ticks(_axes["runtime"].yaxis)
     # one shared legend above the panels (the hollow k-means marker appears in two of them)
-    _fig.legend(*_axes[0].get_legend_handles_labels(), loc="upper center", ncol=2, bbox_to_anchor=(0.5, 1.0))
+    _fig.legend(*_axes["accuracy"].get_legend_handles_labels(), loc="upper center", ncol=2, bbox_to_anchor=(0.5, 1.0))
     _fig.tight_layout(rect=(0, 0, 1, 0.9))
     fig_panels(_fig)
     readout1 = {
@@ -1884,9 +1907,12 @@ def _(
     def _shade(l):
         return str(0.7 - 0.55 * l / max(_nlev - 1, 1))
 
-    _fig, _axes = plt.subplots(2, 2, figsize=(13, 8.6), gridspec_kw={"width_ratios": [1, 1.25]})
-    for _row in range(2):
-        _ax = _axes[_row, 0]
+    _fig, _axes = plt.subplot_mosaic(
+        [["tree_pca", "tree_dendro"], ["terms_pca", "terms_dendro"]],
+        figsize=(12, 8.6),
+        gridspec_kw={"width_ratios": [1, 1.25]},
+    )
+    for _ax in (_axes["tree_pca"], _axes["terms_pca"]):
         _ax.scatter(_Z[:, 0], _Z[:, 1], s=1, color=pal["faint"], lw=0, zorder=0)
         _ax.set(xlabel="PC1", ylabel="PC2")
     for _l, _p in enumerate(_parents):
@@ -1894,34 +1920,34 @@ def _(
         _xd, _xdp = _xpos[_l], _xpos[_l + 1][_p]
         for _k in range(len(_p)):
             # structure (top row): thickness and shade by level
-            _axes[0, 0].plot([_c[_k, 0], _cp[_k, 0]], [_c[_k, 1], _cp[_k, 1]], color=_shade(_l), lw=0.4 + 0.5 * _l, zorder=1)
-            _axes[0, 1].plot([_xd[_k], _xdp[_k]], [_l, _l + 1], color=_shade(_l), lw=0.4 + 0.5 * _l, zorder=1)
+            _axes["tree_pca"].plot([_c[_k, 0], _cp[_k, 0]], [_c[_k, 1], _cp[_k, 1]], color=_shade(_l), lw=0.4 + 0.5 * _l, zorder=1)
+            _axes["tree_dendro"].plot([_xd[_k], _xdp[_k]], [_l, _l + 1], color=_shade(_l), lw=0.4 + 0.5 * _l, zorder=1)
             # edge terms (bottom row): width by the edge's share of tree W1
             _w = _terms[_l][_k]
             if _w > 1e-3 * _cmax:
                 _lw = 0.3 + 7 * _w / _cmax
-                _axes[1, 0].plot([_c[_k, 0], _cp[_k, 0]], [_c[_k, 1], _cp[_k, 1]], color=pal["flow"], lw=_lw, zorder=1, solid_capstyle="round")
-                _axes[1, 1].plot([_xd[_k], _xdp[_k]], [_l, _l + 1], color=pal["flow"], lw=_lw, zorder=1, solid_capstyle="round")
+                _axes["terms_pca"].plot([_c[_k, 0], _cp[_k, 0]], [_c[_k, 1], _cp[_k, 1]], color=pal["flow"], lw=_lw, zorder=1, solid_capstyle="round")
+                _axes["terms_dendro"].plot([_xd[_k], _xdp[_k]], [_l, _l + 1], color=pal["flow"], lw=_lw, zorder=1, solid_capstyle="round")
             else:
-                _axes[1, 1].plot([_xd[_k], _xdp[_k]], [_l, _l + 1], color=pal["faint"], lw=0.4, zorder=0)
-        _axes[0, 0].scatter(*_c.T, s=4 + 10 * _l, color=_shade(_l), zorder=2, lw=0)
+                _axes["terms_dendro"].plot([_xd[_k], _xdp[_k]], [_l, _l + 1], color=pal["faint"], lw=0.4, zorder=0)
+        _axes["tree_pca"].scatter(*_c.T, s=4 + 10 * _l, color=_shade(_l), zorder=2, lw=0)
         if _l > 0:
-            _axes[0, 1].scatter(_xd, np.full(len(_xd), _l), s=4 + 10 * _l, color=_shade(_l), zorder=2, lw=0)
-    _axes[0, 0].scatter(*_cent[-1][:, :2].T, s=80, marker="*", color="black", zorder=3)
-    _axes[0, 1].scatter([_xpos[-1][0]], [_nlev], s=120, marker="*", color="black", zorder=3)
-    _leaves = _axes[0, 1].scatter(_xpos[0], np.zeros(len(_xpos[0])), c=_tnode[0], cmap="viridis", s=10, zorder=3, lw=0)
-    _fig.colorbar(_leaves, ax=_axes[0, 1], label="mean position along drawing, t [0–1]", pad=0.02)
+            _axes["tree_dendro"].scatter(_xd, np.full(len(_xd), _l), s=4 + 10 * _l, color=_shade(_l), zorder=2, lw=0)
+    _axes["tree_pca"].scatter(*_cent[-1][:, :2].T, s=80, marker="*", color="black", zorder=3)
+    _axes["tree_dendro"].scatter([_xpos[-1][0]], [_nlev], s=120, marker="*", color="black", zorder=3)
+    _leaves = _axes["tree_dendro"].scatter(_xpos[0], np.zeros(len(_xpos[0])), c=_tnode[0], cmap="viridis", s=10, zorder=3, lw=0)
+    _fig.colorbar(_leaves, ax=_axes["tree_dendro"], label="mean position along drawing, t [0–1]", pad=0.02)
 
     _ylabels = [f"{len(p)} clusters" for p in _parents] + ["root"]
-    for _ax in _axes[:, 1]:
+    for _ax in (_axes["tree_dendro"], _axes["terms_dendro"]):
         _ax.set_yticks(range(_nlev + 1), _ylabels, fontsize=9)
         _ax.set_xticks([])
         _ax.spines["bottom"].set_visible(False)
         _ax.set_xlabel("finest clusters, ordered by pseudotime")
-    _axes[0, 0].set_title("cluster tree in PCA", fontsize=11)
-    _axes[0, 1].set_title("the same tree as a dendrogram (leaves = finest clusters)", fontsize=11)
-    _axes[1, 0].set_title(f"edge terms in PCA: tree $W_1$ = {_total:.2f}", fontsize=11)
-    _axes[1, 1].set_title(f"edge terms on the dendrogram ({100 * _leaf / _total:.0f}% of $W_1$ is in the undrawn cell → cluster edges)", fontsize=11)
+    _axes["tree_pca"].set_title("cluster tree in PCA", fontsize=11)
+    _axes["tree_dendro"].set_title("the same tree as a dendrogram (leaves = finest clusters)", fontsize=11)
+    _axes["terms_pca"].set_title(f"edge terms in PCA: tree $W_1$ = {_total:.2f}", fontsize=11)
+    _axes["terms_dendro"].set_title(f"edge terms on the dendrogram ({100 * _leaf / _total:.0f}% of $W_1$ is in the undrawn cell → cluster edges)", fontsize=11)
     _fig.tight_layout()
     fig_panels(_fig)
     return
@@ -2053,14 +2079,14 @@ def _(
 def _(fig_panels, mo, np, pal, pd, plt, ring_res):
     _iu = np.triu_indices(len(ring_res["truth"]), 1)
     _t, _split = ring_res["truth"][_iu], ring_res["split"][_iu]
-    _fig, _axes = plt.subplots(1, 3, figsize=(13, 3.8))
-    _sc = _axes[0].scatter(*ring_res["Z"][:, :2].T, c=ring_res["phase"], cmap="hsv", s=3, lw=0)
-    _fig.colorbar(_sc, ax=_axes[0], label="true phase [rad]")
-    _axes[0].set(xlabel="PC1", ylabel="PC2")
-    _axes[0].set_title("simulated cell cycle", fontsize=11)
+    _fig, _axes = plt.subplot_mosaic([["cycle", "tree", "graph"]], figsize=(12, 3.8))
+    _sc = _axes["cycle"].scatter(*ring_res["Z"][:, :2].T, c=ring_res["phase"], cmap="hsv", s=3, lw=0)
+    _fig.colorbar(_sc, ax=_axes["cycle"], label="true phase [rad]")
+    _axes["cycle"].set(xlabel="PC1", ylabel="PC2")
+    _axes["cycle"].set_title("simulated cell cycle", fontsize=11)
     for _ax, _key, _name in [
-        (_axes[1], "D_tree", "tree $W_1$"),
-        (_axes[2], "D_graph", "graph $W_1$"),
+        (_axes["tree"], "D_tree", "tree $W_1$"),
+        (_axes["graph"], "D_graph", "graph $W_1$"),
     ]:
         _d = ring_res[_key][_iu]
         _rho = pd.Series(_d).corr(pd.Series(_t), method="spearman")
@@ -2068,8 +2094,8 @@ def _(fig_panels, mo, np, pal, pd, plt, ring_res):
         _ax.scatter(_t[_split], _d[_split], s=6, color=pal["dark"], lw=0, label="different top-level clusters")
         _ax.set(xlabel="true distance between peaks [rad]", ylabel=f"{_name} [PCA units]")
         _ax.set_title(f"{_name}:\nρ = {_rho:.3f}", fontsize=11)
-    _axes[2].set_title(f"graph $W_1$, {ring_res['n_mid']}-cluster level:\nρ = {pd.Series(ring_res['D_graph'][_iu]).corr(pd.Series(_t), method='spearman'):.3f}", fontsize=11)
-    _axes[2].legend(loc=(0.6, 0.15), markerscale=2.5)
+    _axes["graph"].set_title(f"graph $W_1$, {ring_res['n_mid']}-cluster level:\nρ = {pd.Series(ring_res['D_graph'][_iu]).corr(pd.Series(_t), method='spearman'):.3f}", fontsize=11)
+    _axes["graph"].legend(loc=(0.6, 0.15), markerscale=2.5)
     _fig.tight_layout()
     fig_panels(_fig)
     return
@@ -2189,24 +2215,26 @@ def _(
     _iu = np.triu_indices(len(genes_eval), 1)
     _x, _y = dists["W1_graph"][_iu], dists["W1_tree"][_iu]
     _rho = pd.Series(_x).corr(pd.Series(_y), method="spearman")
-    _fig, _axes = plt.subplots(1, 2, figsize=(11.5, 3.9), gridspec_kw={"width_ratios": [1, 1.35]})
-    _axes[0].scatter(_x, _y, s=5, color=pal["dark"], alpha=0.35, lw=0)
-    _axes[0].set(xlabel="exact graph $W_1$, metacells [PCA units]", ylabel="tree $W_1$, cells [PCA units]")
-    _axes[0].set_title(f"all gene pairs: Spearman ρ = {_rho:.3f}", fontsize=11)
+    _fig, _axes = plt.subplot_mosaic(
+        [["scatter", "runtime"]], figsize=(11.5, 3.9), gridspec_kw={"width_ratios": [1, 1.35]}
+    )
+    _axes["scatter"].scatter(_x, _y, s=5, color=pal["dark"], alpha=0.35, lw=0)
+    _axes["scatter"].set(xlabel="exact graph $W_1$, metacells [PCA units]", ylabel="tree $W_1$, cells [PCA units]")
+    _axes["scatter"].set_title(f"all gene pairs: Spearman ρ = {_rho:.3f}", fontsize=11)
     _rows = [
         ("tree $W_1$: all pairs, given the tree", dist_secs["W1_tree (given the tree)"], dict(color=pal["dark"])),
         ("cluster tree: Leiden runs (once)", tree_build_secs, dict(color=pal["light"], edgecolor=pal["dark"], hatch="///", lw=0)),
         ("exact graph $W_1$: one OT solve per pair", dist_secs["W1_graph (exact OT per pair)"], dict(color=pal["mid"])),
     ]
     for _k, (_name, _v, _style) in enumerate(_rows):
-        _axes[1].barh(_k, _v, height=0.55, **_style)
-        _axes[1].text(_v * 1.15, _k, f"{_v:.3f} s", va="center", fontsize=10)
-    _axes[1].set_yticks(range(len(_rows)), [r[0] for r in _rows])
-    _axes[1].set_xscale("log")
+        _axes["runtime"].barh(_k, _v, height=0.55, **_style)
+        _axes["runtime"].text(_v * 1.15, _k, f"{_v:.3f} s", va="center", fontsize=10)
+    _axes["runtime"].set_yticks(range(len(_rows)), [r[0] for r in _rows])
+    _axes["runtime"].set_xscale("log")
     _vals = [r[1] for r in _rows]
-    _axes[1].set_xlim(min(_vals) / 3, max(_vals) * 8)
-    log_ticks(_axes[1].xaxis)
-    _axes[1].set_xlabel(f"runtime for {len(genes_eval)} genes = {len(_x)} pairs [s] (log scale)")
+    _axes["runtime"].set_xlim(min(_vals) / 3, max(_vals) * 8)
+    log_ticks(_axes["runtime"].xaxis)
+    _axes["runtime"].set_xlabel(f"runtime for {len(genes_eval)} genes = {len(_x)} pairs [s] (log scale)")
     _fig.tight_layout()
     fig_panels(_fig)
     return
@@ -2296,18 +2324,20 @@ def _(adata, dists, genes_eval, np, pd, true_distance):
 @app.cell(hide_code=True)
 def _(fig_panels, log_ticks, mo, pal, plt, score_df):
     _s = score_df.sort_values("ρ(GT)")
-    _fig, _axes = plt.subplots(1, 2, figsize=(11, 3.3), sharey=True)
-    _axes[0].barh(_s.index, _s["ρ(GT)"], color=pal["dark"], height=0.6)
+    _fig, _axes = plt.subplot_mosaic(
+        [["gt_rho", "shuffle_rank"]], figsize=(11, 3.3), sharey=True
+    )
+    _axes["gt_rho"].barh(_s.index, _s["ρ(GT)"], color=pal["dark"], height=0.6)
     for _k, _v in enumerate(_s["ρ(GT)"]):
-        _axes[0].text(max(_v, 0) + 0.02, _k, f"{_v:.2f}", va="center", fontsize=10)
-    _axes[0].set(xlabel="Spearman ρ with true distance (higher = better)", xlim=(min(0, _s["ρ(GT)"].min()) - 0.05, 1.12))
-    _axes[1].barh(_s.index, _s["perm→source rank"], color=pal["light"], edgecolor=pal["dark"], hatch="///", lw=0, height=0.6)
+        _axes["gt_rho"].text(max(_v, 0) + 0.02, _k, f"{_v:.2f}", va="center", fontsize=10)
+    _axes["gt_rho"].set(xlabel="Spearman ρ with true distance (higher = better)", xlim=(min(0, _s["ρ(GT)"].min()) - 0.05, 1.12))
+    _axes["shuffle_rank"].barh(_s.index, _s["perm→source rank"], color=pal["light"], edgecolor=pal["dark"], hatch="///", lw=0, height=0.6)
     for _k, _v in enumerate(_s["perm→source rank"]):
-        _axes[1].text(_v * 1.1, _k, f"{_v:.0f}", va="center", fontsize=10)
-    _axes[1].set(xlabel="rank of source gene for its shuffled copy\n(log scale; 1 = fooled)", xscale="log")
-    _axes[1].set_xlim(0.7, _s["perm→source rank"].max() * 3)
-    _axes[1].tick_params(labelleft=True)  # keep method names when panels stack on a phone
-    log_ticks(_axes[1].xaxis)
+        _axes["shuffle_rank"].text(_v * 1.1, _k, f"{_v:.0f}", va="center", fontsize=10)
+    _axes["shuffle_rank"].set(xlabel="rank of source gene for its shuffled copy\n(log scale; 1 = fooled)", xscale="log")
+    _axes["shuffle_rank"].set_xlim(0.7, _s["perm→source rank"].max() * 3)
+    _axes["shuffle_rank"].tick_params(labelleft=True)  # keep method names when panels stack on a phone
+    log_ticks(_axes["shuffle_rank"].xaxis)
     _fig.tight_layout()
     fig_panels(_fig)
     return

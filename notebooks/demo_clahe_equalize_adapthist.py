@@ -185,14 +185,14 @@ def _(clahe_u8, clip_slider, kernel_size_slider, membrane_slice):
 
 @app.cell
 def _(clahe_img, membrane_slice, plt):
-    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
-    axes[0].imshow(membrane_slice, cmap='gray')
-    axes[0].set_title("Original")
-    axes[0].axis('off')
+    fig, axes = plt.subplot_mosaic([["original", "clahe"]], figsize=(10, 5))
+    axes["original"].imshow(membrane_slice, cmap='gray')
+    axes["original"].set_title("Original")
+    axes["original"].axis('off')
 
-    axes[1].imshow(clahe_img, cmap='gray')
-    axes[1].set_title("CLAHE")
-    axes[1].axis('off')
+    axes["clahe"].imshow(clahe_img, cmap='gray')
+    axes["clahe"].set_title("CLAHE")
+    axes["clahe"].axis('off')
     fig.tight_layout()
     fig
     return
@@ -267,19 +267,23 @@ def _(CELLS3D_PIXEL_SIZES, clip_slider, membrane_stack, np, plt, volume_fast, vo
         ("skimage equalize_adapthist", volume_ref),
         ("clahe_u8", volume_fast),
     ]
-    fig_3d, axes_3d = plt.subplots(
-        2, 3, figsize=(12, 6),
+    fig_3d, axes_3d = plt.subplot_mosaic(
+        [
+            [f"{name}_xy" for name, _ in panels],
+            [f"{name}_xz" for name, _ in panels],
+        ],
+        figsize=(12, 6),
         height_ratios=[membrane_stack.shape[1], z_aspect * membrane_stack.shape[0]],
     )
-    for col, (name, vol) in enumerate(panels):
-        axes_3d[0, col].imshow(vol[z_show], cmap="gray")
-        axes_3d[0, col].set_title(f"{name}: XY, z={z_show}")
+    for name, vol in panels:
+        axes_3d[f"{name}_xy"].imshow(vol[z_show], cmap="gray")
+        axes_3d[f"{name}_xy"].set_title(f"{name}: XY, z={z_show}")
         # physical aspect: one Z step is z_aspect XY pixels tall
-        axes_3d[1, col].imshow(
+        axes_3d[f"{name}_xz"].imshow(
             np.asarray(vol[:, y_show, :], dtype=np.float32), cmap="gray", aspect=z_aspect
         )
-        axes_3d[1, col].set_title(f"XZ, y={y_show}")
-    for ax in axes_3d.ravel():
+        axes_3d[f"{name}_xz"].set_title(f"XZ, y={y_show}")
+    for ax in axes_3d.values():
         ax.axis("off")
     fig_3d.suptitle(f"3D CLAHE, clip_limit={clip_slider.value:.3f}")
     fig_3d.tight_layout()

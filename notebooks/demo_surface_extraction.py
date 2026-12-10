@@ -186,17 +186,17 @@ def _(np, plt, roi, surface_mask):
     roi_proj = roi.max(axis=1)
     mask_proj = surface_mask.max(axis=1)
 
-    fig, ax = plt.subplots(1, 2, figsize=(10, 5))
-    ax[0].imshow(roi_proj, cmap='gray')
-    ax[0].set_title("ROI Max Proj (Side View)")
+    fig, axes = plt.subplot_mosaic([["roi", "overlay"]], figsize=(10, 5))
+    axes["roi"].imshow(roi_proj, cmap='gray')
+    axes["roi"].set_title("ROI Max Proj (Side View)")
 
     # Overlay
-    ax[1].imshow(roi_proj, cmap='gray')
+    axes["overlay"].imshow(roi_proj, cmap='gray')
     # Create red overlay
     overlay = np.zeros(roi_proj.shape + (4,))
     overlay[mask_proj > 0] = [1, 0, 0, 0.5] # Red, semitransparent
-    ax[1].imshow(overlay)
-    ax[1].set_title("Surface Overlay")
+    axes["overlay"].imshow(overlay)
+    axes["overlay"].set_title("Surface Overlay")
 
     fig.tight_layout()
     fig

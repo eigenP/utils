@@ -227,16 +227,16 @@ def _(clahe_clip_slider, clahe_u8, original_slice):
 
 @app.cell
 def _(clahe_clip_slider, clahe_slice, original_slice, plt, slice_index):
-    fig_clahe, axes_clahe = plt.subplots(1, 2, figsize=(10, 4))
-    axes_clahe[0].imshow(original_slice, cmap="gray")
-    axes_clahe[0].set_title(f"Original slice {slice_index}")
-    axes_clahe[0].axis("off")
+    fig_clahe, axes_clahe = plt.subplot_mosaic([["original", "clahe"]], figsize=(10, 4))
+    axes_clahe["original"].imshow(original_slice, cmap="gray")
+    axes_clahe["original"].set_title(f"Original slice {slice_index}")
+    axes_clahe["original"].axis("off")
 
-    axes_clahe[1].imshow(clahe_slice, cmap="gray")
-    axes_clahe[1].set_title(
+    axes_clahe["clahe"].imshow(clahe_slice, cmap="gray")
+    axes_clahe["clahe"].set_title(
         f"CLAHE enhanced slice (clip_limit={float(clahe_clip_slider.value):.3f})"
     )
-    axes_clahe[1].axis("off")
+    axes_clahe["clahe"].axis("off")
 
     fig_clahe.tight_layout()
     fig_clahe
