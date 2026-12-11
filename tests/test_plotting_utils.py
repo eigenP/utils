@@ -2252,14 +2252,14 @@ def test_level_counts_and_share_formatting():
     assert _share(3, 10**6) == "<0.01% (3 px)" and _share(5000, 10**8) == "<0.01% (5000 px)"
 
 
-def test_describe_image_bit_depth_counts_occupied_levels():
-    """Verify the 'bit depth' row: log2 of the occupied integer levels, not of the span.
+def test_describe_image_bits_in_use_counts_occupied_levels():
+    """Verify the 'bits in use' row: log2 of the occupied integer levels, not of the span.
 
     Strategy: 8-bit data scaled by 257 into uint16 (every level 0..255 once per row);
     every int16 value once (65536 pixels, negative values included); a constant image;
     an int32 image spanning more than 2**20 levels; float and bool images.
-    Expected: '8.0 of 16 bits in use (256 levels)' (span 0..65535 but 256 levels);
-    '16.0 of 16 bits in use (65536 levels)'; '0.0 of 16 bits in use (1 level)';
+    Expected: '8.0 of 16 (256 levels)' (span 0..65535 but 256 levels);
+    '16.0 of 16 (65536 levels)'; '0.0 of 16 (1 level)';
     'at most ...' for the wide int32; no row for float and bool.
     """
     def info(img):
@@ -2268,14 +2268,14 @@ def test_describe_image_bit_depth_counts_occupied_levels():
         return res["info"]
 
     up = (np.tile(np.arange(256), (4, 1)) * 257).astype(np.uint16)
-    assert "bit depth: 8.0 of 16 bits in use (256 levels)" in info(up)
+    assert "bits in use: 8.0 of 16 (256 levels)" in info(up)
     every = np.arange(-32768, 32768, dtype=np.int16).reshape(256, 256)
-    assert "bit depth: 16.0 of 16 bits in use (65536 levels)" in info(every)
-    assert "bit depth: 0.0 of 16 bits in use (1 level)" in info(np.full((4, 4), 7, np.uint16))
+    assert "bits in use: 16.0 of 16 (65536 levels)" in info(every)
+    assert "bits in use: 0.0 of 16 (1 level)" in info(np.full((4, 4), 7, np.uint16))
     wide = np.array([[-2**30, 0], [5, 2**30]], dtype=np.int32)
-    assert "bit depth: at most 31.0 of 32 bits in use (span 2147483649 levels)" in info(wide)
-    assert "bit depth" not in info(np.random.default_rng(0).random((8, 8)))
-    assert "bit depth" not in info(np.eye(4, dtype=bool))
+    assert "bits in use: at most 31.0 of 32 (span 2147483649 levels)" in info(wide)
+    assert "bits in use" not in info(np.random.default_rng(0).random((8, 8)))
+    assert "bits in use" not in info(np.eye(4, dtype=bool))
 
 
 def test_describe_image_under_over_row_reads_the_sensor_edges():
@@ -2283,11 +2283,11 @@ def test_describe_image_under_over_row_reads_the_sensor_edges():
 
     Strategy: uint16 images of 100 pixels from a 12-bit camera (3 at 4095, 5 at 0);
     the same at 65535; one with maximum 4000 (no detector limit), with and without
-    sensor_bits=12; one whose minimum is 10 (no pixel at the floor); 10 000 pixels with
+    bit_depth=12; one whose minimum is 10 (no pixel at the floor); 10 000 pixels with
     2000 at 0; every int16 value once (negatives below the floor); a uint8 mask;
     floats in [0, 1] with 2 pixels at each end; floats in other units, with and without
-    sensor_bits; a bool image.
-    Expected: the edges are 0 and 2**sensor_bits - 1, else the maximum when it is
+    bit_depth; a bool image.
+    Expected: the edges are 0 and 2**bit_depth - 1, else the maximum when it is
     2**k - 1, else the dtype maximum; both shares always shown, 0% included, as
     percentages with the pixel count under 1000 px; values beyond an edge read
     'at or below' / 'at or above'; no row for bool or floats in other units.
@@ -2301,14 +2301,14 @@ def test_describe_image_under_over_row_reads_the_sensor_edges():
     cam[:3], cam[3:8] = 4095, 0
     cam = cam.reshape(10, 10)
     assert "under / over: 5% (5 px) at 0 / 3% (3 px) at 4095 (12-bit max)\n" in info(cam)
-    assert "under / over: 5% (5 px) at 0 / 3% (3 px) at 4095 (12-bit max)\n" in info(cam, sensor_bits=12)
+    assert "under / over: 5% (5 px) at 0 / 3% (3 px) at 4095 (12-bit max)\n" in info(cam, bit_depth=12)
     full = np.where(cam == 4095, 65535, cam).astype(np.uint16)
     assert "under / over: 5% (5 px) at 0 / 3% (3 px) at 65535 (uint16 max)\n" in info(full)
     dim = np.where(cam == 4095, 4000, cam).astype(np.uint16)
     assert "under / over: 5% (5 px) at 0 / 0% at 65535 (uint16 max)\n" in info(dim)
-    assert "under / over: 5% (5 px) at 0 / 0% at 4095 (12-bit max)\n" in info(dim, sensor_bits=12)
+    assert "under / over: 5% (5 px) at 0 / 0% at 4095 (12-bit max)\n" in info(dim, bit_depth=12)
     offset = (dim + 10).astype(np.uint16)  # minimum 10: nothing at the sensor floor
-    assert "under / over: 0% at 0 / 0% at 4095 (12-bit max)\n" in info(offset, sensor_bits=12)
+    assert "under / over: 0% at 0 / 0% at 4095 (12-bit max)\n" in info(offset, bit_depth=12)
     many = np.full((100, 100), 500, dtype=np.uint16)
     many[:20] = 0
     assert "under / over: 20% at 0 / 0% at 65535 (uint16 max)\n" in info(many)
@@ -2321,33 +2321,33 @@ def test_describe_image_under_over_row_reads_the_sensor_edges():
     assert "under / over: 2% (2 px) at 0 / 2% (2 px) at 1\n" in info(f.reshape(10, 10))
     counts = np.linspace(5.0, 3000.0, 100).reshape(10, 10)
     assert "under / over" not in info(counts)
-    assert "under / over: 0% at 0 / 0% at 4095 (12-bit max)\n" in info(counts, sensor_bits=12)
+    assert "under / over: 0% at 0 / 0% at 4095 (12-bit max)\n" in info(counts, bit_depth=12)
     assert "under / over" not in info(np.eye(4, dtype=bool))
 
 
-def test_describe_image_sensor_bits_is_checked():
-    """Verify sensor_bits is validated before a figure is made, and warns when too small.
+def test_describe_image_bit_depth_is_checked():
+    """Verify bit_depth is validated before a figure is made, and warns when too small.
 
-    Strategy: pass a bool, zero, a float and 17 bits for uint16, and sensor_bits with
-    an RGB image; then sensor_bits=12 for a uint16 image reaching 5000.
+    Strategy: pass a bool, zero, a float and 17 bits for uint16, and bit_depth with
+    an RGB image; then bit_depth=12 for a uint16 image reaching 5000.
     Expected: ValueError for each invalid value (no figure left open); for the too
-    small value a UserWarning naming sensor_bits=12, and the pixels above 4095
+    small value a UserWarning naming bit_depth=12, and the pixels above 4095
     counted as over ('at or above 4095').
     """
     img = np.full((10, 10), 1000, dtype=np.uint16)
     n_open = len(plt.get_fignums())
     for bad in (True, 0, 12.0):
         with pytest.raises(ValueError, match="positive integer"):
-            describe_image(img, sensor_bits=bad)
+            describe_image(img, bit_depth=bad)
     with pytest.raises(ValueError, match="17-bit reading does not fit uint16"):
-        describe_image(img, sensor_bits=17)
-    with pytest.raises(ValueError, match="sensor_bits do not apply to an RGB"):
-        describe_image(np.zeros((4, 5, 3), dtype=np.uint8), sensor_bits=8)
+        describe_image(img, bit_depth=17)
+    with pytest.raises(ValueError, match="bit_depth do not apply to an RGB"):
+        describe_image(np.zeros((4, 5, 3), dtype=np.uint8), bit_depth=8)
     assert len(plt.get_fignums()) == n_open
 
     img[0, :4] = 5000
-    with pytest.warns(UserWarning, match="sensor_bits=12 looks too small"):
-        res = describe_image(img, sensor_bits=12)
+    with pytest.warns(UserWarning, match="bit_depth=12 looks too small"):
+        res = describe_image(img, bit_depth=12)
     plt.close(res["fig"])
     assert "under / over: 0% at 0 / 4% (4 px) at or above 4095 (12-bit max)" in res["info"]
 

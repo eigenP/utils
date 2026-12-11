@@ -659,18 +659,18 @@ def _share(count, total):
     return f"{text} ({count} px)" if count < 1000 or pct < 0.01 else text
 
 
-def _sensor_edges(dtype, hi, sensor_bits=None):
+def _sensor_edges(dtype, hi, bit_depth=None):
     """``(floor, ceiling, label)``: the lowest and highest detector readings, or None.
 
-    The floor is 0. The ceiling is ``2**sensor_bits - 1`` when given; else, for
+    The floor is 0. The ceiling is ``2**bit_depth - 1`` when given; else, for
     integer data, the plane's maximum ``hi`` when that is ``2**k - 1`` with
     ``8 <= k <`` the dtype's bits (4095: a saturated 12-bit camera stored as
     uint16), else the dtype's maximum (65535 for uint16). Floats without
-    ``sensor_bits`` have edges only within [0, 1] (the caller checks the range):
+    ``bit_depth`` have edges only within [0, 1] (the caller checks the range):
     0 and 1.
     """
-    if sensor_bits is not None:
-        return 0, 2**int(sensor_bits) - 1, f" ({int(sensor_bits)}-bit max)"
+    if bit_depth is not None:
+        return 0, 2**int(bit_depth) - 1, f" ({int(bit_depth)}-bit max)"
     if dtype.kind in "iu":
         k_max = int(np.iinfo(dtype).max).bit_length()  # 16 for uint16, 15 for int16
         k = next((k for k in range(8, k_max) if int(hi) == 2**k - 1), k_max)
@@ -678,19 +678,19 @@ def _sensor_edges(dtype, hi, sensor_bits=None):
     return 0, 1, ""
 
 
-def _level_rows(values, dtype, lo, hi, sensor_bits=None):
+def _level_rows(values, dtype, lo, hi, bit_depth=None):
     """Info rows on the levels of a non-RGB plane (``values``: 1D, finite, with minimum
     ``lo`` and maximum ``hi``; ``dtype``: the input's). Booleans get none.
 
-    ``bit depth`` (integer data): bits in use, ``log2`` of the number of levels
+    ``bits in use`` (integer data): ``log2`` of the number of levels
     occupied (exact up to ``_LEVEL_COUNT_MAX`` levels of span, else bounded by the
     span), so 8-bit data stored as uint16 shows ~8 of 16 bits.
 
     ``under / over``: the share of pixels at the detector's floor (0) and at its
     ceiling (:func:`_sensor_edges`), e.g. ``'0% at 0 / 2.9% at 4095 (12-bit max)'``,
     also when it is 0 %. Values beyond an edge count as at it (``'at or above
-    4095'``); above a given ``sensor_bits`` ceiling they also warn, as the
-    setting looks wrong. Floats get the row only with ``sensor_bits`` or within
+    4095'``); above a given ``bit_depth`` ceiling they also warn, as the
+    setting looks wrong. Floats get the row only with ``bit_depth`` or within
     [0, 1].
     """
     rows = []
@@ -703,16 +703,16 @@ def _level_rows(values, dtype, lo, hi, sensor_bits=None):
         span = hi - lo + 1
         if span <= _LEVEL_COUNT_MAX:
             used = int(np.count_nonzero(_level_counts(values, lo, span)))
-            rows.append(("bit depth", f"{math.log2(used):.1f} of {nbits} bits in use "
-                                      f"({used} level{'s' if used != 1 else ''})"))
+            rows.append(("bits in use", f"{math.log2(used):.1f} of {nbits} "
+                                        f"({used} level{'s' if used != 1 else ''})"))
         else:
-            rows.append(("bit depth", f"at most {math.log2(span):.1f} of {nbits} bits in use (span {span} levels)"))
-    elif sensor_bits is None and not (lo >= 0 and hi <= 1):
+            rows.append(("bits in use", f"at most {math.log2(span):.1f} of {nbits} (span {span} levels)"))
+    elif bit_depth is None and not (lo >= 0 and hi <= 1):
         return rows  # float data in other units: no known detector edges
-    floor, ceil, label = _sensor_edges(dtype, hi, sensor_bits)
-    if sensor_bits is not None and hi > ceil:
-        warnings.warn(f"the image has values above 2**sensor_bits - 1 = {ceil} (max {hi:g}): "
-                      f"sensor_bits={int(sensor_bits)} looks too small; they count as 'over'",
+    floor, ceil, label = _sensor_edges(dtype, hi, bit_depth)
+    if bit_depth is not None and hi > ceil:
+        warnings.warn(f"the image has values above 2**bit_depth - 1 = {ceil} (max {hi:g}): "
+                      f"bit_depth={int(bit_depth)} looks too small; they count as 'over'",
                       UserWarning, stacklevel=3)
     n_under = int(np.count_nonzero(values <= floor)) if lo <= floor else 0
     n_over = int(np.count_nonzero(values >= ceil)) if hi >= ceil else 0
@@ -776,7 +776,7 @@ def _integer_bin_edges(lo, hi, bins):
 
 
 def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=None, image_size=4.0,
-                   rgb='auto', index=None, sensor_bits=None, **imshow_kwargs):
+                   rgb='auto', index=None, bit_depth=None, **imshow_kwargs):
     """
     Displays an image, its histogram and an info table, stacked in one column.
 
@@ -801,8 +801,8 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     slice; for integer data the bits in use (``log2`` of the number of
     occupied levels: 8-bit data stored as uint16 show ~8 of 16 bits); the
     percentage of pixels at the detector's lowest and highest readings
-    (``under / over``: at 0 and at ``2**sensor_bits - 1``, see
-    ``sensor_bits``; shown also when 0 %); and, when set
+    (``under / over``: at 0 and at ``2**bit_depth - 1``, see
+    ``bit_depth``; shown also when 0 %); and, when set
     (``vmin``/``vmax``/``gamma``), the display range with
     the fraction of clipped pixels; channels and their metadata coordinates
     (``set_channel_info``) get their own table, with a swatch for a ``color``
@@ -844,15 +844,16 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
         Dims left out keep their middle; negative positions count from the
         end. The info table keeps the full shape and channel metadata
         (slicing the input yourself loses them).
-    sensor_bits : int, optional
-        Bit depth of the detector, for the ``under / over`` row: the share of
-        pixels at 0 (under) and at ``2**sensor_bits - 1`` (over, i.e.
+    bit_depth : int, optional
+        Bit depth of the camera or detector (e.g. 12 for a 12-bit camera,
+        whatever dtype it is stored in), for the ``under / over`` row: the
+        share of pixels at 0 (under) and at ``2**bit_depth - 1`` (over, i.e.
         saturated; 4095 for 12 bits). Default: the plane's maximum when that
         is ``2**k - 1`` (``k >= 8``, e.g. a saturated 12-bit camera stored as
         uint16), else the dtype's maximum (65535 for uint16), so an unsaturated
-        12-bit image reads ``0% at 65535`` unless ``sensor_bits=12`` is given.
-        Floats get the row only with ``sensor_bits`` or within [0, 1] (edges 0
-        and 1). Values above ``2**sensor_bits - 1`` count as over and warn.
+        12-bit image reads ``0% at 65535`` unless ``bit_depth=12`` is given.
+        Floats get the row only with ``bit_depth`` or within [0, 1] (edges 0
+        and 1). Values above ``2**bit_depth - 1`` count as over and warn.
     **imshow_kwargs
         Passed to ``imshow`` (``cmap``, ``vmin``, ``vmax``, ``norm``,
         ``interpolation``, ...). Defaults: ``origin='upper'``, ``cmap='gray'``,
@@ -884,8 +885,8 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     slice, ``(n - 1) // 2`` (was ``n // 2``: channel 1 of 2, 3 of 6); odd
     lengths are unchanged. Info-table keys and channel headers are no longer
     bold (bold Inter is not bundled: it rendered as Inter Regular with a
-    findfont warning). New ``index`` and ``sensor_bits`` arguments; ``bit
-    depth`` and ``under / over`` rows.
+    findfont warning). New ``index`` and ``bit_depth`` arguments; ``bits in
+    use`` and ``under / over`` rows.
     """
     ### SET DEFAULT KWARGS
     imshow_kwargs.setdefault('origin', 'upper')
@@ -893,9 +894,9 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     imshow_kwargs.setdefault('interpolation', 'nearest')
     if rgb not in ('auto', True, False):
         raise ValueError(f"rgb must be 'auto', True or False, got {rgb!r}")
-    if sensor_bits is not None and (isinstance(sensor_bits, (bool, np.bool_))
-                                    or not isinstance(sensor_bits, (int, np.integer)) or sensor_bits < 1):
-        raise ValueError(f"sensor_bits must be a positive integer, got {sensor_bits!r}")
+    if bit_depth is not None and (isinstance(bit_depth, (bool, np.bool_))
+                                    or not isinstance(bit_depth, (int, np.integer)) or bit_depth < 1):
+        raise ValueError(f"bit_depth must be a positive integer, got {bit_depth!r}")
 
     shown = None
     shown_channel = None
@@ -941,8 +942,8 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
         return image
 
     if is_rgb:
-        if gamma != 1 or sensor_bits is not None or any(k in imshow_kwargs for k in ('norm', 'vmin', 'vmax')):
-            raise ValueError("gamma, norm, vmin, vmax and sensor_bits do not apply to an RGB(A) image; "
+        if gamma != 1 or bit_depth is not None or any(k in imshow_kwargs for k in ('norm', 'vmin', 'vmax')):
+            raise ValueError("gamma, norm, vmin, vmax and bit_depth do not apply to an RGB(A) image; "
                              "pass rgb=False to show its slices with a colormap")
         imshow_kwargs.pop('cmap')
 
@@ -950,8 +951,8 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     rows, channels = _image_info(info_src, shown)
 
     dtype = image.dtype
-    if sensor_bits is not None and dtype.kind in "iu" and 2**int(sensor_bits) - 1 > np.iinfo(dtype).max:
-        raise ValueError(f"sensor_bits={sensor_bits}: a {sensor_bits}-bit reading does not fit {dtype} "
+    if bit_depth is not None and dtype.kind in "iu" and 2**int(bit_depth) - 1 > np.iinfo(dtype).max:
+        raise ValueError(f"bit_depth={bit_depth}: a {bit_depth}-bit reading does not fit {dtype} "
                          f"(max {np.iinfo(dtype).max})")
     if image.dtype == bool:
         # numpy cannot subtract booleans (needed by hist and by the stats below)
@@ -1053,7 +1054,7 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     info_lines.append(stats)
     rows.append(("intensity", stats))
     if not is_rgb and stat_vals.size:
-        for key, value in _level_rows(stat_vals, dtype, s_min, s_max, sensor_bits):
+        for key, value in _level_rows(stat_vals, dtype, s_min, s_max, bit_depth):
             info_lines.append(f"{key}: {value}")
             rows.append((key, value))
     if display:
