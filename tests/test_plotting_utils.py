@@ -2231,9 +2231,9 @@ def test_level_counts_and_share_formatting():
 
     Strategy: count uint16, int16 spanning negative values and uint64 near 2**64 (where
     a cast to int64 before subtracting would wrap), with chunks of 7 values; format
-    shares of all, almost all, some and a few pixels.
+    shares of all, almost all, some, few and very few pixels.
     Expected: counts equal np.bincount of (values - min) computed in Python ints;
-    labels '100%', '>99.5%', '25%', '3 px'.
+    shares are always percentages, with the pixel count under 1000 px or 0.01 %.
     """
     from eigenp_utils.plotting_utils import _level_counts, _share
 
@@ -2247,7 +2247,9 @@ def test_level_counts_and_share_formatting():
         np.testing.assert_array_equal(_level_counts(values, lo, span, chunk=7), expected)
 
     assert _share(10, 10) == "100%" and _share(9996, 10000) == ">99.5%"
-    assert _share(1, 4) == "25%" and _share(3, 10**6) == "3 px"
+    assert _share(2500, 10000) == "25%" and _share(250, 1000) == "25% (250 px)"
+    assert _share(1, 4096) == "0.024% (1 px)"
+    assert _share(3, 10**6) == "<0.01% (3 px)" and _share(5000, 10**8) == "<0.01% (5000 px)"
 
 
 def test_describe_image_bit_depth_counts_occupied_levels():
@@ -2276,41 +2278,54 @@ def test_describe_image_bit_depth_counts_occupied_levels():
     assert "bit depth" not in info(np.eye(4, dtype=bool))
 
 
-def test_describe_image_at_limits_flags_saturation_and_zeros():
-    """Verify the 'at limits' row flags pixels at a 2**k - 1 maximum and at 0.
+def test_describe_image_floor_and_ceiling_rows_give_percentages():
+    """Verify the 'floor' and 'ceiling' rows: share of pixels at the minimum and maximum.
 
     Strategy: a uint16 image from a 12-bit camera (100 pixels: 3 at 4095, 5 at 0 as
     padding); the same at the uint16 maximum; one whose maximum (4000) is no detector
-    limit; every int16 value once; a uint8 binary mask; floats with 2 pixels at 1.0
-    and 0.0, and min-max scaled floats (one pixel at each end).
-    Expected: '3% at 4095 (12-bit max), 5% at 0'; '(uint16 max)'; only '5% at 0';
-    '1 px at 32767 (int16 max)' (no zero entry: 0 is not the int16 minimum); no row
-    for the mask and the min-max scaled floats; '2% at 1, 2% at 0'.
+    limit; 10 000 pixels with 2000 at 0; every int16 value once; a constant image; a
+    uint8 binary mask; floats with 2 pixels at 1.0 and 0.0; min-max scaled floats (one
+    pixel at each end); a bool image.
+    Expected: both rows always present (except bool), as percentages with the pixel
+    count under 1000 px; the ceiling tagged 'saturated' only at a 2**k - 1 detector
+    maximum (named by bits or by dtype) or at 1.0 shared by >= 2 float pixels.
     """
     def info(img):
         res = describe_image(img)
         plt.close(res["fig"])
-        return res["info"]
+        return res["info"] + "\n"
 
     cam = np.full(100, 1000, dtype=np.uint16)
     cam[:3], cam[3:8] = 4095, 0
-    assert "at limits: 3% at 4095 (12-bit max), 5% at 0" in info(cam.reshape(10, 10))
+    txt = info(cam.reshape(10, 10))
+    assert "floor: 5% (5 px) at 0\n" in txt
+    assert "ceiling: 3% (3 px) at 4095 (12-bit max, saturated)\n" in txt
     full = cam.copy()
     full[:3] = 65535
-    assert "at limits: 3% at 65535 (uint16 max), 5% at 0" in info(full.reshape(10, 10))
+    assert "ceiling: 3% (3 px) at 65535 (uint16 max, saturated)\n" in info(full.reshape(10, 10))
     dim = cam.copy()
     dim[:3] = 4000
-    assert "at limits: 5% at 0\n" in info(dim.reshape(10, 10)) + "\n"
-    every = np.arange(-32768, 32768, dtype=np.int16).reshape(256, 256)
-    assert "at limits: 1 px at 32767 (int16 max)\n" in info(every) + "\n"
-    assert "at limits" not in info((np.eye(8) > 0).astype(np.uint8))
+    assert "ceiling: 3% (3 px) at 4000\n" in info(dim.reshape(10, 10))
+    many = np.full((100, 100), 500, dtype=np.uint16)
+    many[:20] = 0
+    assert "floor: 20% at 0\n" in info(many)
+    every = info(np.arange(-32768, 32768, dtype=np.int16).reshape(256, 256))
+    assert "floor: <0.01% (1 px) at -32768\n" in every
+    assert "ceiling: <0.01% (1 px) at 32767 (int16 max, saturated)\n" in every
+    const = info(np.full((4, 4), 7, np.uint16))
+    assert "floor: 100% at 7\n" in const and "ceiling: 100% at 7\n" in const
+    mask = info((np.eye(8) > 0).astype(np.uint8))
+    assert "floor: 88% (56 px) at 0\n" in mask and "ceiling: 12% (8 px) at 1\n" in mask
 
     f = np.linspace(0.1, 0.9, 100)
     f[:2], f[2:4] = 1.0, 0.0
-    assert "at limits: 2% at 1, 2% at 0" in info(f.reshape(10, 10))
+    txt = info(f.reshape(10, 10))
+    assert "floor: 2% (2 px) at 0\n" in txt and "ceiling: 2% (2 px) at 1 (saturated)\n" in txt
     g = np.random.default_rng(0).random(100)
     g = (g - g.min()) / (g.max() - g.min())
-    assert "at limits" not in info(g.reshape(10, 10))
+    assert "ceiling: 1% (1 px) at 1\n" in info(g.reshape(10, 10))
+    txt = info(np.eye(4, dtype=bool))
+    assert "floor" not in txt and "ceiling" not in txt
 
 
 def test_describe_image_all_nan_image_has_no_display_range():

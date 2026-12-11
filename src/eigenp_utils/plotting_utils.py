@@ -642,42 +642,46 @@ def _level_counts(values, lo, span, chunk=2**22):
 
 
 def _share(count, total):
-    """Share of pixels for the info table: 2 significant digits, a pixel count below 0.01 %."""
+    """Share of pixels for the info table, always a percentage (2 significant digits),
+    followed by the pixel count when that is below 1000 or the share below 0.01 %:
+    ``'2.9%'``, ``'0.024% (1 px)'``, ``'<0.01% (3 px)'``."""
     if count == total:
         return "100%"
     pct = 100 * count / total
     if pct < 0.01:
-        return f"{count} px"
-    if pct >= 99.5 and count < total:
-        return ">99.5%"  # '.2g' would round to '1e+02%'
-    return f"{pct:.2g}%"
+        text = "<0.01%"
+    elif pct >= 99.5:
+        text = ">99.5%"  # '.2g' would round to '1e+02%'
+    else:
+        text = f"{pct:.2g}%"
+    return f"{text} ({count} px)" if count < 1000 or pct < 0.01 else text
 
 
 def _level_rows(values, dtype, lo, hi):
-    """Info rows on the levels of a non-RGB plane (``values``: 1D, finite; ``dtype``: the input's).
+    """Info rows on the levels of a non-RGB plane (``values``: 1D, finite, with minimum
+    ``lo`` and maximum ``hi``; ``dtype``: the input's). Booleans get none.
 
     ``bit depth`` (integer data): bits in use, ``log2`` of the number of levels
     occupied (exact up to ``_LEVEL_COUNT_MAX`` levels of span, else bounded by the
     span), so 8-bit data stored as uint16 shows ~8 of 16 bits.
 
-    ``at limits``: pixels at a detector maximum ``2**k - 1`` (``8 <= k <=`` the
-    dtype's bits: 4095 for a 12-bit camera, 65535 for uint16) when that is the
-    plane's maximum, and pixels at 0 when that is its minimum (offset clipping or
-    padding). Floats: pixels at exactly 1.0 / 0.0 when they are the maximum /
-    minimum and at least 2 pixels tie (min-max scaling puts single pixels there).
-    Binary images (max <= 1 for integers) and booleans get no rows.
+    ``floor`` and ``ceiling``: the share of pixels at the minimum and at the
+    maximum. A pile-up there means clipping (or, at 0, padding); a single pixel
+    means none. The ceiling is tagged ``saturated`` when the maximum is a detector
+    limit: ``2**k - 1`` with ``8 <= k <=`` the dtype's bits (4095 for a 12-bit
+    camera, 65535 for uint16), or for floats 1.0 with at least 2 pixels there
+    (min-max scaling puts a single pixel at 1.0).
     """
-    rows, parts = [], []
+    rows = []
     n = values.size
-    if n == 0 or dtype == bool:
+    if n == 0 or dtype == bool or dtype.kind not in "iuf":
         return rows
+    counts, tag = None, None
     if dtype.kind in "iu":
-        lo_i, hi_i = int(lo), int(hi)
-        if hi_i <= 1:
-            return rows
+        lo, hi = int(lo), int(hi)
         nbits = dtype.itemsize * 8
-        span = hi_i - lo_i + 1
-        counts = _level_counts(values, lo_i, span) if span <= _LEVEL_COUNT_MAX else None
+        span = hi - lo + 1
+        counts = _level_counts(values, lo, span) if span <= _LEVEL_COUNT_MAX else None
         if counts is not None:
             used = int(np.count_nonzero(counts))
             rows.append(("bit depth", f"{math.log2(used):.1f} of {nbits} bits in use "
@@ -685,22 +689,20 @@ def _level_rows(values, dtype, lo, hi):
         else:
             rows.append(("bit depth", f"at most {math.log2(span):.1f} of {nbits} bits in use (span {span} levels)"))
         k_max = nbits if dtype.kind == "u" else nbits - 1
-        k = next((k for k in range(8, k_max + 1) if hi_i == 2**k - 1), None)
+        k = next((k for k in range(8, k_max + 1) if hi == 2**k - 1), None)
         if k is not None:
-            n_hi = int(counts[-1]) if counts is not None else int(np.count_nonzero(values == hi))
-            parts.append(f"{_share(n_hi, n)} at {hi_i} ({dtype} max)" if k == k_max
-                         else f"{_share(n_hi, n)} at {hi_i} ({k}-bit max)")
-        if lo_i == 0:
-            n_lo = int(counts[0]) if counts is not None else int(np.count_nonzero(values == 0))
-            parts.append(f"{_share(n_lo, n)} at 0")
-    elif dtype.kind == "f":
-        for v, edge in ((1.0, hi), (0.0, lo)):
-            if edge == v:
-                m = int(np.count_nonzero(values == v))
-                if m >= 2:
-                    parts.append(f"{_share(m, n)} at {v:g}")
-    if parts:
-        rows.append(("at limits", ", ".join(parts)))
+            tag = f"{dtype if k == k_max else f'{k}-bit'} max, saturated"
+        n_lo = int(counts[0]) if counts is not None else int(np.count_nonzero(values == lo))
+        n_hi = int(counts[-1]) if counts is not None else int(np.count_nonzero(values == hi))
+        lo_s, hi_s = str(lo), str(hi)
+    else:
+        n_lo = int(np.count_nonzero(values == lo))
+        n_hi = int(np.count_nonzero(values == hi))
+        if hi == 1.0 and n_hi >= 2:
+            tag = "saturated"
+        lo_s, hi_s = f"{lo:.4g}", f"{hi:.4g}"
+    rows.append(("floor", f"{_share(n_lo, n)} at {lo_s}"))
+    rows.append(("ceiling", f"{_share(n_hi, n)} at {hi_s}" + (f" ({tag})" if tag else "")))
     return rows
 
 
@@ -782,10 +784,10 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     pixel sizes and which slice is shown, plus min / max / mean of the shown
     slice; for integer data the bits in use (``log2`` of the number of
     occupied levels: 8-bit data stored as uint16 show ~8 of 16 bits); the
-    share of pixels at the limits (``at limits``: at a detector maximum
-    ``2**k - 1`` such as 4095 for a 12-bit camera or 65535 for uint16 when
-    that is the maximum, i.e. saturated, and at 0 when that is the minimum;
-    for floats at 1.0 / 0.0 when at least 2 pixels tie there); and, when set
+    percentage of pixels at the minimum (``floor``) and at the maximum
+    (``ceiling``), tagged ``saturated`` when the maximum is a detector limit
+    ``2**k - 1`` (4095 for a 12-bit camera, 65535 for uint16; floats: 1.0
+    with at least 2 pixels there); and, when set
     (``vmin``/``vmax``/``gamma``), the display range with
     the fraction of clipped pixels; channels and their metadata coordinates
     (``set_channel_info``) get their own table, with a swatch for a ``color``
@@ -858,8 +860,8 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     slice, ``(n - 1) // 2`` (was ``n // 2``: channel 1 of 2, 3 of 6); odd
     lengths are unchanged. Info-table keys and channel headers are no longer
     bold (bold Inter is not bundled: it rendered as Inter Regular with a
-    findfont warning). New ``index`` argument; ``bit depth`` and ``at limits``
-    rows.
+    findfont warning). New ``index`` argument; ``bit depth``, ``floor`` and
+    ``ceiling`` rows.
     """
     ### SET DEFAULT KWARGS
     imshow_kwargs.setdefault('origin', 'upper')
