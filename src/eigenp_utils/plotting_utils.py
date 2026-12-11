@@ -665,9 +665,10 @@ def _level_rows(values, dtype, lo, hi):
     occupied (exact up to ``_LEVEL_COUNT_MAX`` levels of span, else bounded by the
     span), so 8-bit data stored as uint16 shows ~8 of 16 bits.
 
-    ``floor`` and ``ceiling``: the share of pixels at the minimum and at the
-    maximum. A pile-up there means clipping (or, at 0, padding); a single pixel
-    means none. The ceiling is tagged ``saturated`` when the maximum is a detector
+    ``at min/max``: the share of pixels at the minimum and at the maximum, in
+    one row (``'5% at 0 / 2.9% at 4095 (12-bit max, saturated)'``; a constant
+    image gives one share). A pile-up there means clipping (or, at 0, padding);
+    a single pixel means none. The maximum is tagged ``saturated`` when it is a detector
     limit: ``2**k - 1`` with ``8 <= k <=`` the dtype's bits (4095 for a 12-bit
     camera, 65535 for uint16), or for floats 1.0 with at least 2 pixels there
     (min-max scaling puts a single pixel at 1.0).
@@ -701,8 +702,8 @@ def _level_rows(values, dtype, lo, hi):
         if hi == 1.0 and n_hi >= 2:
             tag = "saturated"
         lo_s, hi_s = f"{lo:.4g}", f"{hi:.4g}"
-    rows.append(("floor", f"{_share(n_lo, n)} at {lo_s}"))
-    rows.append(("ceiling", f"{_share(n_hi, n)} at {hi_s}" + (f" ({tag})" if tag else "")))
+    hi_part = f"{_share(n_hi, n)} at {hi_s}" + (f" ({tag})" if tag else "")
+    rows.append(("at min/max", hi_part if lo == hi else f"{_share(n_lo, n)} at {lo_s} / {hi_part}"))
     return rows
 
 
@@ -784,8 +785,8 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     pixel sizes and which slice is shown, plus min / max / mean of the shown
     slice; for integer data the bits in use (``log2`` of the number of
     occupied levels: 8-bit data stored as uint16 show ~8 of 16 bits); the
-    percentage of pixels at the minimum (``floor``) and at the maximum
-    (``ceiling``), tagged ``saturated`` when the maximum is a detector limit
+    percentage of pixels at the minimum and at the maximum (``at min/max``),
+    the maximum tagged ``saturated`` when it is a detector limit
     ``2**k - 1`` (4095 for a 12-bit camera, 65535 for uint16; floats: 1.0
     with at least 2 pixels there); and, when set
     (``vmin``/``vmax``/``gamma``), the display range with
@@ -860,8 +861,8 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     slice, ``(n - 1) // 2`` (was ``n // 2``: channel 1 of 2, 3 of 6); odd
     lengths are unchanged. Info-table keys and channel headers are no longer
     bold (bold Inter is not bundled: it rendered as Inter Regular with a
-    findfont warning). New ``index`` argument; ``bit depth``, ``floor`` and
-    ``ceiling`` rows.
+    findfont warning). New ``index`` argument; ``bit depth`` and ``at min/max``
+    rows.
     """
     ### SET DEFAULT KWARGS
     imshow_kwargs.setdefault('origin', 'upper')

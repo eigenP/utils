@@ -2278,17 +2278,18 @@ def test_describe_image_bit_depth_counts_occupied_levels():
     assert "bit depth" not in info(np.eye(4, dtype=bool))
 
 
-def test_describe_image_floor_and_ceiling_rows_give_percentages():
-    """Verify the 'floor' and 'ceiling' rows: share of pixels at the minimum and maximum.
+def test_describe_image_at_min_max_row_gives_both_percentages():
+    """Verify the 'at min/max' row: share of pixels at the minimum and at the maximum.
 
     Strategy: a uint16 image from a 12-bit camera (100 pixels: 3 at 4095, 5 at 0 as
     padding); the same at the uint16 maximum; one whose maximum (4000) is no detector
     limit; 10 000 pixels with 2000 at 0; every int16 value once; a constant image; a
     uint8 binary mask; floats with 2 pixels at 1.0 and 0.0; min-max scaled floats (one
     pixel at each end); a bool image.
-    Expected: both rows always present (except bool), as percentages with the pixel
-    count under 1000 px; the ceiling tagged 'saturated' only at a 2**k - 1 detector
-    maximum (named by bits or by dtype) or at 1.0 shared by >= 2 float pixels.
+    Expected: one row with both ends (one share for a constant image; none for bool),
+    as percentages with the pixel count under 1000 px; the maximum tagged 'saturated'
+    only at a 2**k - 1 detector limit (named by bits or by dtype) or at 1.0 shared by
+    >= 2 float pixels.
     """
     def info(img):
         res = describe_image(img)
@@ -2297,35 +2298,29 @@ def test_describe_image_floor_and_ceiling_rows_give_percentages():
 
     cam = np.full(100, 1000, dtype=np.uint16)
     cam[:3], cam[3:8] = 4095, 0
-    txt = info(cam.reshape(10, 10))
-    assert "floor: 5% (5 px) at 0\n" in txt
-    assert "ceiling: 3% (3 px) at 4095 (12-bit max, saturated)\n" in txt
+    assert "at min/max: 5% (5 px) at 0 / 3% (3 px) at 4095 (12-bit max, saturated)\n" in info(cam.reshape(10, 10))
     full = cam.copy()
     full[:3] = 65535
-    assert "ceiling: 3% (3 px) at 65535 (uint16 max, saturated)\n" in info(full.reshape(10, 10))
+    assert "/ 3% (3 px) at 65535 (uint16 max, saturated)\n" in info(full.reshape(10, 10))
     dim = cam.copy()
     dim[:3] = 4000
-    assert "ceiling: 3% (3 px) at 4000\n" in info(dim.reshape(10, 10))
+    assert "at min/max: 5% (5 px) at 0 / 3% (3 px) at 4000\n" in info(dim.reshape(10, 10))
     many = np.full((100, 100), 500, dtype=np.uint16)
     many[:20] = 0
-    assert "floor: 20% at 0\n" in info(many)
+    assert "at min/max: 20% at 0 / 80% at 500\n" in info(many)
     every = info(np.arange(-32768, 32768, dtype=np.int16).reshape(256, 256))
-    assert "floor: <0.01% (1 px) at -32768\n" in every
-    assert "ceiling: <0.01% (1 px) at 32767 (int16 max, saturated)\n" in every
-    const = info(np.full((4, 4), 7, np.uint16))
-    assert "floor: 100% at 7\n" in const and "ceiling: 100% at 7\n" in const
-    mask = info((np.eye(8) > 0).astype(np.uint8))
-    assert "floor: 88% (56 px) at 0\n" in mask and "ceiling: 12% (8 px) at 1\n" in mask
+    assert ("at min/max: <0.01% (1 px) at -32768 / <0.01% (1 px) at 32767 (int16 max, saturated)\n"
+            in every)
+    assert "at min/max: 100% at 7\n" in info(np.full((4, 4), 7, np.uint16))
+    assert "at min/max: 88% (56 px) at 0 / 12% (8 px) at 1\n" in info((np.eye(8) > 0).astype(np.uint8))
 
     f = np.linspace(0.1, 0.9, 100)
     f[:2], f[2:4] = 1.0, 0.0
-    txt = info(f.reshape(10, 10))
-    assert "floor: 2% (2 px) at 0\n" in txt and "ceiling: 2% (2 px) at 1 (saturated)\n" in txt
+    assert "at min/max: 2% (2 px) at 0 / 2% (2 px) at 1 (saturated)\n" in info(f.reshape(10, 10))
     g = np.random.default_rng(0).random(100)
     g = (g - g.min()) / (g.max() - g.min())
-    assert "ceiling: 1% (1 px) at 1\n" in info(g.reshape(10, 10))
-    txt = info(np.eye(4, dtype=bool))
-    assert "floor" not in txt and "ceiling" not in txt
+    assert "at min/max: 1% (1 px) at 0 / 1% (1 px) at 1\n" in info(g.reshape(10, 10))
+    assert "at min/max" not in info(np.eye(4, dtype=bool))
 
 
 def test_describe_image_all_nan_image_has_no_display_range():
