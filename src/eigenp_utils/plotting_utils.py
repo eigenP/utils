@@ -678,7 +678,7 @@ def _sensor_edges(dtype, hi, bit_depth=None):
     return 0, 1, ""
 
 
-def _level_rows(values, dtype, lo, hi, bit_depth=None):
+def _level_rows(values, dtype, lo, hi, bit_depth=None, bit_depth_from="bit_depth"):
     """Info rows on the levels of a non-RGB plane (``values``: 1D, finite, with minimum
     ``lo`` and maximum ``hi``; ``dtype``: the input's). Booleans get none.
 
@@ -690,7 +690,8 @@ def _level_rows(values, dtype, lo, hi, bit_depth=None):
     ceiling (:func:`_sensor_edges`), e.g. ``'0% at 0 / 2.9% at 4095 (12-bit max)'``,
     also when it is 0 %. Values beyond an edge count as at it (``'at or above
     4095'``); above a given ``bit_depth`` ceiling they also warn, as the
-    setting looks wrong. Floats get the row only with ``bit_depth`` or within
+    setting looks wrong (the warning names ``bit_depth_from``, the argument or the
+    DataArray's ``attrs['bit_depth']``). Floats get the row only with ``bit_depth`` or within
     [0, 1].
     """
     rows = []
@@ -712,7 +713,8 @@ def _level_rows(values, dtype, lo, hi, bit_depth=None):
     floor, ceil, label = _sensor_edges(dtype, hi, bit_depth)
     if bit_depth is not None and hi > ceil:
         warnings.warn(f"the image has values above 2**bit_depth - 1 = {ceil} (max {hi:g}): "
-                      f"bit_depth={int(bit_depth)} looks too small; they count as 'over'",
+                      f"{bit_depth_from}={int(bit_depth)} looks too small; they count as 'over'"
+                      + (" (pass bit_depth= to override)" if bit_depth_from != "bit_depth" else ""),
                       UserWarning, stacklevel=3)
     n_under = int(np.count_nonzero(values <= floor)) if lo <= floor else 0
     n_over = int(np.count_nonzero(values >= ceil)) if hi >= ceil else 0
@@ -853,7 +855,12 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
         uint16), else the dtype's maximum (65535 for uint16), so an unsaturated
         12-bit image reads ``0% at 65535`` unless ``bit_depth=12`` is given.
         Floats get the row only with ``bit_depth`` or within [0, 1] (edges 0
-        and 1). Values above ``2**bit_depth - 1`` count as over and warn.
+        and 1). Values above ``2**bit_depth - 1`` count as over and warn. For
+        a DataArray the default is its ``attrs['bit_depth']`` when set
+        (:func:`~eigenp_utils.image_io.load_image` reads it from OME
+        ``SignificantBits`` or Micro-Manager ``BitDepth``; a value that does not
+        fit the dtype is ignored with a warning). A given or read bit depth is
+        listed as ``bit depth`` (``'12 (metadata)'``).
     **imshow_kwargs
         Passed to ``imshow`` (``cmap``, ``vmin``, ``vmax``, ``norm``,
         ``interpolation``, ...). Defaults: ``origin='upper'``, ``cmap='gray'``,
@@ -954,6 +961,24 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     if bit_depth is not None and dtype.kind in "iu" and 2**int(bit_depth) - 1 > np.iinfo(dtype).max:
         raise ValueError(f"bit_depth={bit_depth}: a {bit_depth}-bit reading does not fit {dtype} "
                          f"(max {np.iinfo(dtype).max})")
+    # the camera's bit depth: the argument, else the DataArray's attrs (load_image reads it from
+    # the file's metadata); shown in the table next to the dtype
+    bit_depth_from, bit_depth_row = "bit_depth", None
+    if bit_depth is not None:
+        bit_depth_row = str(int(bit_depth))
+    elif not is_rgb and dtype != bool and getattr(info_src, "attrs", {}).get("bit_depth") is not None:
+        meta = info_src.attrs["bit_depth"]
+        if (isinstance(meta, (int, np.integer)) and not isinstance(meta, (bool, np.bool_)) and meta >= 1
+                and (dtype.kind not in "iu" or 2**int(meta) - 1 <= np.iinfo(dtype).max)):
+            bit_depth, bit_depth_from = int(meta), "attrs['bit_depth']"
+            bit_depth_row = f"{bit_depth} (metadata)"
+        else:
+            warnings.warn(f"attrs['bit_depth']={meta!r} does not fit this {dtype} image; ignored "
+                          "(pass bit_depth= to set it)", UserWarning, stacklevel=2)
+    if bit_depth_row is not None:
+        at = next(i for i, (k, _) in enumerate(rows) if k == "dtype") + 1
+        rows.insert(at, ("bit depth", bit_depth_row))
+        info_lines.insert(info_lines.index(f"dtype: {rows[at - 1][1]}") + 1, f"bit depth: {bit_depth_row}")
     if image.dtype == bool:
         # numpy cannot subtract booleans (needed by hist and by the stats below)
         image = image.astype(np.uint8)
@@ -1054,7 +1079,7 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     info_lines.append(stats)
     rows.append(("intensity", stats))
     if not is_rgb and stat_vals.size:
-        for key, value in _level_rows(stat_vals, dtype, s_min, s_max, bit_depth):
+        for key, value in _level_rows(stat_vals, dtype, s_min, s_max, bit_depth, bit_depth_from):
             info_lines.append(f"{key}: {value}")
             rows.append((key, value))
     if display:

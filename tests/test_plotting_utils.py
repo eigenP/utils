@@ -2352,6 +2352,50 @@ def test_describe_image_bit_depth_is_checked():
     assert "under / over: 0% at 0 / 4% (4 px) at or above 4095 (12-bit max)" in res["info"]
 
 
+def test_describe_image_takes_the_bit_depth_from_dataarray_metadata():
+    """Verify a DataArray's attrs['bit_depth'] (as load_image stores it) sets the over edge.
+
+    Strategy: a uint16 DataArray with attrs bit_depth=12 and no pixel at 4095; the same
+    with bit_depth=14 passed; with values above 4095; with metadata that cannot apply
+    (12 bits on uint8, a string); a plain array with bit_depth given.
+    Expected: the over edge is 4095 and a 'bit depth: 12 (metadata)' row follows dtype;
+    the argument wins ('bit depth: 14'); values above 4095 warn naming attrs['bit_depth'];
+    unusable metadata is ignored with a warning (uint8 max edge, no bit depth row); the
+    plain array lists 'bit depth: 12' in both the table and the text.
+    """
+    xr = pytest.importorskip("xarray")
+    base = np.full((10, 10), 1000, dtype=np.uint16)
+
+    def run(data, attrs=None, **kw):
+        res = describe_image(xr.DataArray(data, dims=("Y", "X"), attrs=attrs or {}), **kw)
+        plt.close(res["fig"])
+        return res
+
+    res = run(base, {"bit_depth": 12})
+    assert "dtype: uint16\nbit depth: 12 (metadata)\n" in res["info"]
+    assert "under / over: 0% at 0 / 0% at 4095 (12-bit max)" in res["info"]
+    drawn = {t.get_text() for t in res["axes"]["Info"].texts}
+    assert {"bit depth", "12 (metadata)"} <= drawn and "bit depth" in res["info_html"]
+    res = run(base, {"bit_depth": 12}, bit_depth=14)
+    assert "bit depth: 14\n" in res["info"] and "at 16383 (14-bit max)" in res["info"]
+
+    high = base.copy()
+    high[0, :2] = 5000
+    with pytest.warns(UserWarning, match=r"attrs\['bit_depth'\]=12 looks too small.*pass bit_depth="):
+        res = run(high, {"bit_depth": 12})
+    assert "2% (2 px) at or above 4095 (12-bit max)" in res["info"]
+
+    for meta, data in ((12, base.astype(np.uint8)), ("12", base)):
+        with pytest.warns(UserWarning, match=r"attrs\['bit_depth'\]=.* ignored"):
+            res = run(data, {"bit_depth": meta})
+        assert "bit depth:" not in res["info"]
+        assert f"({data.dtype} max)" in res["info"]
+
+    res = describe_image(base, bit_depth=12)
+    plt.close(res["fig"])
+    assert "dtype: uint16\nbit depth: 12\n" in res["info"]
+
+
 def test_describe_image_all_nan_image_has_no_display_range():
     """Verify an image without finite values gets no meaningless display range.
 

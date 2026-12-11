@@ -870,6 +870,56 @@ def test_load_image_multiseries_homogeneous_and_heterogeneous(tmp_path):
     assert da_d1.shape == (1, 1, 1, 1, 10, 11) and int(da_d1.values.max()) == 9
 
 
+def test_load_image_reads_the_camera_bit_depth_from_metadata(tmp_path):
+    """Verify attrs['bit_depth'] comes from OME SignificantBits or Micro-Manager BitDepth.
+
+    Strategy: write uint16 OME-TIFFs with SignificantBits 12, 16 (the container depth,
+    as Bio-Formats writes when it does not know the camera's) and none; a plain TIFF; a
+    2-series OME-TIFF with 12 and 14, loaded whole and per series; a uint8 OME-TIFF
+    claiming 12 bits. Feed _tiff_bit_depth stand-ins for a Micro-Manager TIFF (int and
+    str BitDepth) and for malformed OME-XML.
+    Expected: 12 is stored; 16, none, disagreeing series and more bits than the dtype
+    holds give no key; series=1 gives 14; the Micro-Manager stand-ins give 12; the
+    malformed XML gives None instead of an error.
+    """
+    from types import SimpleNamespace
+
+    tifffile = pytest.importorskip("tifffile")
+    from eigenp_utils.image_io import _tiff_bit_depth
+
+    img = np.zeros((2, 8, 9), np.uint16)
+
+    def write(name, bits, data=img, axes="CYX"):
+        meta = {"axes": axes} if bits is None else {"axes": axes, "SignificantBits": bits}
+        tifffile.imwrite(tmp_path / name, data, ome=True, metadata=meta)
+        return tmp_path / name
+
+    assert load_image(write("b12.ome.tif", 12)).attrs["bit_depth"] == 12
+    assert "bit_depth" not in load_image(write("b16.ome.tif", 16)).attrs
+    assert "bit_depth" not in load_image(write("none.ome.tif", None)).attrs
+    tifffile.imwrite(tmp_path / "plain.tif", img)
+    assert "bit_depth" not in load_image(tmp_path / "plain.tif", input_axes="CYX").attrs
+    assert "bit_depth" not in load_image(write("u8.ome.tif", 12, data=img.astype(np.uint8))).attrs
+
+    p_two = tmp_path / "two.ome.tif"
+    with tifffile.TiffWriter(p_two, ome=True) as w:
+        w.write(img, metadata={"axes": "CYX", "SignificantBits": 12})
+        w.write(img, metadata={"axes": "CYX", "SignificantBits": 14})
+    assert "bit_depth" not in load_image(p_two).attrs  # stacked series disagree
+    assert load_image(p_two, series=0).attrs["bit_depth"] == 12
+    assert load_image(p_two, series=1).attrs["bit_depth"] == 14
+
+    def mm(bits):
+        return SimpleNamespace(is_ome=False, ome_metadata=None, series=[None], is_micromanager=True,
+                               micromanager_metadata={"Summary": {"BitDepth": bits}})
+
+    assert _tiff_bit_depth(mm(12), [0], np.uint16) == 12
+    assert _tiff_bit_depth(mm("12"), [0], np.uint16) == 12
+    assert _tiff_bit_depth(mm(16), [0], np.uint16) is None
+    broken = SimpleNamespace(is_ome=True, ome_metadata="<OME><Image", series=[None], is_micromanager=False)
+    assert _tiff_bit_depth(broken, [0], np.uint16) is None
+
+
 def test_load_image_pixel_size_override_and_channel_rename_errors(tmp_path):
     """Verify per-axis ``pixel_sizes`` overrides, rename/``channel_info`` guard, and format/axis errors.
 

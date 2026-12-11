@@ -343,6 +343,40 @@ def _read_tiff_lazy(path, chosen_index, n_series):
     return arrays[0] if len(arrays) == 1 else dsa.stack(arrays)
 
 
+def _tiff_bit_depth(tif, index, dtype):
+    """The camera's bit depth from a TIFF's metadata (int), or None.
+
+    Read from the OME-XML ``SignificantBits`` of the read series' ``Pixels``
+    (of all ``Pixels`` when they cannot be matched to tifffile's series), else
+    from Micro-Manager's ``Summary['BitDepth']``; the values must agree. Kept
+    only for integer data and when below the dtype's bits (12 for uint16):
+    writers such as Bio-Formats put the container depth (16) there when they
+    do not know the camera's, which says nothing. Unreadable metadata gives None.
+    """
+    dtype = np.dtype(dtype)
+    if dtype.kind not in "iu":
+        return None
+    values = []
+    try:
+        if tif.is_ome and tif.ome_metadata:
+            root = ET.fromstring(tif.ome_metadata)
+            ns = {'ome': root.tag.split('}')[0].strip('{')}
+            pixels = root.findall('.//ome:Image/ome:Pixels', ns)
+            if len(pixels) == len(tif.series):  # OME images are tifffile's series, in order
+                pixels = [pixels[i] for i in index]
+            values = [px.get('SignificantBits') for px in pixels]
+        if not any(v not in (None, "") for v in values) and getattr(tif, 'is_micromanager', False):
+            summary = (tif.micromanager_metadata or {}).get('Summary') or {}
+            values = [summary.get('BitDepth')]
+        bits = {int(v) for v in values if v not in (None, "")}
+    except (ET.ParseError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    if len(bits) != 1:
+        return None
+    b = bits.pop()
+    return b if 1 <= b < int(np.iinfo(dtype).max).bit_length() else None
+
+
 def _read_tiff(path, input_axes, series=None, lazy=False):
     with tifffile.TiffFile(path) as tif:
         all_series = list(tif.series)
@@ -360,6 +394,7 @@ def _read_tiff(path, input_axes, series=None, lazy=False):
                 )
         chosen = [all_series[i] for i in index]
         file_axes = chosen[0].axes.upper()
+        bit_depth = _tiff_bit_depth(tif, index, chosen[0].dtype)
         if not lazy:
             data = chosen[0].asarray() if len(chosen) == 1 else np.stack([s.asarray() for s in chosen])
     if lazy:
@@ -381,7 +416,7 @@ def _read_tiff(path, input_axes, series=None, lazy=False):
             f"{Path(path).name}: TIFF axes {axes!r} contain letters outside STCZYX (tifffile uses e.g. 'Q', 'I' "
             "for unknown axes); pass input_axes="
         )
-    return data, get_tiff_voxel_size(path), axes
+    return data, get_tiff_voxel_size(path), axes, bit_depth
 
 
 def load_image(
@@ -446,7 +481,12 @@ def load_image(
     -------
     xr.DataArray
         Dims ``S, T, C, Z, Y, X``; raw file values (no dtype change); physical
-        coordinates where pixel sizes are known; ``attrs["source"]`` for files.
+        coordinates where pixel sizes are known; ``attrs["source"]`` for files,
+        and ``attrs["bit_depth"]`` (the camera's, e.g. 12) when the TIFF's
+        metadata gives one below the dtype's bits (OME ``SignificantBits``,
+        Micro-Manager ``BitDepth``; see :func:`_tiff_bit_depth`).
+        :func:`~eigenp_utils.plotting_utils.describe_image` uses it for its
+        ``under / over`` row.
     """
     attrs = {}
     file_ps = None
@@ -459,7 +499,9 @@ def load_image(
         attrs["source"] = str(path)
         name = path.name.lower()
         if name.endswith((".tif", ".tiff")):
-            data, file_ps, input_axes = _read_tiff(path, input_axes, series, lazy=lazy)
+            data, file_ps, input_axes, bit_depth = _read_tiff(path, input_axes, series, lazy=lazy)
+            if bit_depth is not None:
+                attrs["bit_depth"] = bit_depth
         else:
             raise ValueError(
                 f"unsupported file type: {path.name}; load_image reads .tif/.tiff. For other formats read "
