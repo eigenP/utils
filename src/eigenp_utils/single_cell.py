@@ -12,7 +12,6 @@
 #     "pacmap>=0.7.3",  # optional from here on: the [single-cell] extra
 #     "esda",
 #     "libpysal",
-#     "triku",
 #     "leidenalg",
 #     "adjustText",
 # ]
@@ -42,6 +41,7 @@ import re
 from .plotting_utils import get_nice_number
 from .stats import robust_standardize
 from ._conventions import warn_deprecated
+from ._triku import build_knn_adjacency, triku_scores
 
 logger = logging.getLogger(__name__)
 
@@ -82,18 +82,6 @@ try:
     from esda.moran import Moran
 except ImportError:
     pass  # Allow import to succeed even if dependencies aren't immediately available in dev env
-
-
-
-def _import_triku():
-    """Import triku lazily; its import calls ``warnings.filterwarnings('ignore')``
-    process-wide, so the global warning filters are restored afterwards."""
-    with warnings.catch_warnings():
-        try:
-            import triku
-        except ImportError:
-            return None
-    return triku
 
 try:
     from adjustText import adjust_text
@@ -503,8 +491,23 @@ def preprocess_subset(
 
     # ---------- HVG selection ----------
     if hvg_flavor == "triku":
+        triku_use_rep = use_rep if (use_rep is not None and use_rep in A.obsm) else None
+        if batch_key is not None and triku_use_rep is None:
+            warnings.warn(
+                f"hvg_flavor='triku' does not perform per-batch selection; "
+                f"batch_key={batch_key!r} is ignored (pass a batch-corrected embedding "
+                f"via use_rep= to build Triku's kNN graph in integrated space)."
+            )
         # Run Triku on specified layer (recommended log1p or scvi), then rely on its 'highly_variable' output
-        run_triku(A, layer=X_layer_for_pca, n_features=n_top_genes)
+        run_triku(
+            A,
+            layer=X_layer_for_pca,
+            n_features=n_top_genes,
+            n_neighbors=n_neighbors,
+            n_pcs_for_knn=n_pcs,
+            use_rep=triku_use_rep,
+            random_state=random_state,
+        )
         # Ensure 'highly_variable' column exists for subsetting
         if "triku_highly_variable" in A.var:
             A.var["highly_variable"] = A.var["triku_highly_variable"]
@@ -818,7 +821,7 @@ def plot_clustering_tree(
     # 3. Plotting
     # -----------
     fig, ax = plt.subplots(
-        figsize=(12, len(cluster_keys) * 1.5 + 2)
+        figsize=(12, min(12, len(cluster_keys) * 1.5 + 2))
     )  # Adjust figsize for better readability
 
     # -- Define Colors per Node based on adata.uns --
@@ -2253,7 +2256,7 @@ def _figure_of(axes):
     if axes is None:
         return None
     if isinstance(axes, (list, tuple)):
-        axes = axes[0] if len(axes) else None
+        axes = next(iter(axes), None)
     return getattr(axes, "figure", None)
 
 
@@ -2524,155 +2527,235 @@ def run_triku(
     adata,
     layer: Optional[str] = "log1p",  # <- run Triku on log1p by default
     use_raw: bool = False,
-    n_features: int = 2000,
+    n_features: Optional[int] = 2000,
     n_neighbors: Optional[int] = None,
     n_pcs_for_knn: int = 30,
     max_genes_for_triku: int = 20000,
+    *,
+    use_rep: Optional[str] = None,
+    neighbors_key: Optional[str] = None,
+    dist_conn: Literal["dist", "conn"] = "dist",
+    distance_correction: Literal["median", "mean", "none"] = "median",
+    n_windows: int = 75,
+    min_knn: int = 6,
+    s: float = -0.01,
+    n_divisions: Optional[int] = None,
+    n_bins: int = 64,
+    random_state: int = 0,
 ) -> pd.DataFrame:
     """
-    Run Triku in-place and return a tidy DataFrame with scores.
+    Run Triku kNN Wasserstein feature selection in-place and return a tidy DataFrame.
 
-    To avoid memory issues or warnings with large gene sets, this function:
-      1. Creates a temporary subset of genes (filtering < 3 cells and keeping top
-         `max_genes_for_triku` by total counts).
-      2. Runs Triku on this subset (using a copy to protect the original adata).
-      3. Maps the results back to `adata.var` (setting unselected genes to False/NaN).
+    Uses the in-house pure NumPy/SciPy implementation in :mod:`eigenp_utils._triku`
+    (based on Ascensión et al., *GigaScience* 2022) with exact ``k - 1`` null
+    convolutions, consistent single-pass quantization, scale-invariant float
+    binning, equal-count rolling baseline subtraction, and signed knee detection.
+
+    Workflow:
+      1. Selects the expression matrix (``adata.raw`` aligned to ``adata.var_names``
+         when ``use_raw=True`` and ``adata.raw`` exists; else ``adata.layers[layer]``
+         when ``layer`` is given; else ``adata.X``) and validates non-negativity
+         and finiteness.
+      2. Filters genes on that expression matrix (requiring >= 3 expressing cells
+         and keeping at most ``max_genes_for_triku`` by total expression).
+      3. Uses ``adata.obsp`` from ``neighbors_key`` if given, otherwise builds a
+         fresh kNN graph on an isolated temporary AnnData (from ``use_rep`` if
+         given, else PCA of the filtered expression matrix) without mutating
+         ``adata.obsm`` / ``adata.obsp`` / ``adata.uns``.
+      4. Writes ``triku_highly_variable``, ``triku_distance``, and
+         ``triku_distance_uncorrected`` to ``adata.var`` (filtered-out genes get
+         ``False`` / ``NaN``).
 
     Changed (D07, 2026-11): messages that used to be printed go to the
     ``eigenp_utils.single_cell`` logger (INFO/DEBUG; configure logging to see them);
     those the user can act on are UserWarnings.
+
+    Changed (Triku port, 2026-12): replaced the external ``triku`` dependency with
+    an in-house solver fixing the off-by-one null convolution bias (``k - 1`` vs
+    ``k`` convolutions), quantization truncation mismatch, small-scale float
+    collapse, empty/singleton baseline windows, unsigned knee cutoff, ``layer``/
+    ``.raw`` pre-filtering mismatch, ``csr_array`` / explicit-zero handling,
+    duplicate ``var_names`` mapping, and ``n_features >= n_vars`` crashes.
     """
-    if n_neighbors is None:
-        n_neighbors = pacmap_heuristic_n_neighbors(adata.n_obs)
-    tk = _import_triku()
-    if tk is None:
-        raise ImportError(
-            "The 'triku' package is required for this function. Please install it."
-        )
-
-    # --- 1. Identify genes to process (Heuristic Filtering) ---
-
-    # Calculate basic QC metrics if not present (to filter min_cells and sort by counts)
-    # We do this manually to avoid modifying adata.var with sc.pp.calculate_qc_metrics
-    if sp.issparse(adata.X):
-        n_cells_per_gene = adata.X.getnnz(axis=0)
-        total_counts_per_gene = np.asarray(adata.X.sum(axis=0)).ravel()
-    else:
-        n_cells_per_gene = np.count_nonzero(adata.X, axis=0)
-        total_counts_per_gene = np.asarray(adata.X.sum(axis=0)).ravel()
-
-    # Step A: Filter genes with < 3 cells (temporary)
-    keep_mask = n_cells_per_gene >= 3
-
-    # Step B: If still too many genes, keep top `max_genes_for_triku` by total counts
-    n_remaining = np.sum(keep_mask)
-    if n_remaining > max_genes_for_triku:
-        logger.info(f"Filtering genes for Triku: reducing from {n_remaining} to {max_genes_for_triku} by total counts.")
-        # Get indices of genes that passed the first mask
-        valid_indices = np.where(keep_mask)[0]
-        # Get their counts
-        valid_counts = total_counts_per_gene[valid_indices]
-        # Sort indices by count descending
-        sorted_local_indices = np.argsort(valid_counts)[::-1]
-        # Keep top N
-        top_local_indices = sorted_local_indices[:max_genes_for_triku]
-        # Map back to global indices
-        final_indices = valid_indices[top_local_indices]
-
-        # Create final mask
-        final_mask = np.zeros(adata.n_vars, dtype=bool)
-        final_mask[final_indices] = True
-        keep_mask = final_mask
-
-    # --- 2. Create Temporary Adata for Triku ---
-
-    # We create a copy of the subset to ensure Triku runs in isolation
-    # (protecting original adata from inplace changes like PCA/Neighbors/filtering)
-    adata_triku = adata[:, keep_mask].copy()
-
-    # If a layer is specified (recommended: "log1p"), set it as active for selection/knn
-    if layer is not None:
-        if layer not in adata_triku.layers:
-            # If layer is missing in copy, check original.
-            # Note: slicing adata[:, mask] should preserve layers.
+    # --- 1. Resolve expression source ---
+    if use_raw and adata.raw is not None:
+        X_src = _raw_counts_for_vars(adata)
+    elif layer is not None:
+        if layer not in adata.layers:
             raise KeyError(
                 f"Requested layer '{layer}' not found. Build it before Triku."
             )
-        adata_triku.X = adata_triku.layers[layer].copy()
+        X_src = adata.layers[layer]
+    else:
+        X_src = adata.X
 
-    # Note: Triku works with both raw counts and log-transformed data.
-    # We pass the data as-is from the specified layer.
-    # If the user passed a log-transformed layer (e.g. 'log1p'), we use it directly.
-    # If the user passed 'scvi_normalized' (floats), we use it directly.
-    # We do NOT apply log1p here to avoid double-logging.
+    # Validate non-negativity, finiteness, and compute gene stats on X_src
+    # (never on adata.X when a different layer or .raw was requested).
+    if sp.issparse(X_src):
+        X_clean = sp.csc_matrix(X_src, copy=True)
+        X_clean.sum_duplicates()
+        X_clean.eliminate_zeros()
+        if X_clean.nnz > 0:
+            if not np.all(np.isfinite(X_clean.data)):
+                raise ValueError("Expression matrix contains NaN or infinite values.")
+            if float(X_clean.data.min()) < 0.0:
+                raise ValueError(
+                    "Expression matrix contains negative values; Triku requires non-negative values."
+                )
+        n_cells_per_gene = np.diff(X_clean.indptr)
+        total_counts_per_gene = np.asarray(X_clean.sum(axis=0), dtype=np.float64).ravel()
+    else:
+        X_clean = np.asarray(X_src)
+        if X_clean.ndim != 2:
+            raise ValueError(
+                f"Expected a 2-D expression matrix, got shape {X_clean.shape}."
+            )
+        if not np.all(np.isfinite(X_clean)):
+            raise ValueError("Expression matrix contains NaN or infinite values.")
+        if X_clean.size > 0 and float(np.min(X_clean)) < 0.0:
+            raise ValueError(
+                "Expression matrix contains negative values; Triku requires non-negative values."
+            )
+        n_cells_per_gene = np.count_nonzero(X_clean, axis=0)
+        total_counts_per_gene = np.asarray(X_clean.sum(axis=0), dtype=np.float64).ravel()
 
-    # KNN graph for Triku on the current X (log1p); use PCA for stability/speed
-    # This avoids the earlier "X_pca doesn't exist" issue.
-    # Note: We run this on the *subset* (adata_triku), which is faster.
-    sc.tl.pca(
-        adata_triku,
-        n_comps=min(50, adata_triku.n_vars - 1, adata_triku.n_obs - 1),
-        random_state=0,
-    )
-    # Drop any graph inherited from `adata` (built on another representation, k, or
-    # on more cells before slicing) so Triku sees the graph requested here.
-    for graph_key in ("connectivities", "distances"):
-        adata_triku.obsp.pop(graph_key, None)
-    adata_triku.uns.pop("neighbors", None)
-    ensure_neighbors(
-        adata_triku,
-        n_neighbors=n_neighbors,
-        use_rep=None,
-        n_pcs=min(n_pcs_for_knn, adata_triku.obsm["X_pca"].shape[1]),
-    )
+    # --- 2. Gene pre-filtering (min 3 expressing cells, cap at max_genes_for_triku) ---
+    keep_mask = n_cells_per_gene >= 3
+    n_remaining = int(np.sum(keep_mask))
+    if n_remaining > max_genes_for_triku:
+        logger.info(
+            f"Filtering genes for Triku: reducing from {n_remaining} to "
+            f"{max_genes_for_triku} by total expression."
+        )
+        valid_indices = np.flatnonzero(keep_mask)
+        valid_counts = total_counts_per_gene[valid_indices]
+        top_local = np.argsort(-valid_counts, kind="stable")[:max_genes_for_triku]
+        final_mask = np.zeros(adata.n_vars, dtype=bool)
+        final_mask[valid_indices[top_local]] = True
+        keep_mask = final_mask
 
-    # Run Triku on the subset
-    with warnings.catch_warnings():
-        tk.tl.triku(
-            adata_triku,
-            n_features=n_features,
-            use_raw=use_raw,
+    n_kept = int(np.sum(keep_mask))
+    hv_full = np.zeros(adata.n_vars, dtype=bool)
+    dist_full = np.full(adata.n_vars, np.nan, dtype=np.float64)
+    uncorr_full = np.full(adata.n_vars, np.nan, dtype=np.float64)
+
+    if n_kept == 0 or adata.n_obs < 3:
+        if n_kept > 0:
+            dist_full[keep_mask] = 0.0
+            uncorr_full[keep_mask] = 0.0
+        adata.var["triku_highly_variable"] = hv_full
+        adata.var["triku_distance"] = dist_full
+        adata.var["triku_distance_uncorrected"] = uncorr_full
+        out = pd.DataFrame(
+            {
+                "triku_highly_variable": hv_full[keep_mask],
+                "triku_distance": dist_full[keep_mask],
+            },
+            index=pd.Index(adata.var_names[keep_mask], name="gene"),
+        )
+        return out
+
+    X_sub = X_clean[:, keep_mask]
+
+    # --- 3. Obtain kNN adjacency matrix ---
+    if neighbors_key is not None:
+        if neighbors_key not in adata.uns:
+            raise KeyError(
+                f"neighbors_key={neighbors_key!r} not found in adata.uns. "
+                "Run sc.pp.neighbors() first or pass neighbors_key=None."
+            )
+        nb_uns = adata.uns[neighbors_key]
+        default_dist = "distances" if neighbors_key == "neighbors" else f"{neighbors_key}_distances"
+        default_conn = (
+            "connectivities" if neighbors_key == "neighbors" else f"{neighbors_key}_connectivities"
+        )
+        dist_key = nb_uns.get("distances_key", default_dist)
+        conn_key = nb_uns.get("connectivities_key", default_conn)
+        distances_mat = adata.obsp.get(dist_key)
+        connectivities_mat = adata.obsp.get(conn_key)
+        k_meta = nb_uns.get("params", {}).get("n_neighbors")
+        knn_adj, _ = build_knn_adjacency(
+            distances_mat,
+            connectivities_mat,
+            knn=k_meta,
+            dist_conn=dist_conn,
+        )
+    else:
+        if n_neighbors is None:
+            n_neighbors = pacmap_heuristic_n_neighbors(adata.n_obs)
+        n_neighbors_eff = max(2, min(int(n_neighbors), adata.n_obs - 1))
+
+        if use_rep is not None:
+            if use_rep not in adata.obsm:
+                raise KeyError(f"Requested use_rep='{use_rep}' not found in adata.obsm.")
+            tmp = anndata.AnnData(
+                X=np.zeros((adata.n_obs, 1), dtype=np.float32),
+                obsm={use_rep: np.asarray(adata.obsm[use_rep])},
+            )
+            sc.pp.neighbors(
+                tmp,
+                n_neighbors=n_neighbors_eff,
+                use_rep=use_rep,
+                random_state=random_state,
+            )
+        else:
+            tmp = anndata.AnnData(
+                X=X_sub.tocsr() if sp.issparse(X_sub) else np.asarray(X_sub)
+            )
+            n_comps = min(50, n_kept - 1, adata.n_obs - 1)
+            if n_comps >= 1:
+                sc.tl.pca(tmp, n_comps=n_comps, random_state=random_state)
+                sc.pp.neighbors(
+                    tmp,
+                    n_neighbors=n_neighbors_eff,
+                    n_pcs=min(n_pcs_for_knn, tmp.obsm["X_pca"].shape[1]),
+                    random_state=random_state,
+                )
+            else:
+                sc.pp.neighbors(
+                    tmp,
+                    n_neighbors=n_neighbors_eff,
+                    use_rep="X",
+                    random_state=random_state,
+                )
+
+        knn_adj, _ = build_knn_adjacency(
+            tmp.obsp["distances"],
+            tmp.obsp.get("connectivities"),
+            knn=n_neighbors_eff,
+            dist_conn=dist_conn,
         )
 
-    # --- 3. Map Results Back to Original Adata ---
+    # --- 4. Compute Triku Wasserstein distances & select features ---
+    res = triku_scores(
+        X_sub,
+        knn_adj,
+        n_features=n_features,
+        n_divisions=n_divisions,
+        n_bins=n_bins,
+        s=s,
+        n_windows=n_windows,
+        min_knn=min_knn,
+        distance_correction=distance_correction,
+    )
 
-    # Initialize columns in original adata
-    adata.var["triku_highly_variable"] = False
-    adata.var["triku_distance"] = (
-        np.nan
-    )  # Or 0.0, but NaN distinguishes "not calculated" from "low score"
+    # --- 5. Map results back via boolean keep_mask (safe with duplicate var_names) ---
+    hv_full[keep_mask] = res.highly_variable
+    dist_full[keep_mask] = res.distance
+    uncorr_full[keep_mask] = res.distance_uncorrected
 
-    # Map values from the subset back to the original using index (gene names)
-    # adata_triku.var contains the results. We align by index.
+    adata.var["triku_highly_variable"] = hv_full
+    adata.var["triku_distance"] = dist_full
+    adata.var["triku_distance_uncorrected"] = uncorr_full
 
-    # Update boolean mask
-    # We can rely on pandas index alignment
-    adata.var.update(adata_triku.var[["triku_highly_variable"]])
-    # Note: update works in place. "triku_highly_variable" in adata_triku is likely boolean.
-    # We should ensure the column in adata is boolean (though NaNs might force object/float if not careful, but update handles overlap)
-    # Actually, pandas update doesn't add new rows, it updates existing.
-
-    # For safe updates:
-    # 1. Extract the series
-    hv_series = adata_triku.var["triku_highly_variable"]
-    dist_series = adata_triku.var["triku_distance"]
-
-    # 2. Assign to original adata at the specific gene locations
-    # Using .loc to align by gene name
-    adata.var.loc[hv_series.index, "triku_highly_variable"] = hv_series
-    adata.var.loc[dist_series.index, "triku_distance"] = dist_series
-
-    # Ensure boolean type for highly_variable (NaNs might have cast it to object/float if alignment failed, but we initialized with False)
-    adata.var["triku_highly_variable"] = adata.var["triku_highly_variable"].astype(bool)
-
-    # Construct the return DataFrame
-    # Returning the subset of results (sorted) is usually most useful
-    out = adata.var.loc[
-        adata_triku.var_names, ["triku_highly_variable", "triku_distance"]
-    ].copy()
-    out.index.name = "gene"
-    out.sort_values("triku_distance", ascending=False, inplace=True)
-
+    out = pd.DataFrame(
+        {
+            "triku_highly_variable": res.highly_variable,
+            "triku_distance": res.distance,
+        },
+        index=pd.Index(adata.var_names[keep_mask], name="gene"),
+    )
+    out.sort_values("triku_distance", ascending=False, kind="mergesort", inplace=True)
     return out
 
 
@@ -2696,21 +2779,35 @@ def filter_marker_dict_by_triku(
     """
     Keep only genes selected by Triku (case-insensitive against adata.var_names).
     Kept genes are returned with their adata.var_names spelling; a single gene may be
-    given as a string.
+    given as a string. Exact case matches take precedence over case-insensitive
+    matches, with ties broken deterministically by order in ``adata.var_names``.
     """
-    keep = triku_gene_set(adata, min_score=min_score)
-    # exact names win over case-insensitive matches
-    canonical = {g.lower(): g for g in keep}
-    canonical.update({g: g for g in keep})
+    if "triku_highly_variable" not in adata.var or "triku_distance" not in adata.var:
+        raise RuntimeError("Run `run_triku` first.")
+    mask = adata.var["triku_highly_variable"].astype(bool)
+    if min_score is not None:
+        mask &= adata.var["triku_distance"] >= float(min_score)
+
+    # Iterate in deterministic adata.var_names order; first occurrence wins for
+    # case-insensitive fallback, while exact spellings always win.
+    ordered_kept = list(adata.var_names[mask])
+    canonical_lower: Dict[str, str] = {}
+    for g in ordered_kept:
+        canonical_lower.setdefault(str(g).lower(), g)
+    exact_set = set(ordered_kept)
+
     out = {}
     for t, genes in marker_dict.items():
         if isinstance(genes, str):
             genes = [genes]
         kept = []
         for g in genes:
-            name = canonical.get(g, canonical.get(g.lower()))
-            if name is not None:
-                kept.append(name)
+            if g in exact_set:
+                kept.append(g)
+            else:
+                name = canonical_lower.get(str(g).lower())
+                if name is not None:
+                    kept.append(name)
         out[t] = kept
     return out
 
@@ -4465,7 +4562,7 @@ def barplot_cluster_uncertainty(
     Bar plot of cluster uncertainty.
     """
     df = cluster_df.sort_values("uncertainty").head(top_k)
-    fig, ax = plt.subplots(figsize=(7, 3 + 0.25 * len(df)))
+    fig, ax = plt.subplots(figsize=(7, min(12, 3 + 0.25 * len(df))))
     ax.barh(df.index.astype(str), df["uncertainty"], color="#4444aa")
     ax.invert_yaxis()
     ax.set_xlabel("Uncertainty (lower is better)")

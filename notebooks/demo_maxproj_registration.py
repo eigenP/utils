@@ -221,15 +221,15 @@ def _(CELLS3D_PIXEL_SIZES, corrected_stack, show_zyx_max_slice_interactive):
 @app.cell
 def _(corrected_stack, drifted_stack, plt):
     # Visualize Max Projections
-    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+    fig, axes = plt.subplot_mosaic([["drifted", "corrected"]], figsize=(10, 5))
 
-    axes[0].imshow(drifted_stack.max(axis=0), cmap='inferno')
-    axes[0].set_title("Drifted Stack (Max Proj)")
-    axes[0].axis('off')
+    axes["drifted"].imshow(drifted_stack.max(axis=0), cmap='inferno')
+    axes["drifted"].set_title("Drifted Stack (Max Proj)")
+    axes["drifted"].axis('off')
 
-    axes[1].imshow(corrected_stack.max(axis=0), cmap='inferno')
-    axes[1].set_title("Corrected Stack (Max Proj)")
-    axes[1].axis('off')
+    axes["corrected"].imshow(corrected_stack.max(axis=0), cmap='inferno')
+    axes["corrected"].set_title("Corrected Stack (Max Proj)")
+    axes["corrected"].axis('off')
 
     fig.tight_layout()
     fig

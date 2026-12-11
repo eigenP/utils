@@ -188,11 +188,11 @@ def _(CELLS3D_PIXEL_SIZES, decayed_stack, show_zyx_max_slice_interactive):
 
 @app.cell
 def _(mid_slice, plt, stretched):
-    fig_cs, ax_cs = plt.subplots(1, 2, figsize=(10, 4))
-    ax_cs[0].imshow(mid_slice, cmap='gray')
-    ax_cs[0].set_title("Original (Decayed)")
-    ax_cs[1].imshow(stretched, cmap='gray')
-    ax_cs[1].set_title("Stretched")
+    fig_cs, ax_cs = plt.subplot_mosaic([["original", "stretched"]], figsize=(10, 4))
+    ax_cs["original"].imshow(mid_slice, cmap='gray')
+    ax_cs["original"].set_title("Original (Decayed)")
+    ax_cs["stretched"].imshow(stretched, cmap='gray')
+    ax_cs["stretched"].set_title("Stretched")
     fig_cs.tight_layout()
     fig_cs
     return
