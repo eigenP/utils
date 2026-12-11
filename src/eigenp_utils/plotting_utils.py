@@ -575,12 +575,142 @@ def _middle_index(n):
     return (int(n) - 1) // 2
 
 
-def _rgb_plane(image, shape, strict=False):
+def _slice_positions(index, sizes, coords=None):
+    """Position to show along each extra dim: ``{name: int}`` for ``sizes`` (``{name: length}``, in order).
+
+    ``index`` None: the middle of each (:func:`_middle_index`). Arrays (``coords``
+    None): an int or a tuple, positions along the leading axes in order (a shorter
+    tuple fixes the first ones, the rest keep the middle). DataArrays (``coords``
+    given): a dict ``{dim: position}`` only, since positions in order would land on
+    the singleton S and T of STCZYX; a value that is not an integer is a
+    coordinate label (e.g. a channel name). Negative positions count from the end.
+    """
+    pos = {d: _middle_index(n) for d, n in sizes.items()}
+    if index is None:
+        return pos
+    names = list(sizes)
+    if coords is not None and not isinstance(index, dict):
+        raise TypeError(f"for a DataArray pass index as a dict {{dim: position or label}}, "
+                        f"e.g. {{{'C' if 'C' in names else names[0]!r}: 0}} (dims shown as a slice: {names})" if names else
+                        "index: this DataArray has no dims besides Y and X")
+    if isinstance(index, dict):
+        if coords is None:
+            raise TypeError("index as a dict needs an xarray.DataArray; for an array pass an int "
+                            "or a tuple of ints, one per leading axis")
+        unknown = [d for d in index if d not in sizes]
+        if unknown:
+            raise ValueError(f"index names {unknown}, which are not among the dims shown as a slice {names}")
+        items = list(index.items())
+    else:
+        vals = (index,) if np.ndim(index) == 0 else tuple(index)
+        if len(vals) > len(names):
+            raise ValueError(f"index has {len(vals)} entries but the image has {len(names)} leading "
+                             f"dims {tuple(sizes.values())}")
+        items = list(zip(names, vals))
+    for d, v in items:
+        n = sizes[d]
+        where = f"dim {d!r}" if coords is not None else f"leading axis {d}"
+        if isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_)):
+            if not -n <= int(v) < n:
+                raise IndexError(f"index {int(v)} is out of range for {where} of length {n}")
+            pos[d] = int(v) % n
+        elif coords is not None and d in coords:
+            hits = np.flatnonzero(np.asarray(coords[d].values) == v)
+            if not hits.size:
+                raise ValueError(f"{v!r} is not a coordinate of {where}: {[str(c) for c in coords[d].values]}")
+            pos[d] = int(hits[0])
+        else:
+            raise TypeError(f"index for {where} must be an integer position, got {v!r}")
+    return pos
+
+
+_LEVEL_COUNT_MAX = 2**20  # integer data spanning at most this many levels get exact per-level counts
+
+
+def _level_counts(values, lo, span, chunk=2**22):
+    """Pixel count per integer level ``lo .. lo + span - 1`` of a 1D integer array,
+    with a bincount over chunks (bounded memory)."""
+    counts = np.zeros(span, dtype=np.int64)
+    for s in range(0, values.size, chunk):
+        part = values[s:s + chunk]
+        if part.dtype.kind == "u":
+            part = (part - part.dtype.type(lo)).astype(np.intp)  # x >= lo: no wrap
+        else:
+            part = part.astype(np.int64) - np.int64(lo)  # true result in [0, span): no overflow
+        counts += np.bincount(part, minlength=span)
+    return counts
+
+
+def _share(count, total):
+    """Share of pixels for the info table: 2 significant digits, a pixel count below 0.01 %."""
+    if count == total:
+        return "100%"
+    pct = 100 * count / total
+    if pct < 0.01:
+        return f"{count} px"
+    if pct >= 99.5 and count < total:
+        return ">99.5%"  # '.2g' would round to '1e+02%'
+    return f"{pct:.2g}%"
+
+
+def _level_rows(values, dtype, lo, hi):
+    """Info rows on the levels of a non-RGB plane (``values``: 1D, finite; ``dtype``: the input's).
+
+    ``bit depth`` (integer data): bits in use, ``log2`` of the number of levels
+    occupied (exact up to ``_LEVEL_COUNT_MAX`` levels of span, else bounded by the
+    span), so 8-bit data stored as uint16 shows ~8 of 16 bits.
+
+    ``at limits``: pixels at a detector maximum ``2**k - 1`` (``8 <= k <=`` the
+    dtype's bits: 4095 for a 12-bit camera, 65535 for uint16) when that is the
+    plane's maximum, and pixels at 0 when that is its minimum (offset clipping or
+    padding). Floats: pixels at exactly 1.0 / 0.0 when they are the maximum /
+    minimum and at least 2 pixels tie (min-max scaling puts single pixels there).
+    Binary images (max <= 1 for integers) and booleans get no rows.
+    """
+    rows, parts = [], []
+    n = values.size
+    if n == 0 or dtype == bool:
+        return rows
+    if dtype.kind in "iu":
+        lo_i, hi_i = int(lo), int(hi)
+        if hi_i <= 1:
+            return rows
+        nbits = dtype.itemsize * 8
+        span = hi_i - lo_i + 1
+        counts = _level_counts(values, lo_i, span) if span <= _LEVEL_COUNT_MAX else None
+        if counts is not None:
+            used = int(np.count_nonzero(counts))
+            rows.append(("bit depth", f"{math.log2(used):.1f} of {nbits} bits in use "
+                                      f"({used} level{'s' if used != 1 else ''})"))
+        else:
+            rows.append(("bit depth", f"at most {math.log2(span):.1f} of {nbits} bits in use (span {span} levels)"))
+        k_max = nbits if dtype.kind == "u" else nbits - 1
+        k = next((k for k in range(8, k_max + 1) if hi_i == 2**k - 1), None)
+        if k is not None:
+            n_hi = int(counts[-1]) if counts is not None else int(np.count_nonzero(values == hi))
+            parts.append(f"{_share(n_hi, n)} at {hi_i} ({dtype} max)" if k == k_max
+                         else f"{_share(n_hi, n)} at {hi_i} ({k}-bit max)")
+        if lo_i == 0:
+            n_lo = int(counts[0]) if counts is not None else int(np.count_nonzero(values == 0))
+            parts.append(f"{_share(n_lo, n)} at 0")
+    elif dtype.kind == "f":
+        for v, edge in ((1.0, hi), (0.0, lo)):
+            if edge == v:
+                m = int(np.count_nonzero(values == v))
+                if m >= 2:
+                    parts.append(f"{_share(m, n)} at {v:g}")
+    if parts:
+        rows.append(("at limits", ", ".join(parts)))
+    return rows
+
+
+def _rgb_plane(image, shape, strict=False, index=None):
     """``(plane, leading_index)`` when ``image`` holds RGB(A) in a trailing axis of 3 or 4, else None.
 
     Only uint8 data or floats within [0, 1] count as colour, so a (Y, X, 3) uint16
-    Z stack is not mistaken for RGB. Leading axes beyond (Y, X, 3|4) take their
-    middle index, indexed before conversion (a lazy volume loads one plane).
+    Z stack is not mistaken for RGB. Leading axes beyond (Y, X, 3|4) take
+    ``index`` (default: their middle, see :func:`_slice_positions`), indexed
+    before conversion (a lazy volume loads one plane).
     ``strict`` (``rgb=True``) raises instead of returning None.
     """
     dtype = np.dtype(getattr(image, "dtype", np.float64))
@@ -590,7 +720,13 @@ def _rgb_plane(image, shape, strict=False):
             raise ValueError("rgb=True needs a trailing axis of length 3 or 4 holding uint8 "
                              f"or floats in [0, 1]; got shape {shape}, dtype {dtype}")
         return None
-    lead = tuple(_middle_index(s) for s in shape[:-3])
+    lead_sizes = dict(enumerate(shape[:-3]))
+    try:
+        lead, index_error = tuple(_slice_positions(index, lead_sizes).values()), None
+    except (ValueError, IndexError, TypeError) as e:
+        # floats are colour only if their values are in [0, 1]: check the middle plane
+        # before blaming the index (else it is a stack, which the caller indexes)
+        lead, index_error = tuple(_slice_positions(None, lead_sizes).values()), e
     plane = np.asarray(image[lead + (slice(None),) * 3] if lead else image)
     if dtype.kind == "f":
         finite = plane[np.isfinite(plane)]
@@ -598,6 +734,9 @@ def _rgb_plane(image, shape, strict=False):
             if strict:
                 raise ValueError("rgb=True needs float colour values in [0, 1]")
             return None
+    if index_error is not None:
+        raise type(index_error)(f"{index_error} (shown as RGB(A), the last axis holding the colour; "
+                                "pass rgb=False to index it as a stack)") from None
     return plane, lead
 
 
@@ -619,7 +758,7 @@ def _integer_bin_edges(lo, hi, bins):
 
 
 def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=None, image_size=4.0,
-                   rgb='auto', **imshow_kwargs):
+                   rgb='auto', index=None, **imshow_kwargs):
     """
     Displays an image, its histogram and an info table, stacked in one column.
 
@@ -632,8 +771,8 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
 
     For inputs with more than two dimensions the middle slice of every extra
     dimension is shown, the lower of the two middles for an even length
-    (``(n - 1) // 2``: index 0 of 2 channels, 2 of 6, 1 of 3); it is indexed
-    before conversion to NumPy, so a lazy
+    (``(n - 1) // 2``: index 0 of 2 channels, 2 of 6, 1 of 3), unless ``index``
+    picks another; it is indexed before conversion to NumPy, so a lazy
     (dask, zarr, memmap) volume loads only that plane. A DataArray shows its
     dims named Y and X (case-insensitive; else its last two dims). An array
     whose trailing axis of length 3 or 4 holds uint8 or floats in [0, 1] is
@@ -641,7 +780,13 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     :func:`color_coded_projection`. The info table lists
     the shape and dtype, or for an ``xarray.DataArray`` (e.g. STCZYX from ``image_io``) the source, dims,
     pixel sizes and which slice is shown, plus min / max / mean of the shown
-    slice and, when set (``vmin``/``vmax``/``gamma``), the display range with
+    slice; for integer data the bits in use (``log2`` of the number of
+    occupied levels: 8-bit data stored as uint16 show ~8 of 16 bits); the
+    share of pixels at the limits (``at limits``: at a detector maximum
+    ``2**k - 1`` such as 4095 for a 12-bit camera or 65535 for uint16 when
+    that is the maximum, i.e. saturated, and at 0 when that is the minimum;
+    for floats at 1.0 / 0.0 when at least 2 pixels tie there); and, when set
+    (``vmin``/``vmax``/``gamma``), the display range with
     the fraction of clipped pixels; channels and their metadata coordinates
     (``set_channel_info``) get their own table, with a swatch for a ``color``
     entry and the shown channel highlighted.
@@ -672,6 +817,16 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
         ``True``: require such an image (ValueError otherwise). ``False``:
         always slice the leading axes. DataArrays are never treated as RGB.
         ``gamma``, ``norm``, ``vmin`` and ``vmax`` do not apply to colour.
+    index : int, tuple or dict, optional
+        Which slice of the extra dimensions to show (default: the middle of
+        each). An array: an int or a tuple of positions along the leading
+        axes in order, a shorter tuple fixing the first ones; e.g.
+        ``index=0`` for channel 0 of a (C, Y, X) array, ``index=(1, 20)`` for
+        (C, Z, Y, X). A DataArray: a dict ``{dim: position}``, where a dim
+        with coordinates also takes a label, e.g. ``{"C": "GFP", "Z": 20}``.
+        Dims left out keep their middle; negative positions count from the
+        end. The info table keeps the full shape and channel metadata
+        (slicing the input yourself loses them).
     **imshow_kwargs
         Passed to ``imshow`` (``cmap``, ``vmin``, ``vmax``, ``norm``,
         ``interpolation``, ...). Defaults: ``origin='upper'``, ``cmap='gray'``,
@@ -703,7 +858,8 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     slice, ``(n - 1) // 2`` (was ``n // 2``: channel 1 of 2, 3 of 6); odd
     lengths are unchanged. Info-table keys and channel headers are no longer
     bold (bold Inter is not bundled: it rendered as Inter Regular with a
-    findfont warning).
+    findfont warning). New ``index`` argument; ``bit depth`` and ``at limits``
+    rows.
     """
     ### SET DEFAULT KWARGS
     imshow_kwargs.setdefault('origin', 'upper')
@@ -715,11 +871,12 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
     shown = None
     shown_channel = None
     is_rgb = False
+    which = "middle " if index is None else ""
     if hasattr(image, "dims") and hasattr(image, "isel"):
         da = image
         ydim, xdim = _yx_dims(da.dims)
         extra = [d for d in da.dims if d not in (ydim, xdim)]
-        sel = {d: _middle_index(da.sizes[d]) for d in extra}
+        sel = _slice_positions(index, {d: da.sizes[d] for d in extra}, coords=da.coords)
         if sel:
             parts = []
             for d, i in sel.items():
@@ -735,17 +892,19 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
             image = np.asarray(image)  # e.g. nested Python lists
         im_shape = tuple(image.shape)
         if rgb is not False:
-            candidate = _rgb_plane(image, im_shape, strict=rgb is True)
+            candidate = _rgb_plane(image, im_shape, strict=rgb is True, index=index)
             if candidate is not None:
                 image, lead = candidate
                 is_rgb = True
                 shown = ("RGBA" if im_shape[-1] == 4 else "RGB") + (
-                    f", middle slice {lead} of the leading dims" if lead else "")
+                    f", {which}slice {lead} of the leading dims" if lead else "")
+        if not is_rgb:
+            pos = _slice_positions(index, dict(enumerate(im_shape[:-2])))
         if not is_rgb and len(im_shape) > 2:
-            middle_indices = [_middle_index(s) for s in im_shape[:-2]]
-            shown = "middle slice " + str(tuple(middle_indices)) + " of the leading dims"
+            lead = tuple(pos.values())
+            shown = f"{which}slice {lead} of the leading dims"
             # index before converting: a lazy (dask/zarr/memmap) volume loads one plane only
-            image = image[tuple(middle_indices + [slice(None), slice(None)])]
+            image = image[lead + (slice(None), slice(None))]
         image = np.asarray(image)
         info_src = (im_shape, image.dtype)  # no full-shape stand-in array
 
@@ -773,7 +932,8 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
         finite = image[np.isfinite(image)] if image.dtype.kind in "fc" else image.ravel()
         stat_vals = finite
     if stat_vals.size:
-        stats = f"min {stat_vals.min():.4g}  max {stat_vals.max():.4g}  mean {stat_vals.mean():.4g}"
+        s_min, s_max = stat_vals.min(), stat_vals.max()
+        stats = f"min {s_min:.4g}  max {s_max:.4g}  mean {stat_vals.mean():.4g}"
     else:
         stats = "no finite values"
 
@@ -860,6 +1020,10 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
 
     info_lines.append(stats)
     rows.append(("intensity", stats))
+    if not is_rgb and stat_vals.size:
+        for key, value in _level_rows(stat_vals, dtype, s_min, s_max):
+            info_lines.append(f"{key}: {value}")
+            rows.append((key, value))
     if display:
         info_lines.append(f"display: {display}")
         rows.append(("display", display))

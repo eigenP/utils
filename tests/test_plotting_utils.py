@@ -2141,6 +2141,178 @@ def test_describe_image_info_table_is_bold_only_in_monospace():
         plt.close(res["fig"])
 
 
+def test_describe_image_index_selects_the_slice_and_keeps_the_metadata():
+    """Verify index= picks the shown slice of arrays, RGB stacks and DataArrays.
+
+    Strategy: a (C=2, Z=5, Y, X) array whose planes hold 10*c + z, indexed with an int,
+    a short tuple, a full tuple with a negative entry; an RGB stack; a 2-channel
+    DataArray indexed by position and by channel name.
+    Expected: the returned plane is the one asked for (dims left out keep the middle),
+    the info drops 'middle' and still lists the full shape, the RGB stack shows the
+    asked frame, and the DataArray shows and highlights the asked channel.
+    """
+    c, z = np.meshgrid(np.arange(2), np.arange(5), indexing="ij")
+    img = np.broadcast_to((10 * c + z)[..., None, None], (2, 5, 4, 6)).astype(np.uint16)
+    for index, value in [(1, 12), ((0,), 2), ((1, -1), 14), ((0, 0), 0)]:
+        assert np.all(describe_image(img, index=index, return_image_only=True) == value), index
+    res = describe_image(img, index=(1, 3))
+    try:
+        assert "shown: slice (1, 3) of the leading dims" in res["info"]
+        assert "shape: (2, 5, 4, 6)" in res["info"]
+        assert np.all(res["axes"]["Image"].images[0].get_array() == 13)
+    finally:
+        plt.close(res["fig"])
+
+    rgb = np.zeros((3, 4, 5, 3), dtype=np.uint8)
+    rgb[2] = 200
+    res = describe_image(rgb, index=2)
+    try:
+        assert "shown: RGB, slice (2,) of the leading dims" in res["info"]
+        assert np.all(res["axes"]["Image"].images[0].get_array() == 200)
+    finally:
+        plt.close(res["fig"])
+
+    xr = pytest.importorskip("xarray")
+    da = xr.DataArray(np.arange(2.0)[:, None, None] * np.ones((2, 4, 5)), dims=("C", "Y", "X"),
+                      coords={"C": ["BF", "GFP"]})
+    assert np.all(describe_image(da, index={"C": 1}, return_image_only=True) == 1)
+    assert np.all(describe_image(da, index={"C": -2}, return_image_only=True) == 0)
+    res = describe_image(da, index={"C": "GFP"})
+    try:
+        assert "shown: C=GFP" in res["info"]
+        assert "&#9664; shown" in res["info_html"]
+        texts = {t.get_text(): t for t in res["axes"]["Info"].texts}
+        assert texts["GFP"].get_fontweight() == "bold" and texts["BF"].get_fontweight() == "normal"
+    finally:
+        plt.close(res["fig"])
+
+
+def test_describe_image_index_rejects_what_it_cannot_show():
+    """Verify index= errors name the problem instead of showing another slice.
+
+    Strategy: out-of-range, too long, dict-for-array and bool indices on an array; an
+    index on a 2D image and on an RGB image without leading axes; a positional index,
+    an unknown dim and an unknown label on a DataArray; a float (5, 16, 3) stack with
+    values above 1 (not colour) indexed along its first axis.
+    Expected: IndexError / ValueError / TypeError with the dim and its length or the
+    valid names; the RGB error points to rgb=False; the float stack is sliced.
+    """
+    img = np.zeros((2, 4, 5), dtype=np.uint16)
+    with pytest.raises(IndexError, match="out of range for leading axis 0 of length 2"):
+        describe_image(img, index=2)
+    with pytest.raises(ValueError, match="2 entries but the image has 1 leading dims"):
+        describe_image(img, index=(0, 1))
+    with pytest.raises(TypeError, match="dict needs an xarray.DataArray"):
+        describe_image(img, index={0: 1})
+    with pytest.raises(TypeError, match="integer position"):
+        describe_image(img, index=True)
+    with pytest.raises(ValueError, match="0 leading dims"):
+        describe_image(img[0], index=0)
+    with pytest.raises(ValueError, match="rgb=False"):
+        describe_image(np.zeros((4, 5, 3), dtype=np.uint8), index=0)
+
+    stack = np.random.default_rng(0).random((5, 16, 3)) * 10
+    np.testing.assert_array_equal(describe_image(stack, index=2, return_image_only=True), stack[2])
+
+    xr = pytest.importorskip("xarray")
+    da = xr.DataArray(np.zeros((2, 3, 4, 5)), dims=("C", "Z", "Y", "X"), coords={"C": ["BF", "GFP"]})
+    with pytest.raises(TypeError, match=r"pass index as a dict .*'C': 0"):
+        describe_image(da, index=1)
+    with pytest.raises(ValueError, match=r"\['Q'\].*\['C', 'Z'\]"):
+        describe_image(da, index={"Q": 0})
+    with pytest.raises(ValueError, match=r"'RFP' is not a coordinate of dim 'C': \['BF', 'GFP'\]"):
+        describe_image(da, index={"C": "RFP"})
+    with pytest.raises(IndexError, match="dim 'Z' of length 3"):
+        describe_image(da, index={"Z": 3})
+
+
+def test_level_counts_and_share_formatting():
+    """Verify the chunked per-level counts against np.bincount and the share labels.
+
+    Strategy: count uint16, int16 spanning negative values and uint64 near 2**64 (where
+    a cast to int64 before subtracting would wrap), with chunks of 7 values; format
+    shares of all, almost all, some and a few pixels.
+    Expected: counts equal np.bincount of (values - min) computed in Python ints;
+    labels '100%', '>99.5%', '25%', '3 px'.
+    """
+    from eigenp_utils.plotting_utils import _level_counts, _share
+
+    rng = np.random.default_rng(0)
+    for values in (rng.integers(100, 140, 50).astype(np.uint16),
+                   rng.integers(-32768, -32700, 50).astype(np.int16),
+                   (np.uint64(2**64 - 1) - rng.integers(0, 9, 50).astype(np.uint64))):
+        lo = int(values.min())
+        span = int(values.max()) - lo + 1
+        expected = np.bincount([int(v) - lo for v in values], minlength=span)
+        np.testing.assert_array_equal(_level_counts(values, lo, span, chunk=7), expected)
+
+    assert _share(10, 10) == "100%" and _share(9996, 10000) == ">99.5%"
+    assert _share(1, 4) == "25%" and _share(3, 10**6) == "3 px"
+
+
+def test_describe_image_bit_depth_counts_occupied_levels():
+    """Verify the 'bit depth' row: log2 of the occupied integer levels, not of the span.
+
+    Strategy: 8-bit data scaled by 257 into uint16 (every level 0..255 once per row);
+    every int16 value once (65536 pixels, negative values included); a constant image;
+    an int32 image spanning more than 2**20 levels; float and bool images.
+    Expected: '8.0 of 16 bits in use (256 levels)' (span 0..65535 but 256 levels);
+    '16.0 of 16 bits in use (65536 levels)'; '0.0 of 16 bits in use (1 level)';
+    'at most ...' for the wide int32; no row for float and bool.
+    """
+    def info(img):
+        res = describe_image(img)
+        plt.close(res["fig"])
+        return res["info"]
+
+    up = (np.tile(np.arange(256), (4, 1)) * 257).astype(np.uint16)
+    assert "bit depth: 8.0 of 16 bits in use (256 levels)" in info(up)
+    every = np.arange(-32768, 32768, dtype=np.int16).reshape(256, 256)
+    assert "bit depth: 16.0 of 16 bits in use (65536 levels)" in info(every)
+    assert "bit depth: 0.0 of 16 bits in use (1 level)" in info(np.full((4, 4), 7, np.uint16))
+    wide = np.array([[-2**30, 0], [5, 2**30]], dtype=np.int32)
+    assert "bit depth: at most 31.0 of 32 bits in use (span 2147483649 levels)" in info(wide)
+    assert "bit depth" not in info(np.random.default_rng(0).random((8, 8)))
+    assert "bit depth" not in info(np.eye(4, dtype=bool))
+
+
+def test_describe_image_at_limits_flags_saturation_and_zeros():
+    """Verify the 'at limits' row flags pixels at a 2**k - 1 maximum and at 0.
+
+    Strategy: a uint16 image from a 12-bit camera (100 pixels: 3 at 4095, 5 at 0 as
+    padding); the same at the uint16 maximum; one whose maximum (4000) is no detector
+    limit; every int16 value once; a uint8 binary mask; floats with 2 pixels at 1.0
+    and 0.0, and min-max scaled floats (one pixel at each end).
+    Expected: '3% at 4095 (12-bit max), 5% at 0'; '(uint16 max)'; only '5% at 0';
+    '1 px at 32767 (int16 max)' (no zero entry: 0 is not the int16 minimum); no row
+    for the mask and the min-max scaled floats; '2% at 1, 2% at 0'.
+    """
+    def info(img):
+        res = describe_image(img)
+        plt.close(res["fig"])
+        return res["info"]
+
+    cam = np.full(100, 1000, dtype=np.uint16)
+    cam[:3], cam[3:8] = 4095, 0
+    assert "at limits: 3% at 4095 (12-bit max), 5% at 0" in info(cam.reshape(10, 10))
+    full = cam.copy()
+    full[:3] = 65535
+    assert "at limits: 3% at 65535 (uint16 max), 5% at 0" in info(full.reshape(10, 10))
+    dim = cam.copy()
+    dim[:3] = 4000
+    assert "at limits: 5% at 0\n" in info(dim.reshape(10, 10)) + "\n"
+    every = np.arange(-32768, 32768, dtype=np.int16).reshape(256, 256)
+    assert "at limits: 1 px at 32767 (int16 max)\n" in info(every) + "\n"
+    assert "at limits" not in info((np.eye(8) > 0).astype(np.uint8))
+
+    f = np.linspace(0.1, 0.9, 100)
+    f[:2], f[2:4] = 1.0, 0.0
+    assert "at limits: 2% at 1, 2% at 0" in info(f.reshape(10, 10))
+    g = np.random.default_rng(0).random(100)
+    g = (g - g.min()) / (g.max() - g.min())
+    assert "at limits" not in info(g.reshape(10, 10))
+
+
 def test_describe_image_all_nan_image_has_no_display_range():
     """Verify an image without finite values gets no meaningless display range.
 
