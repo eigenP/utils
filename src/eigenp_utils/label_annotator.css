@@ -1,56 +1,58 @@
-.lbl-annot { font: 12px/1.4 system-ui, sans-serif; color: #ddd; background: #1e1e1e; padding: 6px; border-radius: 6px; max-width: 100%; }
+/* Light theme, always white: it does not follow the host's or the OS's dark mode
+   (color-scheme: light keeps native controls light). Changed (2026-12): it was dark (#1e1e1e). */
+.lbl-annot { color-scheme: light; font: 12px/1.4 system-ui, sans-serif; color: #222; background: #fff; padding: 6px; border-radius: 6px; max-width: 100%; }
 .lbl-annot input, .lbl-annot select, .lbl-annot button { font: inherit; }
 .lbl-toolbar, .lbl-zrow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 4px; }
 .lbl-main { display: flex; align-items: flex-start; gap: 6px; }
 .lbl-main > .lbl-viewport { flex: 1 1 0; min-width: 0; width: auto; }
 .lbl-channels { display: flex; flex-direction: column; gap: 6px; flex: none; width: 210px; max-height: 80vh; overflow-y: auto; }
-.lbl-chan { display: flex; flex-direction: column; gap: 1px; padding: 3px 4px; background: #262626; border-radius: 4px; }
+.lbl-chan { display: flex; flex-direction: column; gap: 1px; padding: 3px 4px; background: #f3f3f3; border: 1px solid #ddd; border-radius: 4px; }
 .lbl-chan-head { display: flex; align-items: center; gap: 4px; }
-.lbl-sl { display: flex; align-items: center; gap: 4px; color: #aaa; }
+.lbl-sl { display: flex; align-items: center; gap: 4px; color: #666; }
 .lbl-sl > span { width: 22px; font-size: 11px; }
 .lbl-sl input[type="range"] { flex: 1; min-width: 0; width: auto; }
 .lbl-group { display: inline-flex; align-items: center; gap: 4px; margin-right: 12px; }
 .lbl-step { padding: 0 8px; font-size: 14px; line-height: 18px; }
-.lbl-zlabel { min-width: 52px; font-family: ui-monospace, monospace; color: #9cf; }
-.lbl-stack { max-width: 240px; background: #333; color: #ddd; border: 1px solid #555; border-radius: 4px; }
-.lbl-btn { background: #333; color: #ddd; border: 1px solid #555; border-radius: 4px; padding: 2px 8px; cursor: pointer; }
-.lbl-btn:hover { background: #444; }
+.lbl-zlabel { min-width: 52px; font-family: ui-monospace, monospace; color: #1a5fb4; }
+.lbl-stack { max-width: 240px; background: #fff; color: #222; border: 1px solid #ccc; border-radius: 4px; }
+.lbl-btn { background: #e0e0e0; color: #333; border: 1px solid #999; border-radius: 4px; padding: 2px 8px; cursor: pointer; }
+.lbl-btn:hover { background: #ccc; }
 .lbl-btn.lbl-active { background: #2d6cdf; border-color: #2d6cdf; color: #fff; }
-.lbl-sep { width: 1px; height: 18px; background: #555; margin: 0 4px; }
+.lbl-sep { width: 1px; height: 18px; background: #ccc; margin: 0 4px; }
 .lbl-label { width: 64px; }
 .lbl-radius, .lbl-opacity { width: 80px; }
 .lbl-toggle { display: inline-flex; align-items: center; gap: 2px; margin-left: 4px; }
 .lbl-chan input[type="color"] { width: 26px; height: 20px; padding: 0; border: none; background: none; }
 .lbl-cname { min-width: 64px; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lbl-z { width: min(40vw, 420px); min-width: 120px; }
-.lbl-viewport { position: relative; overflow: hidden; width: 100%; min-height: 128px; background: #000; outline: none; cursor: crosshair; touch-action: none; user-select: none; }
+.lbl-viewport { position: relative; overflow: hidden; width: 100%; min-height: 128px; background: #f0f0f0; outline: none; cursor: crosshair; touch-action: none; user-select: none; }
 .lbl-viewport:focus { box-shadow: 0 0 0 1px #2d6cdf inset; }
 .lbl-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .lbl-stage canvas { position: absolute; left: 0; top: 0; image-rendering: pixelated; }
-.lbl-status { color: #aaa; min-height: 16px; margin-top: 4px; font-family: ui-monospace, monospace; }
-.lbl-extent { color: #9cf; font-family: ui-monospace, monospace; margin-left: 4px; }
-.lbl-help { color: #888; border: 1px solid #555; border-radius: 50%; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; cursor: help; margin-left: 4px; }
-.lbl-counts { color: #8c8; min-height: 16px; font-family: ui-monospace, monospace; }
-.lbl-btn[data-tool="background"].lbl-active { background: #666; border-color: #888; }
-.lbl-val { min-width: 38px; text-align: right; font: 10px/1 ui-monospace, monospace; color: #9cf; }
+.lbl-status { color: #666; min-height: 16px; margin-top: 4px; font-family: ui-monospace, monospace; }
+.lbl-extent { color: #1a5fb4; font-family: ui-monospace, monospace; margin-left: 4px; }
+.lbl-help { color: #666; border: 1px solid #999; border-radius: 50%; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; cursor: help; margin-left: 4px; }
+.lbl-counts { color: #2e7d32; min-height: 16px; font-family: ui-monospace, monospace; }
+.lbl-btn[data-tool="background"].lbl-active { background: #666; border-color: #666; color: #fff; }
+.lbl-val { min-width: 38px; text-align: right; font: 10px/1 ui-monospace, monospace; color: #1a5fb4; }
 /* a requested stack's slice has not arrived yet: the shown slice is stale and edits are refused */
 .lbl-annot.lbl-loading .lbl-viewport { cursor: progress; }
 .lbl-annot.lbl-loading .lbl-stage { opacity: 0.5; }
 /* the labels layer's row in the channel panel (show_labels, opacity) */
-.lbl-chan-labels { border-top: 1px solid #444; }
+.lbl-chan-labels { border-top: 1px solid #ccc; }
 .lbl-chan-labels.lbl-off .lbl-sl, .lbl-chan-labels.lbl-off .lbl-cname { opacity: 0.5; }
 .lbl-swatch-labels { width: 26px; height: 14px; border-radius: 2px; background: linear-gradient(90deg, #e6194b, #3cb44b, #4363d8, #f58231); }
 /* solo circle per channel: hollow ring in the channel colour, filled while that channel is the solo */
-.lbl-solo { flex: none; width: 13px; height: 13px; padding: 0; border-radius: 50%; border: 2px solid var(--lbl-solo-col, #ddd); background: transparent; cursor: pointer; opacity: 0.7; }
-.lbl-solo:hover { opacity: 1; box-shadow: 0 0 0 2px #555; }
-.lbl-solo.lbl-solo-on { background: var(--lbl-solo-col, #ddd); opacity: 1; box-shadow: 0 0 0 2px #2d6cdf; }
+.lbl-solo { flex: none; width: 13px; height: 13px; padding: 0; border-radius: 50%; border: 2px solid var(--lbl-solo-col, #666); background: transparent; cursor: pointer; opacity: 0.7; }
+.lbl-solo:hover { opacity: 1; box-shadow: 0 0 0 2px #bbb; }
+.lbl-solo.lbl-solo-on { background: var(--lbl-solo-col, #666); opacity: 1; box-shadow: 0 0 0 2px #2d6cdf; }
 /* the solo row stands out; rows not displayed are dimmed (their circle stays clickable at full strength) */
-.lbl-chan.lbl-chan-solo { box-shadow: inset 3px 0 0 #2d6cdf; background: #2b3240; }
+.lbl-chan.lbl-chan-solo { box-shadow: inset 3px 0 0 #2d6cdf; background: #e3ecfb; }
 .lbl-chan.lbl-chan-off .lbl-sl, .lbl-chan.lbl-chan-off .lbl-cname, .lbl-chan.lbl-chan-off input[type="color"], .lbl-chan.lbl-chan-off input[type="checkbox"] { opacity: 0.45; }
 /* ortho mode: three panels in the stage (physical aspect), an overlay for crosshairs / brush ring */
 .lbl-panel { position: absolute; left: 0; top: 0; }
 .lbl-overlay { position: absolute; left: 0; top: 0; pointer-events: none; }
-.lbl-poslabel { min-width: 52px; font-family: ui-monospace, monospace; color: #9cf; }
+.lbl-poslabel { min-width: 52px; font-family: ui-monospace, monospace; color: #1a5fb4; }
 .lbl-pos { width: min(18vw, 200px); min-width: 80px; }
 .lbl-annot .lbl-orthomap { vertical-align: middle; margin-right: 8px; flex: none; }
 .lbl-annot .lbl-axisname { font-weight: 600; }
