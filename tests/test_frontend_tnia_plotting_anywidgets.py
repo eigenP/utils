@@ -840,7 +840,7 @@ def test_frontend_controls_fit_beside_or_below_the_image_at_200_dpi(page, static
     Expected outcome: the PNG's natural width is figsize x 100 px (not x 200);
     no horizontal page overflow and every button / input / slider thumb lies
     inside the viewport (the row wraps and the image shrinks); the widget
-    root carries the dark theme (dark background, light text).
+    root carries the white theme (white background, dark text).
     """
     for width in (1100, 700):
         page.set_viewport_size({"width": width, "height": 900})
@@ -867,7 +867,7 @@ def test_frontend_controls_fit_beside_or_below_the_image_at_200_dpi(page, static
         assert m["shown"] <= width, m
         bg = [int(v) for v in m["bg"][m["bg"].index("(") + 1:-1].split(",")[:3]]
         fg = [int(v) for v in m["fg"][m["fg"].index("(") + 1:-1].split(",")[:3]]
-        assert max(bg) < 60 and min(fg) > 180, m
+        assert min(bg) == 255 and max(fg) < 80, m
 
 
 def test_frontend_c_key_needs_hover_no_modifier_and_no_text_box(page, static_widget_server):
@@ -1042,19 +1042,19 @@ def test_frontend_channel_rows_show_names_and_only_the_controls_that_act(page, s
     assert labels[1][1:] == [1, 3]
 
 
-def test_frontend_iso_scatter_has_the_dark_theme_and_an_export_status_line(page, static_widget_server):
-    """D14 / D15: IsoScatter uses the viewers' dark theme and reports the save outcome in the widget.
+def test_frontend_iso_scatter_has_the_white_theme_and_an_export_status_line(page, static_widget_server):
+    """D14 / D15: IsoScatter uses the viewers' (white) theme and reports the save outcome in the widget.
 
     Strategy: render the IsoScatter front end with the package CSS, click the
     save button and answer with ``status_msg`` as Python does.
-    Expected outcome: dark root background with light text; the click bumps
+    Expected outcome: white root background with dark text; the click bumps
     ``save_trigger``; the status line shows the message and marks an error.
     """
     page.goto(f"{static_widget_server}/iso.html")
     page.wait_for_function("window.rendered === true")
     bg, fg = page.evaluate("""() => { const s = getComputedStyle(document.getElementById('widget-container'));
         return [s.backgroundColor, s.color]; }""")
-    assert bg == "rgb(30, 30, 30)" and fg == "rgb(221, 221, 221)"
+    assert bg == "rgb(255, 255, 255)" and fg == "rgb(34, 34, 34)"
     page.get_by_role("button", name="Save", exact=False).click()
     assert page.evaluate("window.mockModel.get('save_trigger')") == 1
     status = page.locator("#widget-container .tnia-status")

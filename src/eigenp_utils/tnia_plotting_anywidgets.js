@@ -1,6 +1,6 @@
 // Front end of the TNIA ortho viewers (TNIASliceWidget, TNIAAnnotatorWidget,
 // TNIAScatterWidget). Conventions shared with LabelAnnotator (D14, D17):
-// class-based dark theme (colours in tnia_plotting_anywidgets.css, geometry
+// class-based light theme, always white (colours in tnia_plotting_anywidgets.css, geometry
 // inline), focus- or hover-scoped keys that never fire while typing, a status
 // line for feedback, labelled controls, keyboard-operable sliders.
 export default {
@@ -59,7 +59,7 @@ export default {
       thumb.style.height = `${size}px`;
       thumb.style.borderRadius = "50%";
       thumb.style.backgroundColor = colorVar;
-      thumb.style.border = "2px solid #1e1e1e";
+      thumb.style.border = "2px solid #ffffff";
       thumb.style.boxShadow = "0 0 0 1px #888";
       thumb.style.cursor = cursor;
       thumb.style.zIndex = zIndex;
@@ -997,7 +997,7 @@ export default {
           if (isNaN(vmax)) vmax = maxData;
           if (vmax <= vmin) vmax = vmin + 1e-9;
 
-          ctx.strokeStyle = "#e6e6e6";
+          ctx.strokeStyle = "#000000";
           ctx.lineWidth = 2;
           ctx.beginPath();
 

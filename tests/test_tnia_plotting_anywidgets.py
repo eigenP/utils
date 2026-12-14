@@ -850,8 +850,8 @@ def test_show_zyx_max_scatter_interactive_colormap(render):
         slabs_thickness=(100, 100, 100), bins=32,
     )
     assert w1.colors_use == ["viridis"]
-    # The GUI colour is the end colour (Changed, D14: no 75% darkening on the dark GUI)
-    assert w1.channel_colors == [mcolors.to_hex(matplotlib.colormaps["viridis"](1.0))]
+    # The GUI colour is the end colour brought down to luma 0.45 for the white GUI
+    assert w1.channel_colors == [tpa._gui_channel_color(mcolors.to_hex(matplotlib.colormaps["viridis"](1.0)))]
     fig1 = w1._render()
     try:
         if render == "points":
@@ -3935,8 +3935,9 @@ def test_slice_widget_blending_and_projection_kwargs():
     ``blending='minimum'``, ``projection='attenuated_mip'``, and ``attenuation=0.2``,
     inspect traits, GUI colors, figure theme, and ``copy_params_string``.
     Expected outcome: options are not exposed as traitlets, dark ink lifts to
-    a readable grey (luma 0.45, ``#737373``; Changed, D14: it was ``#9e9e9e``
-    for every dark ink), figure background is white, and ``copy_params``
+    unchanged, readable on the white GUI (``#000000``; Changed: D14
+    lifted it to ``#737373`` for a dark GUI, before that every dark ink was
+    ``#9e9e9e``), figure background is white, and ``copy_params``
     emits all three kwargs.
     """
     rng = np.random.default_rng(3)
@@ -3946,7 +3947,7 @@ def test_slice_widget_blending_and_projection_kwargs():
     )
     assert not {"blending", "projection", "attenuation"} & set(w.trait_names())
     assert w.colors_resolved == ["black", "magenta"]
-    assert w.channel_colors[0] == "#737373"  # dark ink lifted for the dark GUI
+    assert w.channel_colors[0] == "#000000"  # dark ink kept on the white GUI
     fig = w._render()
     try:
         assert mcolors.to_hex(fig.patch.get_facecolor()) == "#ffffff"
@@ -5539,29 +5540,31 @@ def test_range_display_carries_unit_scale_and_offset():
     assert (s.x_start + rx["offset"]) * rx["scale"] == pytest.approx((s.xmin + s.x_start) * s.sx)
 
 
-def test_gui_channel_colours_keep_hue_and_stay_readable_on_the_dark_theme():
-    """D14 / R3-10: GUI colours are lifted towards white keeping their hue; nothing collapses to one grey.
+def test_gui_channel_colours_keep_hue_and_stay_readable_on_the_white_theme():
+    """GUI colours are scaled towards black keeping their hue; nothing collapses to one grey.
 
-    Strategy: the default 'minimum' colours (black, magenta, lime, blue, red,
-    ...) through ``_gui_channel_color``, and a 5-channel minimum widget.
-    Expected outcome: every GUI colour has luma >= 0.45; black, blue and red
-    are distinct, blue stays blue-dominant and red red-dominant; the
+    Strategy: light colours (white, yellow, lime, cyan) and the default
+    'minimum' colours (black, blue, red, navy, darkred) through
+    ``_gui_channel_color``, and a 5-channel minimum widget.
+    Expected outcome: every GUI colour has luma <= 0.45 (readable on white);
+    light colours keep their hue ratios (yellow r == g, b == 0); the
     widget's channel colours are pairwise distinct.
-    Negative control: a light colour (white, yellow) is unchanged.
+    Negative control: dark colours (black, blue, red, navy, darkred) are
+    unchanged and distinct.
     """
     def luma(h):
         r, g, b = mcolors.to_rgb(h)
         return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
-    got = {c: tpa._gui_channel_color(c, "minimum") for c in ("black", "blue", "red", "navy", "darkred")}
+    light = {c: tpa._gui_channel_color(c) for c in ("white", "yellow", "lime", "cyan")}
+    assert all(abs(luma(h) - 0.45) < 0.005 for h in light.values())  # hex rounding
+    assert light["white"] == "#737373"
+    r, g, b = mcolors.to_rgb(light["yellow"])
+    assert r == g and b == 0.0
+    dark = ("black", "blue", "red", "navy", "darkred")
+    got = {c: tpa._gui_channel_color(c, "minimum") for c in dark}
+    assert got == {c: mcolors.to_hex(c) for c in dark}
     assert len(set(got.values())) == len(got)
-    assert all(luma(h) >= 0.445 for h in got.values())  # hex rounding
-    r, g, b = mcolors.to_rgb(got["blue"])
-    assert b > r and b > g
-    r, g, b = mcolors.to_rgb(got["red"])
-    assert r > g and r > b
-    assert tpa._gui_channel_color("white") == "#ffffff"
-    assert tpa._gui_channel_color("yellow") == "#ffff00"
 
     vol = _structured_volume((4, 16, 16))
     w = show_zyx_max_slice_interactive([vol] * 5, blending="minimum", figsize=(4, 4))

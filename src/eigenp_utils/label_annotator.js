@@ -31,6 +31,8 @@ const BG_ID = 65535;
 // ortho: one colour per axis letter (the usual x red / y green / z blue), for each
 // panel's frame (its normal), its crosshair lines and axis arrows, and the sliders
 const AXIS_RGB = { X: "#ff6464", Y: "#5ee05e", Z: "#5aa8ff", C: "#ffb020", T: "#d77dff", S: "#2fd4d4" };
+// the same hues darkened for text and the orientation glyph on the white GUI
+const AXIS_INK = { X: "#c62828", Y: "#2e7d32", Z: "#1565c0", C: "#b26a00", T: "#8e24aa", S: "#00838f" };
 const BG_RGB_A = [112, 112, 112], BG_RGB_B = [48, 48, 48]; // hatched neutral greys, not in the cell palette
 const PAD_RGB_A = [52, 40, 64], PAD_RGB_B = [24, 18, 32]; // samples mode: padding stripes (dark violet)
 const KEY_HELP = "keys (click the image first; they then stay in the widget): " +
@@ -307,7 +309,7 @@ function render({ model, el: root }) {
       const next = el("button", { class: "lbl-btn lbl-step", text: "›", title: `cursor ${lc} + 1`, onclick: () => stepAxis(a, 1) });
       const txt = el("span", { class: "lbl-poslabel" });
       const name = el("span", { class: "lbl-axisname", text: lc });
-      name.style.color = AXIS_RGB[a] || "";
+      name.style.color = AXIS_INK[a] || "";
       const g = el("span", { class: "lbl-group lbl-axis", "data-axis": a }, [name, prev, sl, next, txt]);
       axisRows[a] = { g, sl, txt };
       zRow.appendChild(g);
@@ -396,14 +398,14 @@ function render({ model, el: root }) {
     const hov = state.hover?.P;
     panels.forEach((P, k) => {
       const [l, t, pw, ph] = L.rects[k].map((v) => v * f);
-      const col = AXIS_RGB[P.normal] || "#ccc";
+      const col = AXIS_INK[P.normal] || "#888";
       ctx.globalAlpha = P === hov ? 0.55 : 0.22;
       ctx.fillStyle = col; ctx.fillRect(l, t, pw, ph);
       ctx.globalAlpha = 1;
       ctx.strokeStyle = col; ctx.lineWidth = 1.5;
       ctx.strokeRect(l + 0.75, t + 0.75, Math.max(0, pw - 1.5), Math.max(0, ph - 1.5));
       if (pw >= 14 && ph >= 9) {
-        ctx.fillStyle = "rgba(255, 255, 255, 0.95)";
+        ctx.fillStyle = "rgba(0, 0, 0, 0.85)";
         ctx.font = "8px system-ui, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
         ctx.fillText(P.name, l + pw / 2, t + ph / 2);
       }
@@ -777,11 +779,12 @@ function render({ model, el: root }) {
     if (!state.cursor) return;
     if (!brushTool()) return;
     const r = model.get("brush_radius") ?? 2;
-    ctx.strokeStyle = ringColour();
-    ctx.lineWidth = Math.max(1 / state.zoom, 0.5);
+    const lw = Math.max(1 / state.zoom, 0.5);
     ctx.beginPath();
     ctx.arc(state.cursor[0] + 0.5, state.cursor[1] + 0.5, r + 0.5, 0, 2 * Math.PI);
-    ctx.stroke();
+    // dark halo under the ring: visible on the light surround and on bright images
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.6)"; ctx.lineWidth = 3 * lw; ctx.stroke();
+    ctx.strokeStyle = ringColour(); ctx.lineWidth = lw; ctx.stroke();
   }
 
   // Ortho overlay (screen pixels): each panel's name, the crosshair through the
@@ -844,10 +847,10 @@ function render({ model, el: root }) {
       if (ring && ring.P === P) {
         // radius (r + 0.5) finest voxels in physical units, as the brush stamps it
         const R = ((model.get("brush_radius") ?? 2) + 0.5) * finest();
-        ctx.strokeStyle = ringColour(); ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.ellipse(L + (ring.x + 0.5) * fx, T + (ring.y + 0.5) * fy, R / s[P.cols] * fx, R / s[P.rows] * fy, 0, 0, 2 * Math.PI);
-        ctx.stroke();
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.6)"; ctx.lineWidth = 3; ctx.stroke();  // halo
+        ctx.strokeStyle = ringColour(); ctx.lineWidth = 1; ctx.stroke();
       }
       ctx.restore();
     }

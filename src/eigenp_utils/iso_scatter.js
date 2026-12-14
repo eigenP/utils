@@ -1,6 +1,6 @@
 // Front end of IsoScatterWidget: the isometric figure, elevation / azimuth
 // sliders and a save button. Same conventions as the ortho viewers (D14):
-// the dark theme of tnia_plotting_anywidgets.css (colours there, geometry
+// the light theme of tnia_plotting_anywidgets.css (colours there, geometry
 // inline), labelled controls and a status line for the export outcome (D15).
 export default {
   render({ model, el }) {

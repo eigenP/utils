@@ -407,21 +407,24 @@ def _channel_specs(colormap, n, blending=None):
 #: naming a registered matplotlib colormap.
 is_colormap = _conv.is_colormap_name
 
-_GUI_MIN_LUMA = 0.45
+_GUI_MAX_LUMA = 0.45
 
 
 def _gui_channel_color(c, blending=None):
     """
-    Colour of a channel's row header, histogram and slider in the (dark) GUI.
+    Colour of a channel's row header, histogram and slider in the (white) GUI.
 
-    The channel's colour (a colormap's end colour) is mixed with white just
-    enough to reach a luma of 0.45, which keeps its hue: blue stays blue and
-    red stays red, black becomes a neutral grey. ``blending`` is accepted for
-    compatibility; every mode uses the same rule.
+    The channel's colour (a colormap's end colour) is scaled towards black
+    just enough to bring its luma down to 0.45 (contrast >= 4.5:1 on white),
+    which keeps its hue: yellow becomes olive, lime a darker green, white a
+    neutral grey (``#737373``). Colours already that dark (black, blue, red,
+    navy, ...) are unchanged, so they stay distinct. ``blending`` is accepted
+    for compatibility; every mode uses the same rule.
 
-    Changed (D14 / R3-10, 2026-11): colours were darkened to 75% for a light
-    page, and under 'minimum' blending every dark ink (black, blue, red,
-    navy, ...) became the same '#9e9e9e'.
+    Changed (2026-12): the GUI is always white again. Under the dark theme
+    of D14 / R3-10 (2026-11) colours were instead lifted towards white to a
+    luma of at least 0.45; before D14 they were darkened to 75%, and under
+    'minimum' blending every dark ink became the same '#9e9e9e'.
     """
     col = resolve_color(c)
     try:
@@ -429,9 +432,8 @@ def _gui_channel_color(c, blending=None):
     except (ValueError, TypeError):
         return col
     luma = float(rgb @ [0.2126, 0.7152, 0.0722])
-    if luma < _GUI_MIN_LUMA:
-        t = (_GUI_MIN_LUMA - luma) / (1.0 - luma)
-        rgb = rgb + t * (1.0 - rgb)
+    if luma > _GUI_MAX_LUMA:
+        rgb = rgb * (_GUI_MAX_LUMA / luma)  # luma is linear in rgb: exactly 0.45
     return mcolors.to_hex(np.clip(rgb, 0.0, 1.0))
 
 
@@ -4538,7 +4540,7 @@ keyword arguments (physical slab centre / half-thickness, display ranges)
 that rebuild the same view. Changed (D15, 2026-11): saving always wrote
 SVG, overwrote the file and reported with print().
 
-GUI: dark theme; range boxes show physical positions with their unit
+GUI: light (white) theme; range boxes show physical positions with their unit
 (index x pixel size, plus the data minimum for the scatter viewer;
 indices in 'px' when uncalibrated); a cleared vmin / vmax box shows and
 uses the automatic value (``vmin_auto`` / ``vmax_auto``). Sliders take
@@ -4816,7 +4818,7 @@ def show_zyx_max_scatter_interactive(
 
 class IsoScatterWidget(anywidget.AnyWidget):
     _esm = _ASSET_DIR.joinpath("iso_scatter.js").read_text(encoding="utf-8")
-    # The dark viewer theme shared with the ortho viewers (D14)
+    # The light viewer theme shared with the ortho viewers
     _css = _ASSET_DIR.joinpath("tnia_plotting_anywidgets.css").read_text(encoding="utf-8")
 
     image_data = traitlets.Unicode().tag(sync=True)
@@ -4851,7 +4853,7 @@ class IsoScatterWidget(anywidget.AnyWidget):
         it never overwrites a file (``name_1.svg``, ``name_2.svg``, ...) and
         reports 'saved <absolute path>' or 'error: ...' in the widget's
         status line (synced ``status_msg``) instead of printing; it always
-        wrote SVG and overwrote. The widget uses the dark theme of the ortho
+        wrote SVG and overwrote. The widget uses the light theme of the ortho
         viewers; the exported figure keeps its white background.
         """
         super().__init__()
@@ -5222,7 +5224,7 @@ def show_iso_scatter(
     the file name (.svg with editable text, .pdf, .png; none adds '.svg'),
     never overwrites (adds _1, _2, ...) and shows the outcome in the
     widget's status line (``status_msg``), not via print; it always wrote
-    SVG and overwrote. The widget has a dark theme; exports keep their
+    SVG and overwrote. The widget has a light theme; exports keep their
     white background.
     """
     if sxy is not None or sz is not None:
