@@ -550,6 +550,74 @@ def test_mahalanobis_finite_sample_bound(container):
         assert 1_000_000.0 not in filtered[:, 0]
 
 
+def _mahalanobis_flag_rate(make, n, reps, threshold=0.95):
+    """Fraction of rows ``remove_outliers(method='mahalanobis')`` drops over null replicates."""
+    dropped = 0
+    for _ in range(reps):
+        X = make(n)
+        dropped += n - len(remove_outliers(X, method="mahalanobis", threshold=threshold))
+    return dropped / (n * reps)
+
+
+@pytest.mark.parametrize("case", ["duplicated_column", "rank2_in_6d", "constant_column"])
+def test_mahalanobis_null_calibration_uses_covariance_rank(case):
+    """Under a Gaussian null the drop rate is 1 - threshold also when the covariance is singular.
+
+    Model: with the sample mean and covariance S of n Gaussian rows spanning an
+    r-dimensional subspace, n D^2 / (n - 1)^2 ~ Beta(r/2, (n - r - 1)/2) exactly
+    (Wilks 1962), r = rank(S); D^2 uses pinv(S), so r < p when columns are collinear.
+    Strategy: 100 null replicates of n = 200 rows for (a) a duplicated column (p=3,
+    r=2), (b) a rank-2 linear embedding in 6-D, (c) a constant column (p=3, r=2).
+    Using p instead of r gave drop rates of 0.020, 0.002 and 0.020 at threshold 0.95.
+    Expected: drop rate within 0.008 of 0.05 (about 5 binomial SDs for 20 000 rows).
+    """
+    rng = np.random.default_rng({"duplicated_column": 1, "rank2_in_6d": 2, "constant_column": 3}[case])
+    mixing = rng.normal(size=(2, 6))
+    makers = {
+        "duplicated_column": lambda n: (lambda z: np.c_[z, z[:, 0]])(rng.normal(size=(n, 2))),
+        "rank2_in_6d": lambda n: rng.normal(size=(n, 2)) @ mixing,
+        "constant_column": lambda n: np.c_[rng.normal(size=(n, 2)), np.full(n, 3.0)],
+    }
+    rate = _mahalanobis_flag_rate(makers[case], n=200, reps=100)
+    assert abs(rate - 0.05) < 0.008, rate
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_mahalanobis_full_rank_unchanged(seed):
+    """Negative control: with a full-rank covariance the kept rows equal the p-degree-of-freedom rule.
+
+    Strategy: random full-rank data (n = 40, p = 3, plus one planted outlier)
+    through the DataFrame and the array path; the expected mask is computed here
+    from the published rule with p degrees of freedom (r = p for full rank).
+    Expected: identical rows kept, and the planted outlier removed.
+    """
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(40, 3)) @ np.array([[1.0, 0.5, 0.0], [0.0, 1.0, 0.3], [0.0, 0.0, 1.0]])
+    X[0] = [6.0, -6.0, 6.0]
+    n, p = X.shape
+    Xc = X - X.mean(axis=0)
+    d2 = np.einsum("ij,jk,ik->i", Xc, np.linalg.inv(np.cov(X, rowvar=False)), Xc)
+    thresh = (n - 1) ** 2 / n * sps.beta.ppf(0.95, p / 2, (n - p - 1) / 2)
+    expected = X[d2 <= thresh]
+    np.testing.assert_array_equal(remove_outliers(X, method="mahalanobis", threshold=0.95), expected)
+    df_out = remove_outliers(pd.DataFrame(X, columns=list("abc")), method="mahalanobis", threshold=0.95)
+    np.testing.assert_array_equal(df_out.to_numpy(), expected)
+    assert not np.any(np.all(expected == X[0], axis=1))
+
+
+def test_mahalanobis_constant_data_keeps_every_row():
+    """Constant data (rank 0) have no outliers: every row is kept, no NaN threshold.
+
+    Beta(r/2, .) is undefined for r = 0, so this case must short-circuit.
+    Expected: all rows returned for both containers, without warnings.
+    """
+    X = np.tile([1.0, 2.0, 3.0], (25, 1))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert remove_outliers(X, method="mahalanobis", threshold=0.95).shape == X.shape
+        assert len(remove_outliers(pd.DataFrame(X), method="mahalanobis", threshold=0.95)) == 25
+
+
 def test_remove_outliers_mahalanobis_catches_correlated_off_diagonal_outlier():
     """Verify Mahalanobis catches a bivariate off-diagonal outlier missed by 1D methods.
 

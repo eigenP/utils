@@ -425,6 +425,43 @@ def _abs_zscore(values):
     return np.abs((values - values.mean()) / sd)
 
 
+def _mahalanobis_keep(X_valid, threshold):
+    """Rows of complete data whose in-sample squared Mahalanobis distance is within the null quantile.
+
+    With the sample mean and covariance S (ddof=1) of n Gaussian rows,
+    ``n * D^2 / (n - 1)^2 ~ Beta(r / 2, (n - r - 1) / 2)`` (Wilks 1962), where r
+    is the dimension of the subspace the centred rows span, i.e. the rank of S.
+    D^2 uses the pseudo-inverse of S, so for a singular S (collinear or
+    compositional columns, a duplicated feature) it lives in r < p dimensions and
+    the law has r, not p, degrees of freedom; r is the numerical rank with the
+    same singular-value cutoff ``pinv`` uses. Constant data (r = 0) have no
+    outliers. For n <= r + 1 the Beta law is undefined and the chi-square(p)
+    quantile is used, as before.
+
+    Changed (2026-12 Matth): the degrees of freedom are rank(S), not the number
+    of columns; with a singular S the old rule flagged 2-50x fewer rows than
+    ``1 - threshold`` under the null.
+    """
+    n_samples, n_features = X_valid.shape
+    mean = np.mean(X_valid, axis=0)
+    X_centered = X_valid - mean
+    cov = np.atleast_2d(np.cov(X_valid, rowvar=False))
+    inv_cov = np.linalg.pinv(cov)
+
+    left = np.dot(X_centered, inv_cov)
+    D_squared = np.sum(left * X_centered, axis=1)
+
+    rank = int(np.linalg.matrix_rank(cov))
+    if rank == 0:
+        return np.ones(n_samples, dtype=bool)
+    if n_samples <= rank + 1:
+        thresh = stats.chi2.ppf(threshold, df=n_features)
+    else:
+        bound = ((n_samples - 1) ** 2) / n_samples
+        thresh = bound * stats.beta.ppf(threshold, a=rank / 2.0, b=(n_samples - rank - 1) / 2.0)
+    return D_squared <= thresh
+
+
 def remove_outliers(data, method='iqr', threshold=1.5, column=None):
     """
     Filter out outliers in a DataFrame or array.
@@ -454,6 +491,12 @@ def remove_outliers(data, method='iqr', threshold=1.5, column=None):
         The filtered data. 1D arrays drop outliers and NaNs; 2D arrays drop rows
         (observations) with an outlier in any column, keeping NaNs as DataFrames do.
         A constant (zero-variance) column never produces z-score outliers.
+
+    Changed (2026-12 Matth): with method='mahalanobis' the Beta null uses the
+    rank r of the sample covariance as its degrees of freedom, not the number of
+    columns. Full-rank data are unaffected; with collinear, compositional or
+    duplicated columns the old rule flagged 2-50x fewer rows than ``1 - threshold``
+    under a Gaussian null.
     """
 
     if isinstance(data, pd.DataFrame):
@@ -505,25 +548,7 @@ def remove_outliers(data, method='iqr', threshold=1.5, column=None):
 
                 # D^2 needs a covariance, i.e. at least 2 complete rows; keep all otherwise
                 if valid_row_mask.sum() >= 2:
-                    X_valid = X[valid_row_mask]
-                    n_samples, n_features = X_valid.shape
-
-                    mean = np.mean(X_valid, axis=0)
-                    X_centered = X_valid - mean
-                    cov = np.cov(X_valid, rowvar=False)
-                    inv_cov = np.linalg.pinv(cov)
-
-                    left = np.dot(X_centered, inv_cov)
-                    D_squared = np.sum(left * X_centered, axis=1)
-
-                    if n_samples <= n_features + 1:
-                        thresh = stats.chi2.ppf(threshold, df=n_features)
-                    else:
-                        bound = ((n_samples - 1) ** 2) / n_samples
-                        thresh = bound * stats.beta.ppf(threshold, a=n_features / 2.0, b=(n_samples - n_features - 1) / 2.0)
-
-                    valid_keep = D_squared <= thresh
-                    bool_mask[valid_row_mask] = valid_keep
+                    bool_mask[valid_row_mask] = _mahalanobis_keep(X[valid_row_mask], threshold)
 
                 mask = pd.Series(bool_mask, index=df_out.index)
                 return df_out[mask].copy()
@@ -575,25 +600,7 @@ def remove_outliers(data, method='iqr', threshold=1.5, column=None):
 
             # D^2 needs a covariance, i.e. at least 2 complete rows; keep all otherwise
             if valid_row_mask.sum() >= 2:
-                X_valid = values[valid_row_mask]
-                n_samples, n_features = X_valid.shape
-
-                mean = np.mean(X_valid, axis=0)
-                X_centered = X_valid - mean
-                cov = np.cov(X_valid, rowvar=False)
-                inv_cov = np.linalg.pinv(cov)
-
-                left = np.dot(X_centered, inv_cov)
-                D_squared = np.sum(left * X_centered, axis=1)
-
-                if n_samples <= n_features + 1:
-                    thresh = stats.chi2.ppf(threshold, df=n_features)
-                else:
-                    bound = ((n_samples - 1) ** 2) / n_samples
-                    thresh = bound * stats.beta.ppf(threshold, a=n_features / 2.0, b=(n_samples - n_features - 1) / 2.0)
-
-                valid_keep = D_squared <= thresh
-                keep_mask[valid_row_mask] = valid_keep
+                keep_mask[valid_row_mask] = _mahalanobis_keep(values[valid_row_mask], threshold)
 
             return values[keep_mask]
 
