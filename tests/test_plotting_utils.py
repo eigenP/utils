@@ -1052,6 +1052,165 @@ def test_raincloud_unmatched_highlight_mask_warns_for_long_dataframes():
         plt.close(res_ok["fig"])
 
 
+def _hue_df(n=15, seed=10):
+    """Long DataFrame: ordered categoricals 'stage' (Late, Early) x 'cond' (Treat, Ctrl), values 'val'."""
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame(
+        {
+            "stage": pd.Categorical(np.repeat(["Late", "Early"], 2 * n), categories=["Late", "Early"]),
+            "cond": pd.Categorical(np.tile(np.repeat(["Treat", "Ctrl"], n), 2), categories=["Treat", "Ctrl"]),
+            "val": rng.normal(5.0, 1.0, size=4 * n),
+        }
+    )
+
+
+@pytest.mark.parametrize("orientation", ["vertical", "horizontal"])
+def test_raincloud_hue_legend_matches_violins_and_fits_outside(orientation):
+    """Verify a hue plot gets a legend whose entries are the hue levels coloured like their violins.
+
+    Strategy: draw a hue plot with categorical order (Treat before Ctrl) and alpha_violin=0.6
+    in both orientations, render, and compare legend handles with the violin bodies and the
+    legend's window extent with the axes and figure extents.
+    Expected: entries 'Treat', 'Ctrl' in drawing order, title 'cond', handle face colours equal
+    the violin colours of each level with alpha 0.6, res['legend'] is the axes legend, and the
+    default legend sits right of the axes yet inside the figure created by raincloud_plot.
+    """
+    df = _hue_df()
+    xy_kw = {"x": "stage", "y": "val"} if orientation == "vertical" else {"x": "val", "y": "stage"}
+    res = raincloud_plot(df, hue="cond", orientation=orientation, alpha_violin=0.6, **xy_kw)
+    try:
+        ax, leg = res["axes"], res["legend"]
+        assert leg is not None and leg is ax.get_legend()
+        assert [t.get_text() for t in leg.get_texts()] == ["Treat", "Ctrl"]
+        assert leg.get_title().get_text() == "cond"
+        assert not leg.get_frame_on()
+
+        violins = _violin_collections(ax)  # Late-Treat, Late-Ctrl, Early-Treat, Early-Ctrl
+        for handle, violin in zip(leg.legend_handles, violins[:2]):
+            np.testing.assert_allclose(handle.get_facecolor()[:3], violin.get_facecolor()[0][:3])
+            assert handle.get_alpha() == pytest.approx(0.6)
+
+        fig = res["fig"]
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        lb, axb = leg.get_window_extent(renderer), ax.get_window_extent(renderer)
+        assert lb.x0 >= axb.x1
+        assert fig.bbox.x0 <= lb.x0 and lb.x1 <= fig.bbox.x1 and fig.bbox.y0 <= lb.y0 and lb.y1 <= fig.bbox.y1
+    finally:
+        plt.close(res["fig"])
+
+
+def test_raincloud_legend_modes_and_validation():
+    """Verify legend='auto'/True/False, the redundant-hue rule and argument validation.
+
+    Strategy: compare legend presence for hue != category, hue == category, and no hue under
+    each mode (NumPy bools included); pass invalid `legend` / `legend_kws` values with no open
+    figures; draw on a caller's axes that already holds a labelled line.
+    Expected: False never draws a legend; 'auto' skips a hue that is the category column
+    while True lists it; without hue or highlight_label there is no legend; invalid values
+    raise ValueError before any figure exists; a caller's labelled artists stay out of it.
+    """
+    df = _hue_df()
+    cases = [
+        ({"hue": "cond", "legend": False}, None),
+        ({"hue": "cond", "legend": np.False_}, None),
+        ({"hue": "cond", "legend": np.True_}, ["Treat", "Ctrl"]),
+        ({"hue": "stage"}, None),
+        ({"hue": "stage", "legend": True}, ["Late", "Early"]),
+        ({}, None),
+        ({"legend": True}, None),
+    ]
+    for kw, expected in cases:
+        res = raincloud_plot(df, x="stage", y="val", **kw)
+        try:
+            leg = res["axes"].get_legend()
+            assert res["legend"] is leg
+            assert (None if leg is None else [t.get_text() for t in leg.get_texts()]) == expected, kw
+        finally:
+            plt.close(res["fig"])
+
+    plt.close("all")
+    for bad in ({"legend": "yes"}, {"legend": None}, {"legend_kws": [("loc", "best")]}):
+        with pytest.raises(ValueError, match="legend"):
+            raincloud_plot(df, x="stage", y="val", hue="cond", **bad)
+    assert plt.get_fignums() == []
+
+    fig = Figure()
+    ax = fig.subplots()
+    ax.plot([0, 1], [5, 5], label="threshold")
+    raincloud_plot(df, x="stage", y="val", hue="cond", ax=ax)
+    assert [t.get_text() for t in ax.get_legend().get_texts()] == ["Treat", "Ctrl"]
+
+
+def test_raincloud_legend_kws_override_defaults():
+    """Verify legend_kws reach ax.legend and override the outside-right defaults.
+
+    Strategy: pass loc alone, then title=None / ncols / frameon / fontsize, and render.
+    Expected: loc='lower right' without bbox_to_anchor puts the legend inside the axes;
+    title=None removes the title; ncols=2 lays both entries on one row; frameon and
+    fontsize are applied.
+    """
+    df = _hue_df()
+    res_in = raincloud_plot(df, x="stage", y="val", hue="cond", legend_kws={"loc": "lower right"})
+    res_kw = raincloud_plot(df, x="stage", y="val", hue="cond",
+                            legend_kws={"title": None, "ncols": 2, "frameon": True, "fontsize": 7})
+    try:
+        for res in (res_in, res_kw):
+            res["fig"].canvas.draw()
+        renderer = res_in["fig"].canvas.get_renderer()
+        lb = res_in["legend"].get_window_extent(renderer)
+        axb = res_in["axes"].get_window_extent(renderer)
+        assert axb.x0 <= lb.x0 and lb.x1 <= axb.x1 and axb.y0 <= lb.y0 and lb.y1 <= axb.y1
+        assert res_in["legend"].get_title().get_text() == "cond"
+
+        leg = res_kw["legend"]
+        assert leg.get_title().get_text() == ""
+        assert leg.get_frame_on()
+        assert all(t.get_fontsize() == 7 for t in leg.get_texts())
+        y_treat, y_ctrl = (t.get_window_extent(res_kw["fig"].canvas.get_renderer()).y0 for t in leg.get_texts())
+        assert y_treat == pytest.approx(y_ctrl)  # two columns: one row
+    finally:
+        plt.close(res_in["fig"])
+        plt.close(res_kw["fig"])
+
+
+def test_raincloud_highlight_label_legend_entry():
+    """Verify highlight_label adds a legend entry drawn like the highlighted rain points.
+
+    Strategy: highlight values > 5 with highlight_label, without and with hue, then with
+    legend=False, without a label, and with a mask that cannot be matched.
+    Expected: without hue the legend holds only the highlight entry (no title), a 'o' marker
+    in highlight_color with black edge and alpha_scatter; with hue it follows the hue levels;
+    legend=False, no label, or an unapplied mask give no highlight entry.
+    """
+    df = _hue_df()
+    mask = (df["val"] > 5).to_numpy()
+    res = raincloud_plot(df, x="stage", y="val", highlight_mask=mask, highlight_color="lime",
+                         highlight_label="val > 5", alpha_scatter=0.4)
+    res_hue = raincloud_plot(df, x="stage", y="val", hue="cond", highlight_mask=mask, highlight_label="val > 5")
+    res_off = raincloud_plot(df, x="stage", y="val", highlight_mask=mask, highlight_label="val > 5", legend=False)
+    res_nolab = raincloud_plot(df, x="stage", y="val", highlight_mask=mask)
+    with pytest.warns(UserWarning, match="highlight_mask could not be matched"):
+        res_bad = raincloud_plot(df, x="stage", y="val", highlight_mask=[True], highlight_label="val > 5")
+    try:
+        leg = res["legend"]
+        assert [t.get_text() for t in leg.get_texts()] == ["val > 5"]
+        assert leg.get_title().get_text() == ""
+        (h,) = leg.legend_handles
+        assert h.get_marker() == "o"
+        np.testing.assert_allclose(mpl.colors.to_rgb(h.get_markerfacecolor()), mpl.colors.to_rgb("lime"))
+        np.testing.assert_allclose(mpl.colors.to_rgb(h.get_markeredgecolor()), (0, 0, 0))
+        assert h.get_alpha() == pytest.approx(0.4)
+
+        assert [t.get_text() for t in res_hue["legend"].get_texts()] == ["Treat", "Ctrl", "val > 5"]
+        assert res_hue["legend"].get_title().get_text() == "cond"
+        for r in (res_off, res_nolab, res_bad):
+            assert r["legend"] is None and r["axes"].get_legend() is None
+    finally:
+        for r in (res, res_hue, res_off, res_nolab, res_bad):
+            plt.close(r["fig"])
+
+
 # =========================================
 # Colormaps (colormap_maker, adjust_colormap, I-series, labels_cmap)
 # =========================================

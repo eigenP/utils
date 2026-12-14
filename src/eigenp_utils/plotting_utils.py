@@ -11,6 +11,8 @@ import matplotlib.pyplot as plt
 import matplotlib.font_manager as font_manager
 import matplotlib.colors as mcolors
 import matplotlib.ticker as mpl_ticker
+import matplotlib.patches as mpatches
+from matplotlib.lines import Line2D
 from matplotlib.colors import LinearSegmentedColormap, ListedColormap, PowerNorm
 from matplotlib import colormaps as mpl_colormaps
 from pathlib import Path
@@ -1076,7 +1078,10 @@ def raincloud_plot(data,
                    outlier_method=None,
                    outlier_multiplier=3.0,
                    highlight_mask=None,
-                   highlight_color='lime'):
+                   highlight_color='lime',
+                   highlight_label=None,
+                   legend='auto',
+                   legend_kws=None):
     """
     Creates a raincloud plot (half-violin + boxplot + jittered scatter).
 
@@ -1134,12 +1139,39 @@ def raincloud_plot(data,
         with one mask per group. A mask that cannot be matched raises a warning.
     highlight_color : str, default 'lime'
         The color to use for highlighted scatter points.
+    highlight_label : str, optional
+        Legend entry for the highlighted points (a dot in ``highlight_color``, drawn
+        like the rain points). None (default) adds no entry. Ignored when the mask is
+        not applied or ``legend=False``.
+    legend : {'auto', True, False}, default 'auto'
+        'auto' draws a legend with one entry per hue level (the violin colour and
+        alpha), titled with the hue column, unless ``hue`` is the category column
+        (the tick labels already name the colours), plus the ``highlight_label``
+        entry. True also lists a hue that is the category column. False draws none.
+        Without ``hue`` the only possible entry is ``highlight_label``.
+    legend_kws : dict, optional
+        Keyword arguments for ``ax.legend``, applied over the defaults
+        ``title=<hue column>, loc='upper left', bbox_to_anchor=(1.02, 1),
+        frameon=False`` (outside the axes, to the right). The default
+        ``bbox_to_anchor`` applies only with the default ``loc``: ``{'loc': 'best'}``
+        places it inside the axes. Also e.g. ``{'title': None}`` to drop the title, or
+        ``ncols``, ``fontsize``, ``title_fontsize``, ``markerscale``. A figure
+        created here fits the outside legend within ``figsize`` (tight layout); on your
+        own ``ax``, save with ``bbox_inches='tight'`` (``savefig_svg``'s default) so it
+        is not cropped.
 
     Returns
     -------
     dict
-        {'fig': figure, 'axes': ax}
+        {'fig': figure, 'axes': ax, 'legend': matplotlib.legend.Legend or None}
     """
+    # Validate the legend arguments before any figure is created
+    if not (isinstance(legend, (bool, np.bool_)) or (isinstance(legend, str) and legend == 'auto')):
+        raise ValueError(f"legend must be 'auto', True or False, not {legend!r}")
+    if legend_kws is not None and not isinstance(legend_kws, dict):
+        raise ValueError(f"legend_kws must be a dict of ax.legend arguments, not {type(legend_kws).__name__}")
+    if not isinstance(legend, str):
+        legend = bool(legend)  # np.bool_ -> bool, so `legend is True` holds
 
     # --- 1. Normalize Input Data ---
     # We will convert all inputs into a list of "PlotItems".
@@ -1148,6 +1180,8 @@ def raincloud_plot(data,
     plot_items = []
     xtick_labels = []
     xtick_positions = []
+    hue_entries = []  # (label, colour) per hue level, in drawing order
+    hue_is_category = False
 
     vert = (orientation == 'vertical')
 
@@ -1211,6 +1245,8 @@ def raincloud_plot(data,
         if hue:
             hue_palette = _RAINCLOUD_HUE_COLORS if palette is None else palette
             color_map = dict(zip(hues, _resolve_palette(hue_palette, hues)))
+            hue_entries = [(str(h), color_map[h]) for h in hues]
+            hue_is_category = hue == cat_col
         else:
             cat_colors = _resolve_palette(palette, cats)
 
@@ -1529,7 +1565,30 @@ def raincloud_plot(data,
     if title:
         ax.set_title(title)
 
-    return {"fig": fig, "axes": ax}
+    # --- 6. Legend ---
+    # Explicit proxy handles, so other artists already on a caller's axes stay out
+    handles = []
+    show_hue = bool(hue_entries) and (legend is True or (legend == 'auto' and not hue_is_category))
+    if legend is not False and show_hue:
+        handles += [mpatches.Patch(facecolor=c, edgecolor=c, alpha=alpha_violin, label=lab)
+                    for lab, c in hue_entries]
+    mask_applied = any(item['mask'] is not None for item in plot_items)
+    if legend is not False and highlight_label is not None and mask_applied:
+        handles.append(Line2D([], [], linestyle='none', marker='o', markersize=np.sqrt(size_scatter),
+                              markerfacecolor=highlight_color, markeredgecolor='black',
+                              markeredgewidth=linewidth_scatter, alpha=alpha_scatter,
+                              label=str(highlight_label)))
+    leg = None
+    if handles:
+        legend_kws = legend_kws or {}
+        kws = {'title': hue if show_hue else None, 'frameon': False}
+        if 'loc' not in legend_kws:
+            # Outside, right; a caller's loc alone places it relative to the axes instead
+            kws.update(loc='upper left', bbox_to_anchor=(1.02, 1))
+        kws.update(legend_kws)
+        leg = ax.legend(handles=handles, **kws)
+
+    return {"fig": fig, "axes": ax, "legend": leg}
 
 
 # Function to adjust colormaps
