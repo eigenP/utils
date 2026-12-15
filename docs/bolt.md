@@ -53,3 +53,28 @@ Entries are in chronological order.
 **Learning:** Profiling the initial sparse-GEMM Triku port on `5000 x 3000` (10% sparse, `k = 20`) showed 67% of wall time (3.05 s / 4.53 s) and ~310 MB of peak memory went into `(adj @ Xq_csc).tocsc()`, which materialized the nearly-dense `N x G` neighborhood sum only to discard ~90% of rows via `searchsorted`. Upstream `triku 2.2.0` additionally spent time on `k` sequential convolutions and `scipy.stats.wasserstein_distance` re-sorting integer grids.
 **Action:** In `src/eigenp_utils/_triku.py`, kept sparse inputs in native dtype, replaced the full-matrix GEMM with a reusable `N`-length `int64` L1-cache buffer (`col_buf[nbr_idx[idx_nz]].sum(axis=1)` for uniform degree `k`, row-sliced `adj[idx_nz].dot(col_buf)` for ragged graphs), replaced `k` sequential convolutions with binary exponentiation (`out_len <= 64`) or a single `scipy.fft.rfft`/`irfft` power, and computed exact $O(M)$ 1-Wasserstein via `np.abs(np.cumsum(rp)[:-1] - np.cumsum(conv)[:-1]).sum()` with closed-form null variance. Median wall time / `tracemalloc` peak vs upstream `triku 2.2.0`: `2000 x 2000 (k = 15)` 1.402 s (55.6 MB) -> **0.526 s (10.4 MB)** (2.67× faster, 5.4× less memory); `5000 x 3000 (k = 20)` 3.215 s (231.3 MB) -> **1.047 s (38.5 MB)** (3.07× faster, 6.0× less memory).
 
+
+---
+
+## 2026-12: `voronoi_otsu_labeling` Performance & Lazy Numba Backend
+
+### Bottlenecks Removed & Architecture
+- **Float32 end-to-end & chained smoothing**: Avoided float64 intermediates and unnecessary double Gaussian passes when `spot_sigma >= outline_sigma` via residual blur $\sigma_{\text{rem}} = \sqrt{\sigma_{\text{spot}}^2 - \sigma_{\text{outline}}^2}$ (`_detect_seeds`), plus factor-2 block downsampling with brightest-foreground block snapping when `work.size >= 500_000` and `ss >= 3.5, os >= 1.5`.
+- **Masked seeding & fast NMS**: Restricted 3x3 local maxima to foreground voxels, added an inscribed-cube `maximum_filter` pre-filter when candidate counts exceed `10_000`, and replaced full-volume marker dilation/watershed with tight-bbox per-component splitting strictly for connected components with `>= 2` seeds (`1`-seed and `0`-seed components resolve in one LUT pass).
+- **512-bin thresholds**: Computed Otsu / 3-class Multi-Otsu / Li / Triangle thresholds on 512-bin histograms instead of calling `np.unique`/ravel sorting over full 3D arrays.
+- **Lazy Numba backend (`src/eigenp_utils/_voronoi_numba.py`)**: Parallel chunked separable 2D/3D Gaussian (`gaussian_filter_separable` with contiguous X-row accumulation and periodic modulo `_reflect` for thin stacks `Z < lw`, single scratch buffer for in-place `out=work`), chunked float histogram (`histogram_float`, bit-identical to `np.histogram`), and 2D/3D early-reject masked 3x3 maxima (`local_max_3x3_masked`). Falls back cleanly to NumPy/SciPy when `numba` is absent (`backend='auto'`).
+
+### Measured Benchmark (`uint16` synthetic nuclei, `pixel_sizes={'Z': 2.0, 'Y': 0.325, 'X': 0.325}`, `spot_sigma=2.0`, `outline_sigma=0.6`, median over 5 runs after warmup + `tracemalloc`)
+
+| Volume Shape | Implementation | Median Time | Peak Traced Alloc |
+|---|---|---|---|
+| `(60, 256, 256)` (`7.5 MiB`, 60 nuclei) | Legacy (`float64` + `watershed(compactness=0.5)`) | `988.1 ms` | `163.7 MiB` |
+| `(60, 256, 256)` | New `backend='scipy'` (`hybrid`) | `461.1 ms` (**2.14x**) | `47.8 MiB` (**3.4x less**) |
+| `(60, 256, 256)` | New `backend='numba'` (`hybrid`) | `285.8 ms` (**3.46x**) | `49.7 MiB` |
+| `(60, 256, 256)` | New `backend='numba'` (`voronoi`) | `278.6 ms` (**3.55x**) | `49.7 MiB` |
+| `(64, 512, 512)` (`32.0 MiB`, 200 nuclei) | Legacy (`float64` + `watershed(compactness=0.5)`) | `7050.7 ms` | `696.3 MiB` |
+| `(64, 512, 512)` | New `backend='scipy'` (`hybrid`) | `1943.3 ms` (**3.63x**) | `204.0 MiB` (**3.4x less**) |
+| `(64, 512, 512)` | New `backend='numba'` (`hybrid`) | `1319.8 ms` (**5.34x**) | `212.1 MiB` |
+| `(64, 512, 512)` | New `backend='numba'` (`voronoi`) | `1262.2 ms` (**5.59x**) | `212.1 MiB` |
+
+Equivalence verified against NumPy/SciPy (`histogram_float` & `local_max_3x3_masked` bit-identical; separable Gaussian `<= 1e-5` float32 / `<= 1e-12` float64; end-to-end 2D/3D anisotropic & downsampled label parity `> 99.9%` with identical object counts).

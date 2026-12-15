@@ -10,6 +10,7 @@ from eigenp_utils.image_and_labels_utils import (
     fit_plane_ransac,
     generate_morphological_surface_mask,
     generate_plane_basis,
+    label_outlines,
     optimized_entire_labels_touching_mask,
     sample_intensity_along_surface_normals,
     sample_intensity_around_points,
@@ -158,44 +159,814 @@ def test_voronoi_keeps_nuclei_in_thin_stacks_and_at_borders():
 
 
 def test_voronoi_seed_spacing_is_physical():
-    """Verify peak suppression distance is measured in physical units (3 finest-axis pixels).
+    """Verify peak suppression uses physical Euclidean distance across anisotropic axes.
 
-    Strategy: place two Z-stacked nuclei 6 um (3 slices at Z=2 um) apart and
-    compare with two XY-adjacent nuclei 1 um (2 px at XY=0.5 um) apart.
-    Expected outcome: the Z-separated nuclei yield 2 distinct labels while the
-    closely spaced XY pair merges into 1 label.
+    Strategy: test (1) Z-separated nuclei vs closely spaced XY pair under explicit
+    `min_distance=1.5` um, and (2) diagonal XY pairs in a bimodal connected volume
+    at Euclidean distance 5.66 um (> 5.0 um) vs 4.24 um (< 5.0 um) under
+    `min_distance=5.0` um.
+    Expected outcome: Z-separated and outer diagonal pairs (> min_distance) keep
+    2 distinct labels, while close XY and inner diagonal pairs (< min_distance)
+    merge into 1 label (proving Euclidean ball rather than box suppression).
     """
     ps = {"Z": 2.0, "Y": 0.5, "X": 0.5}
     vol = _blob_volume((12, 40, 40), [(4, 20, 20), (7, 20, 20)], sigma=(0.4, 3.0, 3.0))
     vol[7] *= 0.9
-    labels = voronoi_otsu_labeling(vol, spot_sigma=0.5, outline_sigma=0.5, pixel_sizes=ps)
+    labels = voronoi_otsu_labeling(
+        vol, spot_sigma=0.5, outline_sigma=0.5, pixel_sizes=ps, min_distance=1.5
+    )
     assert labels[4, 20, 20] > 0 and labels[7, 20, 20] > 0
     assert labels[4, 20, 20] != labels[7, 20, 20]
 
     vol_xy = _blob_volume((12, 40, 40), [(6, 20, 20), (6, 20, 22)], sigma=(0.4, 3.0, 3.0))
-    labels_xy = voronoi_otsu_labeling(vol_xy, spot_sigma=0.5, outline_sigma=0.5, pixel_sizes=ps)
+    labels_xy = voronoi_otsu_labeling(
+        vol_xy, spot_sigma=0.5, outline_sigma=0.5, pixel_sizes=ps, min_distance=1.5
+    )
     assert len(np.unique(labels_xy[labels_xy > 0])) == 1
 
+    # Bimodal connected diagonal pair: dist((10,10), (14,14)) = 4*sqrt(2) ~= 5.66 um > 5.0 um
+    ps_iso = {"Z": 2.0, "Y": 1.0, "X": 1.0}
+    vol_outer = _blob_volume(
+        (9, 25, 25), [(4, 10, 10), (4, 14, 14)], sigma=(1.0, 2.0, 2.0)
+    )
+    labels_outer = voronoi_otsu_labeling(
+        vol_outer,
+        spot_sigma=0.3,
+        outline_sigma=0.3,
+        pixel_sizes=ps_iso,
+        min_distance=5.0,
+        threshold=0.3,
+        seed_method="gaussian",
+    )
+    assert labels_outer[4, 10, 10] > 0 and labels_outer[4, 14, 14] > 0
+    assert labels_outer[4, 10, 10] != labels_outer[4, 14, 14]
 
-def test_voronoi_isotropic_matches_peak_local_max_reference():
-    """Verify isotropic `voronoi_otsu_labeling` matches a direct scikit-image reference pipeline.
+    # Inner diagonal pair: dist((10,10), (13,13)) = 3*sqrt(2) ~= 4.24 um < 5.0 um
+    vol_inner = _blob_volume(
+        (9, 25, 25), [(4, 10, 10), (4, 13, 13)], sigma=(1.0, 1.2, 1.2)
+    )
+    labels_split = voronoi_otsu_labeling(
+        vol_inner,
+        spot_sigma=0.3,
+        outline_sigma=0.3,
+        pixel_sizes=ps_iso,
+        min_distance=3.0,
+        threshold=0.25,
+        seed_method="gaussian",
+    )
+    assert labels_split[4, 10, 10] != labels_split[4, 13, 13]
+    labels_merged = voronoi_otsu_labeling(
+        vol_inner,
+        spot_sigma=0.3,
+        outline_sigma=0.3,
+        pixel_sizes=ps_iso,
+        min_distance=5.0,
+        threshold=0.25,
+        seed_method="gaussian",
+    )
+    assert len(np.unique(labels_merged[labels_merged > 0])) == 1
 
-    Strategy: run `voronoi_otsu_labeling` without pixel sizes on a seeded random
-    blurred 3D volume and compare against `peak_local_max(min_distance=3)` + watershed.
-    Expected outcome: the labeled arrays are bit-for-bit identical.
+
+def test_voronoi_isotropic_matches_gaussian_intensity_reference():
+    """Verify legacy-equivalent options match a direct scikit-image intensity watershed reference.
+
+    Strategy: run `voronoi_otsu_labeling` with `seed_method='gaussian'`,
+    `split_method='intensity'`, `min_distance=3`, `keep_unseeded=False` on a
+    seeded random smoothed volume and compare against `filters.gaussian` +
+    512-bin Otsu + Euclidean `peak_local_max` + `watershed(compactness=0)`.
+    Expected outcome: contiguous `int32` IDs `0..N` and >99.5% region agreement.
     """
     rng = np.random.default_rng(0)
-    vol = gaussian_filter(rng.random((24, 48, 48)), 2.0)
-    labels = voronoi_otsu_labeling(vol, spot_sigma=1, outline_sigma=1)
+    vol = gaussian_filter(rng.random((24, 48, 48)), 2.0).astype(np.float32)
+    labels = voronoi_otsu_labeling(
+        vol,
+        spot_sigma=1,
+        outline_sigma=1,
+        min_distance=3,
+        seed_method="gaussian",
+        split_method="intensity",
+        keep_unseeded=False,
+    )
+    assert labels.dtype == np.int32
+    np.testing.assert_array_equal(np.unique(labels), np.arange(labels.max() + 1))
 
-    blurred = filters.gaussian(vol, sigma=(1, 1, 1))
+    blurred = filters.gaussian(vol, sigma=(1, 1, 1), mode="reflect", preserve_range=True)
+    outline = filters.gaussian(vol, sigma=(1, 1, 1), mode="reflect", preserve_range=True)
+    mask = outline > filters.threshold_otsu(outline, nbins=512)
+    zz, yy, xx = np.ogrid[-3:4, -3:4, -3:4]
+    fp = (zz * zz + yy * yy + xx * xx) < 3.0**2
+    coords = feature.peak_local_max(
+        blurred,
+        footprint=fp,
+        min_distance=3,
+        labels=mask.astype(np.int32),
+        exclude_border=False,
+        p_norm=2,
+    )
     peaks = np.zeros_like(blurred, dtype=bool)
-    peaks[tuple(feature.peak_local_max(blurred, min_distance=3, exclude_border=False).T)] = True
-    outline = filters.gaussian(vol, sigma=(1, 1, 1))
-    mask = outline > filters.threshold_otsu(outline)
+    if len(coords):
+        peaks[tuple(coords.T)] = True
     markers, _ = ndi.label(peaks)
-    expected = segmentation.watershed(-outline, markers, mask=mask, compactness=0.5)
-    np.testing.assert_array_equal(labels, expected)
+    expected = segmentation.watershed(-outline, markers, mask=mask, compactness=0)
+    expected_seq, _, _ = segmentation.relabel_sequential(expected)
+    assert np.mean((labels > 0) == (expected > 0)) > 0.999
+    assert int(labels.max()) == int(expected_seq.max())
+    b_got = segmentation.find_boundaries(labels, mode="inner")
+    b_exp = segmentation.find_boundaries(expected_seq, mode="inner")
+    assert np.array_equal(b_got, b_exp)
+
+
+def _pair_iou(got, truth):
+    """Compute mean IoU matching ground-truth object IDs 1..K to best predicted ID."""
+    ious = []
+    for tid in range(1, int(truth.max()) + 1):
+        tmask = truth == tid
+        pids, counts = np.unique(got[tmask], return_counts=True)
+        valid = pids > 0
+        if not np.any(valid):
+            ious.append(0.0)
+            continue
+        best_pid = int(pids[valid][np.argmax(counts[valid])])
+        pmask = got == best_pid
+        inter = np.count_nonzero(tmask & pmask)
+        union = np.count_nonzero(tmask | pmask)
+        ious.append(inter / union)
+    return float(np.mean(ious))
+
+
+def _touching_unequal_spheres_truth(shape=(36, 56, 56), c1=(18, 22, 20), r1=6.5, c2=(18, 22, 30), r2=3.5):
+    """Create a smooth synthetic touching pair and exact sphere-assigned ground truth."""
+    zz, yy, xx = np.ogrid[: shape[0], : shape[1], : shape[2]]
+    d1 = np.sqrt((zz - c1[0]) ** 2 + (yy - c1[1]) ** 2 + (xx - c1[2]) ** 2)
+    d2 = np.sqrt((zz - c2[0]) ** 2 + (yy - c2[1]) ** 2 + (xx - c2[2]) ** 2)
+    b1 = np.clip(1.0 - (d1 / r1) ** 2, 0.0, 1.0)
+    b2 = np.clip(1.0 - (d2 / r2) ** 2, 0.0, 1.0)
+    img = np.maximum(b1, b2)
+    truth = np.zeros(shape, dtype=np.int32)
+    inside1 = d1 <= r1
+    inside2 = d2 <= r2
+    truth[inside1 & (~inside2 | (d1 / r1 <= d2 / r2))] = 1
+    truth[inside2 & (~inside1 | (d2 / r2 < d1 / r1))] = 2
+    return img.astype(np.float64), truth
+
+
+def test_voronoi_otsu_dtype_and_scale_invariance_on_touching_labels():
+    """Verify invariance across float32, float64, intensity scale, and uint16 for all splits.
+
+    Strategy: evaluate a touching unequal-pair volume in `float64`, `float32`,
+    `float32 * 100.0`, and `uint16` across all four `split_method` options.
+    Expected outcome: `float32`, `float64`, and scaled `float32` yield identical
+    labels and boundaries (2 labels), and `uint16` matches >99.5% of voxels.
+    """
+    vol64, _ = _touching_unequal_spheres_truth()
+    vol32 = vol64.astype(np.float32)
+    vol_scaled = vol32 * 100.0
+    vol_u16 = np.round(vol64 * 50000.0).astype(np.uint16)
+
+    for split in ("hybrid", "voronoi", "edt", "intensity"):
+        ref = voronoi_otsu_labeling(
+            vol64, spot_sigma=2.0, outline_sigma=0.8, split_method=split
+        )
+        assert int(ref.max()) == 2
+        np.testing.assert_array_equal(
+            ref,
+            voronoi_otsu_labeling(
+                vol32, spot_sigma=2.0, outline_sigma=0.8, split_method=split
+            ),
+        )
+        np.testing.assert_array_equal(
+            ref,
+            voronoi_otsu_labeling(
+                vol_scaled, spot_sigma=2.0, outline_sigma=0.8, split_method=split
+            ),
+        )
+        got_u16 = voronoi_otsu_labeling(
+            vol_u16, spot_sigma=2.0, outline_sigma=0.8, split_method=split
+        )
+        assert int(got_u16.max()) == 2
+        assert np.mean(got_u16 == ref) > 0.995
+
+
+def test_voronoi_otsu_anisotropic_diagonal_split_symmetry():
+    """Verify physical-space Voronoi split symmetry along an anisotropic 3D diagonal.
+
+    Strategy: construct two equal R=5.0 um spheres separated along a 3D diagonal
+    on a strongly anisotropic grid `(2.0, 0.325, 0.325)` um, run
+    `split_method='voronoi'`, and compare against the exact physical bisector plane.
+    Expected outcome: 2 symmetric labels matching the physical bisector >98%.
+    """
+    sp = (2.0, 0.325, 0.325)
+    shape = (14, 100, 100)
+    zz, yy, xx = np.ogrid[: shape[0], : shape[1], : shape[2]]
+    z_um = zz * sp[0]
+    y_um = yy * sp[1]
+    x_um = xx * sp[2]
+    c1 = (5 * sp[0], 38 * sp[1], 38 * sp[2])
+    c2 = (8 * sp[0], 52 * sp[1], 52 * sp[2])
+    d1 = np.sqrt((z_um - c1[0]) ** 2 + (y_um - c1[1]) ** 2 + (x_um - c1[2]) ** 2)
+    d2 = np.sqrt((z_um - c2[0]) ** 2 + (y_um - c2[1]) ** 2 + (x_um - c2[2]) ** 2)
+    vol = np.maximum(
+        np.clip(1.0 - (d1 / 5.0) ** 2, 0.0, 1.0),
+        np.clip(1.0 - (d2 / 5.0) ** 2, 0.0, 1.0),
+    ).astype(np.float32)
+
+    labels = voronoi_otsu_labeling(
+        vol, spot_sigma=2.0, outline_sigma=0.6, pixel_sizes=sp, split_method="voronoi"
+    )
+    assert int(labels.max()) == 2
+    lbl1 = int(labels[5, 38, 38])
+    lbl2 = int(labels[8, 52, 52])
+    assert lbl1 != lbl2 and lbl1 > 0 and lbl2 > 0
+
+    fg = labels > 0
+    closer_to_c1 = d1[fg] <= d2[fg]
+    assigned_1 = labels[fg] == lbl1
+    assert np.mean(assigned_1 == closer_to_c1) > 0.98
+    vol1 = np.count_nonzero(labels == lbl1)
+    vol2 = np.count_nonzero(labels == lbl2)
+    assert abs(vol1 - vol2) / max(vol1, vol2) < 0.10
+
+
+def test_voronoi_otsu_hybrid_beats_voronoi_on_unequal_sizes():
+    """Verify default `hybrid` watershed places the boundary better than pure `voronoi` on unequal blobs.
+
+    Strategy: segment an unequal touching sphere pair (R=8.0 vs R=3.5 px) with
+    `split_method='hybrid'` and `split_method='voronoi'` and score IoU against
+    the true spheres.
+    Expected outcome: `'hybrid'` achieves mean IoU > 0.85, outperforming `'voronoi'` (< 0.75).
+    """
+    vol, truth = _touching_unequal_spheres_truth(
+        shape=(38, 56, 62), c1=(19, 28, 19), r1=8.0, c2=(19, 28, 30), r2=3.5
+    )
+    got_hybrid = voronoi_otsu_labeling(
+        vol, spot_sigma=2.0, outline_sigma=0.8, threshold=0.15, split_method="hybrid"
+    )
+    got_voronoi = voronoi_otsu_labeling(
+        vol, spot_sigma=2.0, outline_sigma=0.8, threshold=0.15, split_method="voronoi"
+    )
+    assert int(got_hybrid.max()) == 2
+    assert int(got_voronoi.max()) == 2
+    iou_hybrid = _pair_iou(got_hybrid, truth)
+    iou_voronoi = _pair_iou(got_voronoi, truth)
+    assert iou_hybrid > 0.85
+    assert iou_voronoi < 0.75
+    assert iou_hybrid > iou_voronoi + 0.10
+
+
+def test_voronoi_otsu_dog_separates_bright_dim_touching_pair():
+    """Verify DoG seed detection separates a dim object touching a brighter neighbor.
+
+    Strategy: construct two closely touching spheres where one has peak intensity
+    1.0 and the smaller neighbor has peak intensity 0.55 and compare `dog` seeding
+    against ground truth.
+    Expected outcome: `seed_method='dog'` yields 2 labels with mean IoU > 0.75.
+    """
+    shape = (24, 48, 56)
+    zz, yy, xx = np.ogrid[: shape[0], : shape[1], : shape[2]]
+    c1, r1 = (12, 24, 21), 5.0
+    c2, r2 = (12, 24, 29), 4.0
+    d1 = np.sqrt((zz - c1[0]) ** 2 + (yy - c1[1]) ** 2 + (xx - c1[2]) ** 2)
+    d2 = np.sqrt((zz - c2[0]) ** 2 + (yy - c2[1]) ** 2 + (xx - c2[2]) ** 2)
+    b1 = 1.0 * np.clip(1.0 - (d1 / r1) ** 2, 0.0, 1.0)
+    b2 = 0.55 * np.clip(1.0 - (d2 / r2) ** 2, 0.0, 1.0)
+    vol = np.maximum(b1, b2).astype(np.float32)
+
+    truth = np.zeros(shape, dtype=np.int32)
+    in1 = d1 <= r1
+    in2 = d2 <= r2
+    truth[in1 & (~in2 | (d1 / r1 <= d2 / r2))] = 1
+    truth[in2 & (~in1 | (d2 / r2 < d1 / r1))] = 2
+
+    labels = voronoi_otsu_labeling(
+        vol, spot_sigma=2.0, outline_sigma=0.7, threshold="li", seed_method="dog"
+    )
+    assert int(labels.max()) == 2
+    assert _pair_iou(labels, truth) > 0.75
+
+
+def test_voronoi_otsu_threshold_methods_and_outlier_rescue():
+    """Verify threshold modes (`li`, `triangle`, `multiotsu`, numeric, callable).
+
+    Strategy: check `li` and `triangle` match skimage references indirectly via
+    threshold cutoff, verify `multiotsu` rescues normal nuclei next to a 5x bright
+    outlier where global `otsu` fails, and check numeric/callable parity.
+    Expected outcome: outlier rescue recovers both normal nuclei under `multiotsu`;
+    `li`/`triangle` and numeric/callable paths behave as specified.
+    """
+    # Part 1: multiotsu outlier rescue vs otsu failure
+    vol = np.zeros((20, 48, 64), dtype=np.float32)
+    zz, yy, xx = np.ogrid[:20, :48, :64]
+    for cy, cx, amp in [(24, 16, 1.0), (24, 34, 1.0), (24, 52, 6.0)]:
+        d = np.sqrt((zz - 10) ** 2 + (yy - cy) ** 2 + (xx - cx) ** 2)
+        vol = np.maximum(vol, amp * np.clip(1.0 - (d / 4.5) ** 2, 0.0, 1.0))
+
+    labels_otsu = voronoi_otsu_labeling(vol, spot_sigma=1.5, outline_sigma=0.6, threshold="otsu")
+    labels_multi = voronoi_otsu_labeling(vol, spot_sigma=1.5, outline_sigma=0.6, threshold="multiotsu")
+    assert labels_otsu[10, 24, 16] == 0 and labels_otsu[10, 24, 34] == 0
+    assert labels_multi[10, 24, 16] > 0 and labels_multi[10, 24, 34] > 0
+    assert labels_multi[10, 24, 52] > 0
+    assert int(labels_multi.max()) == 3
+
+    # Part 2: numeric vs callable parity
+    num_lbl = voronoi_otsu_labeling(vol, spot_sigma=1.5, outline_sigma=0.6, threshold=0.35)
+    fn_lbl = voronoi_otsu_labeling(
+        vol, spot_sigma=1.5, outline_sigma=0.6, threshold=lambda arr: 0.35
+    )
+    np.testing.assert_array_equal(num_lbl, fn_lbl)
+    assert int(num_lbl.max()) == 3
+
+    # Part 3: li and triangle histogram match against skimage filters
+    rng = np.random.default_rng(7)
+    bimodal = np.concatenate(
+        [rng.normal(20.0, 3.0, size=40000), rng.normal(80.0, 8.0, size=10000)]
+    )
+    vol_b = bimodal.reshape((20, 50, 50)).clip(min=0.0).astype(np.float32)
+    outline = gaussian_filter(vol_b, 0.6, mode="reflect")
+    bin_w = float((outline.max() - outline.min()) / 512.0)
+
+    li_ref = float(filters.threshold_li(outline))
+    tri_ref = float(filters.threshold_triangle(outline, nbins=512))
+    got_li = voronoi_otsu_labeling(vol_b, spot_sigma=1.0, outline_sigma=0.6, threshold="li")
+    got_li_ref = voronoi_otsu_labeling(vol_b, spot_sigma=1.0, outline_sigma=0.6, threshold=li_ref)
+    assert np.mean((got_li > 0) == (got_li_ref > 0)) > 0.99
+
+    got_tri = voronoi_otsu_labeling(vol_b, spot_sigma=1.0, outline_sigma=0.6, threshold="triangle")
+    got_tri_ref = voronoi_otsu_labeling(vol_b, spot_sigma=1.0, outline_sigma=0.6, threshold=tri_ref)
+    assert np.mean((got_tri > 0) == (got_tri_ref > 0)) > 0.99
+    assert bin_w > 0
+
+
+def test_voronoi_otsu_keep_unseeded_and_contiguous_ids():
+    """Verify `keep_unseeded` retention/dropping and contiguous `int32` IDs `0..N`.
+
+    Strategy: construct two separated components (bright and slightly dimmer) closer
+    than `min_distance=15`, causing NMS to suppress the second component's seed,
+    and run both `keep_unseeded=True` and `keep_unseeded=False`.
+    Expected outcome: `keep_unseeded=True` retains both components (`0, 1, 2`);
+    `keep_unseeded=False` drops the unseeded component (`0, 1`).
+    """
+    vol = np.zeros((20, 32, 48), dtype=np.float32)
+    zz, yy, xx = np.ogrid[:20, :32, :48]
+    d1 = np.sqrt((zz - 10) ** 2 + (yy - 16) ** 2 + (xx - 16) ** 2)
+    d2 = np.sqrt((zz - 10) ** 2 + (yy - 16) ** 2 + (xx - 26) ** 2)
+    vol = np.maximum(
+        1.0 * np.clip(1.0 - (d1 / 3.0) ** 2, 0.0, 1.0),
+        0.75 * np.clip(1.0 - (d2 / 3.0) ** 2, 0.0, 1.0),
+    )
+
+    kept = voronoi_otsu_labeling(
+        vol,
+        spot_sigma=1.0,
+        outline_sigma=0.5,
+        min_distance=15.0,
+        threshold=0.25,
+        keep_unseeded=True,
+    )
+    dropped = voronoi_otsu_labeling(
+        vol,
+        spot_sigma=1.0,
+        outline_sigma=0.5,
+        min_distance=15.0,
+        threshold=0.25,
+        keep_unseeded=False,
+    )
+    assert kept.dtype == np.int32 and dropped.dtype == np.int32
+    np.testing.assert_array_equal(np.unique(kept), np.array([0, 1, 2], dtype=np.int32))
+    np.testing.assert_array_equal(np.unique(dropped), np.array([0, 1], dtype=np.int32))
+    assert kept[10, 16, 26] == 2
+    assert dropped[10, 16, 26] == 0
+
+
+def test_voronoi_otsu_per_cc_edt_matches_full_volume_edt():
+    """Verify exact per-CC EDT matches full-volume anisotropic EDT bit-for-bit.
+
+    Strategy: build 2D and 3D multi-component binary masks with both interior and
+    image-border-touching shapes under anisotropic sampling, compare `_cc_edt`
+    for every CC against full-volume `ndi.distance_transform_edt`, and test
+    `seed_method='edt'`.
+    Expected outcome: `_cc_edt` is bit-for-bit identical inside every CC and
+    `seed_method='edt'` separates touching spheres cleanly.
+    """
+    from eigenp_utils.image_and_labels_utils import _cc_edt
+
+    rng = np.random.default_rng(11)
+    # 2D test with border-touching and interior CCs
+    mask2 = np.zeros((40, 50), dtype=bool)
+    mask2[0:6, 0:8] = True
+    mask2[15:28, 12:25] = True
+    mask2[34:40, 40:50] = True
+    mask2[10:14, 38:44] = rng.random((4, 6)) > 0.25
+    sp2 = (0.5, 1.25)
+    full2 = ndi.distance_transform_edt(mask2, sampling=sp2)
+    cc2, n2 = ndi.label(mask2)
+    for cid, sl in enumerate(ndi.find_objects(cc2), start=1):
+        sub = cc2[sl] == cid
+        got = _cc_edt(sub, sl, mask2.shape, sp2)
+        np.testing.assert_array_equal(got[sub], full2[sl][sub])
+
+    # 3D test with anisotropic spacing and Z-border-touching CC
+    mask3 = np.zeros((16, 36, 40), dtype=bool)
+    mask3[0:4, 2:10, 2:10] = True
+    mask3[5:13, 14:26, 16:30] = True
+    mask3[12:16, 28:36, 30:40] = True
+    sp3 = (2.0, 0.325, 0.325)
+    full3 = ndi.distance_transform_edt(mask3, sampling=sp3)
+    cc3, n3 = ndi.label(mask3)
+    assert n3 >= 3
+    for cid, sl in enumerate(ndi.find_objects(cc3), start=1):
+        sub = cc3[sl] == cid
+        got = _cc_edt(sub, sl, mask3.shape, sp3)
+        np.testing.assert_array_equal(got[sub], full3[sl][sub])
+
+    # seed_method='edt' oracle on touching spheres
+    vol, _ = _touching_unequal_spheres_truth(
+        shape=(28, 48, 52), c1=(14, 24, 18), r1=6.0, c2=(14, 24, 27), r2=4.5
+    )
+    labels_edt = voronoi_otsu_labeling(
+        vol, spot_sigma=2.0, outline_sigma=0.7, threshold=0.2, seed_method="edt"
+    )
+    assert int(labels_edt.max()) == 2
+
+
+def test_voronoi_otsu_edge_cases_and_validation():
+    """Verify boundary shapes, non-finite inputs, Fortran order, xarray, and invalid kwargs.
+
+    Strategy: exercise empty, constant, all-zero, single-voxel, NaN/inf, all-NaN,
+    equal/inverted/zero sigmas, Fortran-contiguous array, 2D/3D `xr.DataArray`,
+    and invalid parameter values.
+    Expected outcome: edge inputs return safe `int32` arrays (with warnings for
+    non-finite values), Fortran matches C order, DataArray returns matching array,
+    and invalid arguments raise `ValueError`.
+    """
+    import pytest
+
+    # Empty, constant, zero, single voxel
+    empty = np.zeros((0, 10, 10), dtype=np.float32)
+    out_empty = voronoi_otsu_labeling(empty)
+    assert out_empty.shape == (0, 10, 10) and out_empty.dtype == np.int32
+
+    for bad_arr in [
+        np.zeros((10, 10, 10), dtype=np.float32),
+        np.full((10, 10, 10), 7.0, dtype=np.float32),
+        np.ones((1, 1, 1), dtype=np.float32),
+    ]:
+        out = voronoi_otsu_labeling(bad_arr)
+        assert out.shape == bad_arr.shape and out.dtype == np.int32
+        assert np.all(out == 0)
+
+    # Non-finite voxels emit warning and stay 0; all-NaN returns all-zero
+    vol_nan = _blob_volume((16, 32, 32), [(8, 16, 16)], sigma=3.0).astype(np.float32)
+    vol_nan[0, 0, 0] = np.nan
+    vol_nan[0, 0, 1] = np.inf
+    vol_nan[0, 0, 2] = -np.inf
+    with pytest.warns(UserWarning):
+        out_nan = voronoi_otsu_labeling(vol_nan, spot_sigma=1.5, outline_sigma=0.6)
+    assert out_nan[0, 0, 0] == 0 and out_nan[0, 0, 1] == 0 and out_nan[0, 0, 2] == 0
+    assert out_nan[8, 16, 16] == 1
+
+    with pytest.warns(UserWarning):
+        out_allnan = voronoi_otsu_labeling(np.full((8, 12, 12), np.nan, dtype=np.float32))
+    assert np.all(out_allnan == 0)
+
+    # Equal / inverted / zero sigmas and Fortran order
+    vol_clean = _blob_volume((16, 32, 32), [(8, 16, 16)], sigma=3.0).astype(np.float32)
+    for ss, os_val in [(1.5, 1.5), (0.8, 1.5), (0.0, 0.8), (1.5, 0.0)]:
+        out_sig = voronoi_otsu_labeling(vol_clean, spot_sigma=ss, outline_sigma=os_val)
+        assert int(out_sig.max()) == 1 and out_sig[8, 16, 16] == 1
+
+    c_lbl = voronoi_otsu_labeling(vol_clean, spot_sigma=1.5, outline_sigma=0.6)
+    f_lbl = voronoi_otsu_labeling(
+        np.asfortranarray(vol_clean), spot_sigma=1.5, outline_sigma=0.6
+    )
+    np.testing.assert_array_equal(c_lbl, f_lbl)
+
+    # 2D and 3D xr.DataArray
+    xr = pytest.importorskip("xarray")
+    da3 = xr.DataArray(vol_clean, dims=("Z", "Y", "X"))
+    out_da3 = voronoi_otsu_labeling(da3, spot_sigma=1.5, outline_sigma=0.6)
+    assert isinstance(out_da3, np.ndarray) and np.array_equal(out_da3, c_lbl)
+
+    da2 = xr.DataArray(vol_clean[8], dims=("Y", "X"))
+    out_da2 = voronoi_otsu_labeling(da2, spot_sigma=1.5, outline_sigma=0.6)
+    assert out_da2.shape == (32, 32) and int(out_da2.max()) == 1
+
+    # Invalid kwargs raise ValueError
+    for kwargs in [
+        {"seed_method": "bad"},
+        {"split_method": "bad"},
+        {"threshold": "bad"},
+        {"min_distance": -1.0},
+        {"backend": "bad"},
+    ]:
+        with pytest.raises(ValueError):
+            voronoi_otsu_labeling(vol_clean, **kwargs)
+
+
+def test_voronoi_numba_kernels_match_scipy_and_numpy():
+    """Verify Numba Gaussian, histogram, and 3x3 masked local-max kernels match SciPy/NumPy.
+
+    Strategy: test `gaussian_filter_separable` against `ndi.gaussian_filter`
+    (2D, 3D, thin Z < kernel radius, zero sigmas, float32/float64, in-place
+    and out-of-place), check `histogram_float` is bit-identical to `np.histogram`,
+    and check `local_max_3x3_masked` is bit-identical to masked 3x3 `maximum_filter`.
+    Expected outcome: Gaussian matches within float32/float64 tolerances; histogram
+    and masked local-maxima match bit-for-bit.
+    """
+    import pytest
+
+    pytest.importorskip("numba")
+    from eigenp_utils import _voronoi_numba as vnb
+
+    rng = np.random.default_rng(42)
+
+    # 1. Separable Gaussian blur vs scipy.ndimage.gaussian_filter
+    for dtype, atol in ((np.float32, 1e-5), (np.float64, 1e-12)):
+        arr2 = rng.standard_normal((37, 43)).astype(dtype)
+        for sig2 in ((1.7, 2.3), (0.0, 2.0), (0.0, 0.0)):
+            ref2 = ndi.gaussian_filter(arr2, sigma=sig2, mode="reflect")
+            got2 = vnb.gaussian_filter_separable(arr2, sig2)
+            np.testing.assert_allclose(got2, ref2, atol=atol, rtol=atol)
+
+            # out=separate array and in-place out=arr
+            sep = np.empty_like(arr2)
+            assert vnb.gaussian_filter_separable(arr2, sig2, out=sep) is sep
+            np.testing.assert_allclose(sep, ref2, atol=atol, rtol=atol)
+
+            inp = arr2.copy()
+            assert vnb.gaussian_filter_separable(inp, sig2, out=inp) is inp
+            np.testing.assert_allclose(inp, ref2, atol=atol, rtol=atol)
+
+        # Thin 3D stack where Z=3 < lw=16 (sigma=4.0) tests exact periodic reflect
+        thin3 = rng.standard_normal((3, 29, 31)).astype(dtype)
+        sig_thin = (4.0, 1.5, 2.0)
+        ref_thin = ndi.gaussian_filter(thin3, sigma=sig_thin, mode="reflect")
+        got_thin = vnb.gaussian_filter_separable(thin3, sig_thin)
+        np.testing.assert_allclose(got_thin, ref_thin, atol=atol, rtol=atol)
+
+        # Standard 3D volume with 3-axis in-place vs separate vs None
+        vol3 = rng.standard_normal((15, 29, 31)).astype(dtype)
+        sig3 = (1.2, 2.0, 0.8)
+        ref3 = ndi.gaussian_filter(vol3, sigma=sig3, mode="reflect")
+        vol_orig = vol3.copy()
+        got3 = vnb.gaussian_filter_separable(vol3, sig3)
+        np.testing.assert_array_equal(vol3, vol_orig)
+        np.testing.assert_allclose(got3, ref3, atol=atol, rtol=atol)
+
+        inp3 = vol3.copy()
+        assert vnb.gaussian_filter_separable(inp3, sig3, out=inp3) is inp3
+        np.testing.assert_allclose(inp3, ref3, atol=atol, rtol=atol)
+
+    # 2. histogram_float bit-identical to np.histogram
+    for dtype in (np.float32, np.float64):
+        vals = rng.normal(10.0, 25.0, size=(20, 41, 37)).astype(dtype)
+        vals[0, 0, 0] = -12.5
+        vals[0, 0, 1] = 85.0
+        lo, hi = float(vals.min()), float(vals.max())
+        got_h = vnb.histogram_float(vals, lo, hi, nbins=512)
+        exp_h, _ = np.histogram(vals, bins=512, range=(lo, hi))
+        np.testing.assert_array_equal(got_h, exp_h)
+
+        # Constant range fallback lo == hi
+        const = np.full((8, 8), 3.25, dtype=dtype)
+        np.testing.assert_array_equal(
+            vnb.histogram_float(const, 3.25, 3.25, nbins=64),
+            np.histogram(const, bins=64, range=(3.25, 3.25))[0],
+        )
+
+    # 3. local_max_3x3_masked bit-identical to scipy maximum_filter
+    for shape in ((31, 43), (13, 27, 35)):
+        score = rng.integers(0, 15, size=shape).astype(np.float32)  # lots of ties/plateaus
+        mask = rng.random(shape) > 0.35
+        got_m = vnb.local_max_3x3_masked(score, mask)
+        exp_m = mask & (score == ndi.maximum_filter(score, size=3, mode="nearest"))
+        np.testing.assert_array_equal(got_m, exp_m)
+
+
+def test_voronoi_otsu_numba_matches_scipy_and_fallback_when_missing(monkeypatch):
+    """Verify Numba backend parity with SciPy and graceful fallback without Numba.
+
+    Strategy: (1) with Numba present, compare `backend='numba'` against
+    `backend='scipy'` on 2D, 3D anisotropic dense blobs, and large downsampled
+    volumes across seeding/splitting modes; (2) simulate missing `numba` in
+    `sys.modules` (Pyodide-safe, no subprocess) and verify `backend='auto'` falls
+    back identically while `backend='numba'` raises a helpful ImportError.
+    Expected outcome: label counts match and voxel agreement exceeds 99.9%;
+    missing `numba` degrades gracefully on `'auto'` and raises `[fast]` hint.
+    """
+    import importlib
+    import sys
+    import pytest
+
+    pytest.importorskip("numba")
+
+    rng = np.random.default_rng(123)
+    # 3D anisotropic multi-blob volume
+    pts = [(6 + i * 2, 18 + (i % 3) * 14, 20 + (i // 3) * 16) for i in range(6)]
+    vol3 = _blob_volume((20, 64, 64), pts, sigma=(1.2, 4.0, 4.0)).astype(np.float32)
+    vol3 += (0.02 * rng.random(vol3.shape)).astype(np.float32)
+    ps = {"Z": 2.0, "Y": 0.325, "X": 0.325}
+
+    for sm in ("dog", "gaussian"):
+        for spm in ("hybrid", "voronoi"):
+            ref = voronoi_otsu_labeling(
+                vol3, spot_sigma=1.5, outline_sigma=0.6, pixel_sizes=ps,
+                seed_method=sm, split_method=spm, backend="scipy",
+            )
+            nb_lbl = voronoi_otsu_labeling(
+                vol3, spot_sigma=1.5, outline_sigma=0.6, pixel_sizes=ps,
+                seed_method=sm, split_method=spm, backend="numba",
+            )
+            assert int(ref.max()) == int(nb_lbl.max())
+            assert np.mean(ref == nb_lbl) > 0.999
+
+    # 2D and large >= 500k voxel downsampled seed path
+    ref2 = voronoi_otsu_labeling(vol3[10], spot_sigma=2.0, outline_sigma=1.0, backend="scipy")
+    nb2 = voronoi_otsu_labeling(vol3[10], spot_sigma=2.0, outline_sigma=1.0, backend="numba")
+    assert int(ref2.max()) == int(nb2.max())
+    assert np.mean(ref2 == nb2) > 0.999
+
+    large_vol = _blob_volume((24, 150, 150), [(12, 75, 75), (12, 75, 92)], sigma=(2.0, 6.0, 6.0)).astype(np.float32)
+    assert large_vol.size >= 500_000
+    ref_l = voronoi_otsu_labeling(large_vol, spot_sigma=4.0, outline_sigma=2.0, backend="scipy")
+    nb_l = voronoi_otsu_labeling(large_vol, spot_sigma=4.0, outline_sigma=2.0, backend="numba")
+    assert int(ref_l.max()) == int(nb_l.max()) == 2
+    assert np.mean(ref_l == nb_l) > 0.999
+
+    # In-process simulated missing numba (Pyodide-safe)
+    import eigenp_utils
+
+    for name in list(sys.modules):
+        if name == "numba" or name.startswith("numba."):
+            monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setitem(sys.modules, "numba", None)
+    for modname in ("eigenp_utils._voronoi_numba", "eigenp_utils.image_and_labels_utils"):
+        if modname in sys.modules:
+            monkeypatch.delitem(sys.modules, modname, raising=False)
+    for attr in ("_voronoi_numba", "image_and_labels_utils"):
+        if hasattr(eigenp_utils, attr):
+            monkeypatch.delattr(eigenp_utils, attr)
+
+    reloaded = importlib.import_module("eigenp_utils.image_and_labels_utils")
+    auto_out = reloaded.voronoi_otsu_labeling(
+        vol3, spot_sigma=1.5, outline_sigma=0.6, pixel_sizes=ps, backend="auto"
+    )
+    scipy_out = reloaded.voronoi_otsu_labeling(
+        vol3, spot_sigma=1.5, outline_sigma=0.6, pixel_sizes=ps, backend="scipy"
+    )
+    np.testing.assert_array_equal(auto_out, scipy_out)
+
+    with pytest.raises(ImportError, match=r"eigenp-utils\[fast\]"):
+        reloaded.voronoi_otsu_labeling(vol3, backend="numba")
+
+
+
+def _touching_labels(shape, n_labels, seed, grow=4):
+    """Labels grown from random seeds: neighbours touch each other and background (0) fills the gaps."""
+    rng = np.random.default_rng(seed)
+    seeds = np.zeros(shape, dtype=np.int32)
+    coords = tuple(rng.integers(0, s, n_labels) for s in shape)
+    seeds[coords] = np.arange(1, n_labels + 1)
+    return segmentation.expand_labels(seeds, distance=grow)
+
+
+def _outline_oracle(labels, width, in_plane):
+    """Reference outline from the exact Euclidean distance transform, one label at a time.
+
+    A pixel of label l is outline when its distance to the nearest pixel not equal
+    to l is <= width; that is the definition of `label_outlines`. With in_plane the
+    distance is taken within each Z slice.
+    """
+    if labels.ndim == 3 and in_plane:
+        return np.stack([_outline_oracle(s, width, in_plane) for s in labels])
+    out = np.zeros_like(labels)
+    for lab in np.unique(labels[labels != 0]):
+        mask = labels == lab
+        if mask.all():
+            continue  # nothing differs: no outline
+        edge = mask & (ndi.distance_transform_edt(mask) <= width)
+        out[edge] = lab
+    return out
+
+
+@pytest.mark.parametrize("ndim,in_plane", [(2, True), (3, True), (3, False)])
+def test_label_outlines_width1_matches_find_boundaries_inner(ndim, in_plane):
+    """With width=1, label_outlines equals skimage's inner boundaries times the labels.
+
+    Strategy: touching labels with background gaps (some cut by the image border);
+    the reference is np.where(find_boundaries(mode='inner'), labels, 0), computed
+    on the whole array (2D, or 3D with in_plane=False) or on each Z slice (in_plane=True).
+    Expected outcome: identical arrays.
+    """
+    shape = (40, 48) if ndim == 2 else (12, 32, 36)
+    labels = _touching_labels(shape, 25, seed=ndim)
+    if ndim == 3 and in_plane:
+        ref = np.stack([np.where(segmentation.find_boundaries(s, mode="inner"), s, 0) for s in labels])
+    else:
+        ref = np.where(segmentation.find_boundaries(labels, mode="inner"), labels, 0)
+    np.testing.assert_array_equal(label_outlines(labels, in_plane=in_plane), ref)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+@pytest.mark.parametrize("ndim,in_plane", [(2, True), (3, True), (3, False)])
+def test_label_outlines_width_matches_distance_transform(width, ndim, in_plane):
+    """Outlines of any width equal the Euclidean distance-transform definition.
+
+    Strategy: touching labels with background gaps; the oracle marks a pixel of
+    label l when its exact Euclidean distance to the nearest pixel not equal to l
+    is <= width (within each Z slice for in_plane=True). Labels cut by the image
+    border are included, so the edge handling (outside counts as the edge label)
+    is checked too.
+    Expected outcome: identical arrays, and thicker widths give supersets.
+    """
+    shape = (40, 48) if ndim == 2 else (10, 30, 34)
+    labels = _touching_labels(shape, 20, seed=10 + ndim, grow=6)
+    out = label_outlines(labels, in_plane=in_plane, width=width)
+    np.testing.assert_array_equal(out, _outline_oracle(labels, width, in_plane))
+    if width > 1:
+        thinner = label_outlines(labels, in_plane=in_plane, width=width - 1)
+        assert np.all(out[thinner > 0] == thinner[thinner > 0])
+        assert (out > 0).sum() > (thinner > 0).sum()
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int32, np.int64])
+def test_label_outlines_keep_ids_and_dtype(dtype):
+    """Every outline pixel carries its own label id, in the input dtype.
+
+    Strategy: touching labels cast to several integer dtypes.
+    Expected outcome: same shape and dtype; out[out > 0] == labels[out > 0];
+    background never appears as outline; every label has a non-empty outline
+    and keeps interior pixels (objects are larger than the outline).
+    """
+    labels = _touching_labels((10, 40, 40), 12, seed=3, grow=6).astype(dtype)
+    out = label_outlines(labels)
+    assert out.shape == labels.shape and out.dtype == labels.dtype
+    on = out > 0
+    np.testing.assert_array_equal(out[on], labels[on])
+    assert not np.any(on & (labels == 0))
+    ids = set(np.unique(labels[labels > 0]))
+    assert set(np.unique(out[on])) == ids
+    assert all(np.any((labels == i) & ~on) for i in ids)
+
+
+def test_label_outlines_sphere_caps_rings_vs_filled():
+    """In-plane outlines draw rings on every Z slice; 3D outlines fill the end caps.
+
+    Strategy: a ball of radius 8 (17 slices) in a padded volume. Its second slice
+    (the first is a single pixel) is a disk of 45 pixels; its middle slice a large one.
+    Expected outcome:
+    (+) in_plane=True: every slice's outline equals the 2D outline of that slice,
+        and under 60% of the top disk is outline (a ring);
+    (-) in_plane=False: over 90% of the top disk is outline (a filled cap; only
+        pixels whose Z neighbours are inside the ball stay interior);
+    both modes agree on the middle slice up to the few pixels that change
+    between neighbouring slices, and the middle-slice ring is far smaller than its disk.
+    """
+    from skimage.morphology import ball
+
+    labels = np.zeros((21, 25, 25), np.int32)
+    labels[2:19, 4:21, 4:21] = 7 * ball(8)
+    top, mid = 3, 10  # first slice where the digital ball is a disk; equator
+    ring = label_outlines(labels, in_plane=True)
+    full = label_outlines(labels, in_plane=False)
+    for z in (top, mid):
+        np.testing.assert_array_equal(ring[z], label_outlines(labels[z]))
+    disk = (labels[top] > 0).sum()
+    assert (ring[top] > 0).sum() < 0.6 * disk
+    assert (full[top] > 0).sum() > 0.9 * disk
+    assert np.all(full[mid][ring[mid] > 0] == 7)  # 3D outline contains the in-plane one
+    assert (ring[mid] > 0).sum() < 0.3 * (labels[mid] > 0).sum()
+
+
+def test_label_outlines_edge_cases_and_validation():
+    """Degenerate inputs give empty outlines; invalid inputs raise.
+
+    (+) all-zero labels -> all zero; a single label filling the image -> no
+        outline (no differing pixel, and outside the image counts as the edge label);
+        bool input works like 0/1 labels and returns bool;
+        2D input ignores in_plane.
+    (-) width 0, 1.5 or True -> ValueError; float labels -> TypeError;
+        1-D / 4-D input -> ValueError.
+    """
+    assert not label_outlines(np.zeros((5, 6, 7), np.int32)).any()
+    assert not label_outlines(np.full((8, 9), 3, np.uint16)).any()
+
+    square = np.zeros((9, 9), bool)
+    square[2:7, 2:7] = True
+    out = label_outlines(square)
+    assert out.dtype == bool
+    np.testing.assert_array_equal(out, label_outlines(square.astype(np.uint8)).astype(bool))
+    assert out.sum() == 16 and not out[3:6, 3:6].any()
+    np.testing.assert_array_equal(label_outlines(square, in_plane=False), out)
+
+    labels = np.ones((4, 4), np.int32)
+    for bad in (0, 1.5, True):
+        with pytest.raises(ValueError, match="width"):
+            label_outlines(labels, width=bad)
+    with pytest.raises(TypeError, match="integer"):
+        label_outlines(labels.astype(float))
+    for shape in ((4,), (2, 3, 4, 5)):
+        with pytest.raises(ValueError, match="2D or 3D"):
+            label_outlines(np.ones(shape, np.int32))
 
 
 def test_windowed_slice_projection_max():

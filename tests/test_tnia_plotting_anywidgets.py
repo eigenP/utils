@@ -2,6 +2,7 @@
 
 import ast
 import base64
+import contextlib
 import importlib
 import inspect
 import io
@@ -4260,29 +4261,110 @@ def test_attenuated_mip_uses_the_display_range():
         plt.close(fig)
 
 
-def test_um_calibrated_output_is_identical_to_the_base_commit():
-    """D01 (-) control: µm-calibrated renders are unchanged by the shared conventions.
-
-    Strategy: render the fixture's figures (``tests/_tnia_um_reference.py``:
-    single channel, two channels, slice widget; explicit display settings so
-    only pixel-size handling can matter) and compare with
-    ``tnia_um_reference.npz``, generated on the base commit af8d252.
-    Expected outcome: identical panel arrays, extents, axes positions, clims
-    and scale-bar labels; with the same matplotlib version also the same PNG
-    bytes.
-    """
+def _um_reference():
+    """The ``tests/_tnia_um_reference.py`` module (reference renders of the D01 control)."""
     sys.path.insert(0, str(Path(__file__).parent))
     try:
         import _tnia_um_reference as ref
     finally:
         sys.path.pop(0)
+    return ref
+
+
+def _same_renderer(ref, expected):
+    """True when this Matplotlib and FreeType are the ones the fixture's pixel hashes come from."""
+    mpl_version, freetype_version = ref.renderer_versions()
+    return (str(expected["matplotlib_version"]) == mpl_version
+            and str(expected["freetype_version"]) == freetype_version)
+
+
+@contextlib.contextmanager
+def _inter_hidden():
+    """Inter unavailable to Matplotlib (as on a CI runner without it), restored on exit."""
+    from matplotlib import font_manager
+
+    def clear_caches():
+        font_manager.fontManager._findfont_cached.cache_clear()
+        font_manager._get_font.cache_clear()
+
+    saved = font_manager.fontManager.ttflist
+    font_manager.fontManager.ttflist = [f for f in saved if "inter" not in f.name.lower()]
+    clear_caches()
+    try:
+        yield
+    finally:
+        font_manager.fontManager.ttflist = saved
+        clear_caches()
+
+
+# What a machine's matplotlibrc can set (one did: Inter first, no hinting, dpi 200)
+_HOSTILE_RC = {"font.family": ["Inter", "sans-serif", "DejaVu Sans"],
+               "text.hinting": "no_hinting", "figure.dpi": 200}
+
+
+@pytest.mark.parametrize("environment", ["as_installed", "inter_hidden", "hostile_rc"])
+def test_um_calibrated_output_is_identical_to_the_base_commit(environment):
+    """D01 (-) control: µm-calibrated renders are unchanged by the shared conventions.
+
+    Strategy: render the fixture's figures (``tests/_tnia_um_reference.py``:
+    single channel, two channels, slice widget; explicit display settings so
+    only pixel-size handling can matter) and compare with
+    ``tnia_um_reference.npz``, generated on the base commit af8d252. The
+    reference render pins Matplotlib's default rcParams and DejaVu Sans, so it
+    is run as installed, with Inter hidden from the font manager, and under a
+    matplotlibrc-like context that used to change the pixels (Inter first,
+    ``text.hinting: no_hinting``, ``figure.dpi: 200``).
+    Expected outcome: identical panel arrays, extents, axes positions, clims
+    and scale-bar labels in every environment; with the fixture's Matplotlib
+    and FreeType also identical decoded RGBA pixels (hashed; the PNG bytes are
+    not compared, they depend on Pillow's deflate build).
+    """
+    ref = _um_reference()
     expected = np.load(ref.FIXTURE)
-    got = ref.render_um_reference()
-    same_mpl = str(expected["matplotlib_version"]) == matplotlib.__version__
+    with contextlib.ExitStack() as stack:
+        if environment == "inter_hidden":
+            stack.enter_context(_inter_hidden())
+        elif environment == "hostile_rc":
+            stack.enter_context(matplotlib.rc_context(_HOSTILE_RC))
+        got = ref.render_um_reference()
+    same_renderer = _same_renderer(ref, expected)
     for key in expected.files:
-        if key == "matplotlib_version" or (key.endswith("png_sha256") and not same_mpl):
+        if key in ("matplotlib_version", "freetype_version") or ("_rgba_" in key and not same_renderer):
             continue
         np.testing.assert_array_equal(got[key], expected[key], err_msg=key)
+
+
+def test_um_reference_pixel_hash_detects_a_one_pixel_change(monkeypatch):
+    """D01 (+) control for the pixel hash: one changed panel pixel is caught.
+
+    Strategy: render the reference figures with one XY-panel pixel of the
+    single-channel figure raised from background to vmax (3000) just before its
+    pixels are hashed; the panel array itself was recorded before the change.
+    Expected outcome: that figure's RGBA hash differs from the fixture, the
+    other two figures' hashes and every non-hash key still match. Skipped
+    with a different Matplotlib or FreeType than the fixture's.
+    """
+    ref = _um_reference()
+    expected = np.load(ref.FIXTURE)
+    if not _same_renderer(ref, expected):
+        pytest.skip("pixel hashes are only defined for the fixture's Matplotlib and FreeType")
+    record = ref.rgba_record
+
+    def tampered(fig, prefix):
+        if prefix == "single":
+            im = fig.axXY.images[0]
+            data = np.array(im.get_array())
+            assert data[10, 15] < 1500  # background, outside the bright block (rows 5-8)
+            data[10, 15] = 3000
+            im.set_data(data)
+        return record(fig, prefix)
+
+    monkeypatch.setattr(ref, "rgba_record", tampered)
+    got = ref.render_um_reference()
+    assert str(got["single_rgba_sha256"]) != str(expected["single_rgba_sha256"])
+    for key in expected.files:
+        if key not in ("matplotlib_version", "freetype_version", "single_rgba_sha256"):
+            np.testing.assert_array_equal(got[key], expected[key], err_msg=key)
 
 
 def test_cm_calibrated_tiff_round_trip_gives_um_and_the_right_aspect(tmp_path):

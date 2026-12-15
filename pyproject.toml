@@ -44,7 +44,9 @@ plotting = [
 ]
 single-cell = [
     "pacmap>=0.7.3",
-    "scanpy", "anndata",
+    "scanpy",
+    # >=0.11: first release that stores scipy.sparse arrays (csr_array) in layers
+    "anndata>=0.11",
     "esda",
     "libpysal",
     "leidenalg",

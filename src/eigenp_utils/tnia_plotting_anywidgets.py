@@ -4503,7 +4503,10 @@ rotate_view : float or (Z, Y, X) degrees, optional
     Rotates the XY panel (a float) or the XY, XZ and ZY panels
     counter-clockwise for display only; slabs stay along the array axes.
 channel_labels : list of str, optional
-    Names drawn above the panels and in the GUI rows.
+    Names drawn above the panels and shown as hover tooltips on the
+    indexed GUI rows (Changed, 2026-12: GUI rows show a compact
+    fixed-width coloured index so controls align across varying name
+    lengths).
 channel_label_fontsize_pt : float, optional
     Label font size in points; None is 3% of the figure width (8..24 pt).
 blending : str, optional
