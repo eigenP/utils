@@ -9,6 +9,16 @@ function on the base commit af8d252 (before the shared conventions module):
     PYTHONPATH=<af8d252>/src python tests/_tnia_um_reference.py
 
 Run from the repository root; it overwrites the fixture.
+
+The pixel hashes (``*_rgba_sha256``) are compared only when matplotlib and
+FreeType have the versions recorded in the fixture; everything else is
+compared always.
+
+Changed (2026-12): the hashes are of the raw RGBA pixels at 40 dpi, not of
+the PNG bytes, whose encoding (Pillow / zlib) varies between environments;
+the fixture records the FreeType version too. It was regenerated on af8d252
+(matplotlib 3.11.2), and the base commit and the current code give identical
+pixels.
 """
 
 import hashlib
@@ -17,6 +27,7 @@ import pathlib
 
 import matplotlib
 import numpy as np
+from matplotlib import ft2font
 
 FIXTURE = pathlib.Path(__file__).with_name("tnia_um_reference.npz")
 
@@ -40,9 +51,12 @@ def _figure_record(fig, prefix):
         if im.get_array().ndim == 2:
             out[f"{prefix}_{name}_clim"] = np.asarray(im.get_clim(), dtype=float)
     out[f"{prefix}_label"] = np.array([t.get_text() for t in fig.axXY.texts])
+    # Hash the raw RGBA pixels, not PNG bytes: the PNG encoding (Pillow / zlib)
+    # differs between environments with the same matplotlib even when every pixel
+    # is the same, which made the PNG hash fail with identical renders.
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=40)
-    out[f"{prefix}_png_sha256"] = np.array(hashlib.sha256(buf.getvalue()).hexdigest())
+    fig.savefig(buf, format="rgba", dpi=40)
+    out[f"{prefix}_rgba_sha256"] = np.array(hashlib.sha256(buf.getvalue()).hexdigest())
     return out
 
 
@@ -53,7 +67,10 @@ def render_um_reference():
 
     vol = _volume()
     ps = {"Z": 2.0, "Y": 0.5, "X": 0.5, "unit": "µm"}
-    rec = {"matplotlib_version": np.array(matplotlib.__version__)}
+    rec = {
+        "matplotlib_version": np.array(matplotlib.__version__),
+        "freetype_version": np.array(ft2font.__freetype_version__),
+    }
 
     fig = show_zyx_max(vol, pixel_sizes=ps, figsize=(4, 4), colormap="gray", vmin=0, vmax=3000)
     rec.update(_figure_record(fig, "single"))

@@ -4268,8 +4268,8 @@ def test_um_calibrated_output_is_identical_to_the_base_commit():
     only pixel-size handling can matter) and compare with
     ``tnia_um_reference.npz``, generated on the base commit af8d252.
     Expected outcome: identical panel arrays, extents, axes positions, clims
-    and scale-bar labels; with the same matplotlib version also the same PNG
-    bytes.
+    and scale-bar labels; with the same matplotlib and FreeType versions also
+    the same rendered RGBA pixels (hashed raw, so the PNG encoder does not matter).
     """
     sys.path.insert(0, str(Path(__file__).parent))
     try:
@@ -4278,9 +4278,14 @@ def test_um_calibrated_output_is_identical_to_the_base_commit():
         sys.path.pop(0)
     expected = np.load(ref.FIXTURE)
     got = ref.render_um_reference()
-    same_mpl = str(expected["matplotlib_version"]) == matplotlib.__version__
+    from matplotlib import ft2font
+
+    same_raster = (
+        str(expected["matplotlib_version"]) == matplotlib.__version__
+        and str(expected["freetype_version"]) == ft2font.__freetype_version__
+    )
     for key in expected.files:
-        if key == "matplotlib_version" or (key.endswith("png_sha256") and not same_mpl):
+        if key.endswith("_version") or (key.endswith("_sha256") and not same_raster):
             continue
         np.testing.assert_array_equal(got[key], expected[key], err_msg=key)
 
