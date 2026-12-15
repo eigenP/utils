@@ -525,7 +525,7 @@ def preprocess_subset(
             # Standard seurat flavor works on log-normalized data.
             hvg_kwargs["layer"] = X_layer_for_pca
 
-        sc.pp.highly_variable_genes(A, **hvg_kwargs)
+        _sc_highly_variable_genes(A, **hvg_kwargs)
 
     # ---------- subset HVGs (optional but common) ----------
     if subset_to_hvgs:
@@ -549,7 +549,7 @@ def preprocess_subset(
     # arpack needs n_comps < min(n_obs, n_features used by the PCA)
     has_hvg = "highly_variable" in A.var
     n_features = int(A.var["highly_variable"].sum()) if has_hvg else A.n_vars
-    sc.tl.pca(
+    _sc_pca(
         A,
         n_comps=min(n_comps, n_features - 1, A.n_obs - 1),
         mask_var="highly_variable" if has_hvg else None,
@@ -563,15 +563,20 @@ def preprocess_subset(
         n_neighbors = pacmap_heuristic_n_neighbors(A.n_obs)
     n_neighbors = min(n_neighbors, A.n_obs - 1)
     if use_rep is not None:
-        sc.pp.neighbors(A, n_neighbors=n_neighbors, use_rep=use_rep)
+        _sc_neighbors(A, n_neighbors=n_neighbors, use_rep=use_rep)
     else:
-        sc.pp.neighbors(
-            A, n_neighbors=n_neighbors, n_pcs=min(n_pcs, A.obsm["X_pca"].shape[1])
+        # use_rep="X_pca" explicitly: without it scanpy ignores n_pcs and uses .X when
+        # n_vars <= 50 (e.g. few HVGs), which also crashes umap-learn 0.6 on scanpy 1.11.
+        _sc_neighbors(
+            A,
+            n_neighbors=n_neighbors,
+            use_rep="X_pca",
+            n_pcs=min(n_pcs, A.obsm["X_pca"].shape[1]),
         )
 
     # ---------- clustering ----------
     if cluster_key == "leiden":
-        sc.tl.leiden(
+        _sc_leiden(
             A, resolution=resolution, key_added="leiden", random_state=random_state, flavor='igraph', n_iterations=2, directed=False
         )
     else:
@@ -1456,6 +1461,161 @@ def check_gene_adata(adata, gene, use_raw: bool = False):
         raise TypeError("Input 'gene' must be a string, list, or dictionary.")
 
 
+# --- scanpy keyword compatibility ---------------------------------------------------
+# scanpy 1.13 renamed use_rep / neighbors_key / layer -> `use` and key_added / score_name
+# -> `out` (FutureWarning on the old names; passing an old name at all warns, even as
+# None), and deprecated use_raw. scanpy < 1.13 (the only one on Python 3.11 / 3.12)
+# accepts only the old names. The wrappers below take the old names and translate them
+# for scanpy >= 1.13; outputs land in the legacy places on every version.
+
+
+def _scanpy_uses_use_out_kwargs() -> bool:
+    """True for scanpy >= 1.13 (the `use` / `out` keyword API)."""
+    global _SCANPY_USE_OUT
+    if _SCANPY_USE_OUT is None:
+        from importlib.metadata import version  # not sc.__version__ (deprecated in 1.13)
+
+        m = re.match(r"(\d+)\.(\d+)", version("scanpy"))
+        _SCANPY_USE_OUT = m is not None and (int(m[1]), int(m[2])) >= (1, 13)
+    return _SCANPY_USE_OUT
+
+
+_SCANPY_USE_OUT: Optional[bool] = None
+
+
+def _rep_acc(use_rep: str):
+    """Legacy `use_rep` ('X' or an ``.obsm`` key) as a scanpy >= 1.13 `use` accessor."""
+    from anndata.acc import A
+
+    return A.X if use_rep == "X" else A.obsm[use_rep]
+
+
+def _sc_neighbors(
+    adata, *, use_rep: Optional[str] = None, key_added: Optional[str] = None, **kwargs
+) -> None:
+    """``sc.pp.neighbors(adata, use_rep=..., key_added=...)`` (in place) on every scanpy.
+
+    Writes the legacy layout on every version: ``obsp['connectivities' | 'distances']``
+    and ``uns['neighbors']``, or ``obsp['<key_added>_connectivities' | ..._distances']``
+    and ``uns[key_added]``.
+    """
+    if kwargs.get("copy"):
+        raise ValueError("_sc_neighbors works in place; copy=True is not supported.")
+    if not _scanpy_uses_use_out_kwargs():
+        legacy = dict(use_rep=use_rep, key_added=key_added)
+        sc.pp.neighbors(adata, **kwargs, **{k: v for k, v in legacy.items() if v is not None})
+        return
+    from anndata.acc import A
+
+    if use_rep is not None:
+        kwargs["use"] = _rep_acc(use_rep)
+    if key_added is None:
+        sc.pp.neighbors(adata, **kwargs)
+        return
+    # out=A.obsp[key_added] would store connectivities as obsp[key_added]; a mapping
+    # keeps the legacy obsp names but names the .uns entry after the connectivities key.
+    conn = f"{key_added}_connectivities"
+    had_conn_uns, prior = conn in adata.uns, adata.uns.get(conn)
+    kwargs["out"] = {"connectivities": A.obsp[conn], "distances": A.obsp[f"{key_added}_distances"]}
+    sc.pp.neighbors(adata, **kwargs)
+    adata.uns[key_added] = adata.uns.pop(conn)
+    if had_conn_uns:
+        adata.uns[conn] = prior
+
+
+def _sc_leiden(
+    adata, *, key_added: Optional[str] = None, neighbors_key: Optional[str] = None, **kwargs
+) -> None:
+    """``sc.tl.leiden(adata, key_added=..., neighbors_key=...)`` (in place) on every scanpy."""
+    if not _scanpy_uses_use_out_kwargs():
+        legacy = dict(key_added=key_added, neighbors_key=neighbors_key)
+        sc.tl.leiden(adata, **kwargs, **{k: v for k, v in legacy.items() if v is not None})
+        return
+    from anndata.acc import A
+
+    if neighbors_key is not None:
+        # the graph neighbors_key pointed to (scanpy's NeighborsView lookup)
+        default = "connectivities" if neighbors_key == "neighbors" else f"{neighbors_key}_connectivities"
+        kwargs["use"] = A.obsp[adata.uns[neighbors_key].get("connectivities_key", default)]
+    if key_added is not None:
+        kwargs["out"] = A.obs[key_added]
+    sc.tl.leiden(adata, **kwargs)
+
+
+def _sc_score_genes(
+    adata,
+    gene_list,
+    *,
+    score_name: str,
+    use_raw: Optional[bool] = None,
+    layer: Optional[str] = None,
+    **kwargs,
+) -> None:
+    """``sc.tl.score_genes(adata, gene_list, score_name=..., use_raw=..., layer=...)`` on every scanpy.
+
+    Expression source as in scanpy < 1.13: ``layers[layer]`` if given, else ``.raw`` if
+    ``use_raw`` is True or None and ``.raw`` exists, else ``.X``.
+    """
+    if use_raw and layer is not None:
+        raise ValueError("Pass either use_raw=True or a layer, not both.")
+    if use_raw and adata.raw is None:
+        raise ValueError("use_raw=True but adata.raw is None.")
+    if not _scanpy_uses_use_out_kwargs():
+        legacy = dict(use_raw=use_raw, layer=layer)
+        sc.tl.score_genes(
+            adata, gene_list, score_name=score_name, **kwargs,
+            **{k: v for k, v in legacy.items() if v is not None},
+        )
+        return
+    from anndata.acc import A
+
+    if layer is not None:
+        kwargs["use"] = A.layers[layer]
+    elif use_raw is False:
+        kwargs["use"] = A.X
+    # else: with no `use`, scanpy >= 1.13 reads .raw when it exists, else .X
+    sc.tl.score_genes(adata, gene_list, out=A.obs[score_name], **kwargs)
+
+
+def _sc_highly_variable_genes(
+    adata, *, layer: Optional[str] = None, batch_key: Optional[str] = None, **kwargs
+) -> None:
+    """``sc.pp.highly_variable_genes(adata, layer=..., batch_key=...)`` on every scanpy."""
+    if not _scanpy_uses_use_out_kwargs():
+        legacy = dict(layer=layer, batch_key=batch_key)
+        sc.pp.highly_variable_genes(adata, **kwargs, **{k: v for k, v in legacy.items() if v is not None})
+        return
+    from anndata.acc import A
+
+    if layer is not None:
+        kwargs["use"] = A.layers[layer]
+    if batch_key is not None:
+        kwargs["batch"] = A.obs[batch_key]
+    sc.pp.highly_variable_genes(adata, **kwargs)
+
+
+_UNSET = object()
+
+
+def _sc_pca(adata, *, mask_var: Any = _UNSET, **kwargs) -> None:
+    """``sc.tl.pca(adata, mask_var=...)`` on every scanpy.
+
+    ``mask_var`` is a ``.var`` column name or None (no mask; on scanpy 1.13 the
+    deprecated ``mask_var=None`` falls back to ``var['highly_variable']`` instead).
+    Unset: scanpy's default (``var['highly_variable']`` when present).
+    """
+    if mask_var is not _UNSET:
+        if not _scanpy_uses_use_out_kwargs():
+            kwargs["mask_var"] = mask_var
+        elif mask_var is None:
+            kwargs["mask"] = None
+        else:
+            from anndata.acc import A
+
+            kwargs["mask"] = A.var[mask_var]
+    sc.tl.pca(adata, **kwargs)
+
+
 def _compute_neighbors_graph(adata, key: str = "connectivities", **neighbors_kwargs) -> None:
     """Run ``sc.pp.neighbors`` so that its connectivities end up in ``adata.obsp[key]``.
 
@@ -1464,9 +1624,9 @@ def _compute_neighbors_graph(adata, key: str = "connectivities", **neighbors_kwa
     """
     suffix = "_connectivities"
     if key == "connectivities":
-        sc.pp.neighbors(adata, **neighbors_kwargs)
+        _sc_neighbors(adata, **neighbors_kwargs)
     elif key.endswith(suffix) and len(key) > len(suffix):
-        sc.pp.neighbors(adata, key_added=key[: -len(suffix)], **neighbors_kwargs)
+        _sc_neighbors(adata, key_added=key[: -len(suffix)], **neighbors_kwargs)
     else:
         raise ValueError(
             f"Graph '{key}' is not in adata.obsp and cannot be built here: sc.pp.neighbors "
@@ -2692,7 +2852,7 @@ def run_triku(
                 X=np.zeros((adata.n_obs, 1), dtype=np.float32),
                 obsm={use_rep: np.asarray(adata.obsm[use_rep])},
             )
-            sc.pp.neighbors(
+            _sc_neighbors(
                 tmp,
                 n_neighbors=n_neighbors_eff,
                 use_rep=use_rep,
@@ -2705,14 +2865,16 @@ def run_triku(
             n_comps = min(50, n_kept - 1, adata.n_obs - 1)
             if n_comps >= 1:
                 sc.tl.pca(tmp, n_comps=n_comps, random_state=random_state)
-                sc.pp.neighbors(
+                # use_rep="X_pca": see preprocess_subset (scanpy uses .X if n_vars <= 50)
+                _sc_neighbors(
                     tmp,
                     n_neighbors=n_neighbors_eff,
+                    use_rep="X_pca",
                     n_pcs=min(n_pcs_for_knn, tmp.obsm["X_pca"].shape[1]),
                     random_state=random_state,
                 )
             else:
-                sc.pp.neighbors(
+                _sc_neighbors(
                     tmp,
                     n_neighbors=n_neighbors_eff,
                     use_rep="X",
@@ -3525,7 +3687,7 @@ def multiscale_coarsening(
     neighbors_key = None
     if "connectivities" not in adata.obsp:
         logger.info("Computing neighbors for Leiden clustering...")
-        sc.pp.neighbors(adata, use_rep=use_rep)
+        _sc_neighbors(adata, use_rep=use_rep)
     else:
         graph_rep = adata.uns.get("neighbors", {}).get("params", {}).get("use_rep")
         if (graph_rep or "X_pca") != use_rep:
@@ -3535,7 +3697,7 @@ def multiscale_coarsening(
                 "(stored as 'multiscale_neighbors')."
             )
             neighbors_key = "multiscale_neighbors"
-            sc.pp.neighbors(adata, use_rep=use_rep, key_added=neighbors_key)
+            _sc_neighbors(adata, use_rep=use_rep, key_added=neighbors_key)
 
     # 2. Run Clustering
     clustering_results = {}
@@ -3544,7 +3706,7 @@ def multiscale_coarsening(
     logger.info(f"Running multiscale clustering on resolutions: {resolutions}")
     for res in resolutions:
         key = f"leiden_res_{res}"
-        sc.tl.leiden(adata, resolution=res, key_added=key, random_state=random_state, flavor='igraph', n_iterations=2, directed=False, neighbors_key=neighbors_key)
+        _sc_leiden(adata, resolution=res, key_added=key, random_state=random_state, flavor='igraph', n_iterations=2, directed=False, neighbors_key=neighbors_key)
         clustering_results[res] = adata.obs[key].copy()
         obs_keys.append(key)
 
@@ -4100,9 +4262,9 @@ def score_celltypes(
         # Scanpy execution path
         for h, genes in unique_pos_sets.items():
             tmp_name = f"__ctscore_pos_{h}_{uuid4().hex[:8]}"
-            sc.tl.score_genes(
+            _sc_score_genes(
                 adata,
-                gene_list=genes,
+                genes,
                 score_name=tmp_name,
                 use_raw=use_raw,
                 layer=layer,
@@ -4112,9 +4274,9 @@ def score_celltypes(
 
         for h, genes in unique_neg_sets.items():
             tmp_name = f"__ctscore_neg_{h}_{uuid4().hex[:8]}"
-            sc.tl.score_genes(
+            _sc_score_genes(
                 adata,
-                gene_list=genes,
+                genes,
                 score_name=tmp_name,
                 use_raw=use_raw,
                 layer=layer,
@@ -4483,7 +4645,7 @@ def sweep_leiden_and_annotate(
         # Let's compute it if missing, as it is helpful.
         if key not in adata.obs:
             logger.info(f"Computing Leiden resolution {r:g}...")
-            sc.tl.leiden(adata, resolution=r, key_added=key, random_state=random_state, flavor='igraph', n_iterations=2, directed=False)
+            _sc_leiden(adata, resolution=r, key_added=key, random_state=random_state, flavor='igraph', n_iterations=2, directed=False)
 
         cdf = annotate_clusters_by_markers(
             adata,
@@ -5615,7 +5777,7 @@ def kknn_ingest(
             adata_ref_copy = adata_ref.copy()
 
             if "counts" in adata_ref_copy.layers:
-                sc.pp.highly_variable_genes(
+                _sc_highly_variable_genes(
                     adata_ref_copy,
                     n_top_genes=1000,
                     subset=False,

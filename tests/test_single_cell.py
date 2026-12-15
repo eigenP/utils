@@ -26,6 +26,7 @@ import scanpy as sc
 import scipy.sparse as sp
 from scipy import stats
 from scipy.stats import norm
+from sklearn.metrics import adjusted_rand_score
 
 import eigenp_utils.single_cell as scmod
 from eigenp_utils.single_cell import (
@@ -183,7 +184,7 @@ def _pacmap_adata(n_vars, n_obs=60, seed=0):
 def _paga_adata_with_layout():
     """Leiden + PAGA + PAGA positions on clustered data (shared by PAGA-init tests)."""
     adata = _pacmap_adata(50, n_obs=120)
-    sc.pp.neighbors(adata, n_neighbors=8, use_rep="X")
+    scmod._sc_neighbors(adata, n_neighbors=8, use_rep="X")
     sc.tl.leiden(
         adata, resolution=1.0, flavor="igraph", n_iterations=2, directed=False, random_state=0
     )
@@ -205,7 +206,7 @@ def _moran_test_adata(sparse, n=3000):
     a = AnnData(sp.csr_matrix(X) if sparse else X)
     a.var_names = ["trend", "c01", "c07", "noise"]
     a.obsm["X_pos"] = np.c_[xx, yy].astype(float)
-    sc.pp.neighbors(a, n_neighbors=8, use_rep="X_pos")
+    scmod._sc_neighbors(a, n_neighbors=8, use_rep="X_pos")
     return a
 
 
@@ -919,7 +920,7 @@ def test_find_correlated_features_exclude(pbmc_adata):
 
 def test_find_correlated_features_graph_smoothing(pbmc_adata):
     """use_graph=True diffuses features without mutating .X or .obsp['connectivities']."""
-    sc.pp.neighbors(pbmc_adata, n_neighbors=5, use_rep="X")
+    scmod._sc_neighbors(pbmc_adata, n_neighbors=5, use_rep="X")
     X_orig = pbmc_adata.X.copy()
     conn_orig = pbmc_adata.obsp["connectivities"].copy()
 
@@ -1148,7 +1149,7 @@ def test_morans_i_all_fast_pvalues_do_not_underflow():
     a = AnnData(np.c_[signal - signal.min(), rng.random(side * side)].astype(np.float32))
     a.var_names = ["trend", "noise"]
     a.obsm["X_pos"] = np.c_[xx, yy].astype(float)
-    sc.pp.neighbors(a, n_neighbors=8, use_rep="X_pos")
+    scmod._sc_neighbors(a, n_neighbors=8, use_rep="X_pos")
 
     out = morans_i_all_fast(a).set_index("gene")
     z = out.loc["trend", "z_score"]
@@ -1169,7 +1170,7 @@ def test_morans_dedup_modes_agree_on_case_variants():
     a = AnnData(X)
     a.var_names = ["Gene1", "GENE1", "B", "B"]
     a.obsm["X_pca"] = coords
-    sc.pp.neighbors(a, n_neighbors=8, use_rep="X_pca")
+    scmod._sc_neighbors(a, n_neighbors=8, use_rep="X_pca")
 
     reported = {}
     for mode in ("none", "mean", "sum", "first", "last"):
@@ -2119,7 +2120,7 @@ def test_triku_preserves_zero_distance_duplicate_neighbors():
     X[1] = X[0]
     X[2] = X[0]
     a = AnnData(X=X)
-    sc.pp.neighbors(a, n_neighbors=8, use_rep="X", random_state=0)
+    scmod._sc_neighbors(a, n_neighbors=8, use_rep="X", random_state=0)
 
     adj, k_eff = build_knn_adjacency(a.obsp["distances"], knn=8, dist_conn="dist")
     assert k_eff == 8
@@ -2335,7 +2336,7 @@ def test_run_triku_wrapper_edge_cases_and_isolation():
     # 5. use_rep uses custom embedding; default ignores stale obsp graph and leaves adata.obsp untouched
     a5 = base.copy()
     a5.obsm["X_other"] = np.random.default_rng(0).normal(size=(a5.n_obs, 4))
-    sc.pp.neighbors(a5, n_neighbors=5, use_rep="X_other", random_state=0)
+    scmod._sc_neighbors(a5, n_neighbors=5, use_rep="X_other", random_state=0)
     orig_dist = a5.obsp["distances"].copy()
     scmod.run_triku(a5, layer="log1p", n_features=20, n_neighbors=15)
     # Stale graph in adata.obsp must remain untouched, while scores reflect PCA (not random X_other)
@@ -3707,7 +3708,7 @@ def test_lineage_inconsistency():
             labels = ["F1"] * n_cells
         adata.obs[key_added] = pd.Categorical(labels)
 
-    with patch("eigenp_utils.single_cell.sc.tl.leiden", side_effect=_side_effect_leiden):
+    with patch("eigenp_utils.single_cell._sc_leiden", side_effect=_side_effect_leiden):
         results = multiscale_coarsening(
             adata, resolutions=[1.0, 2.0, 3.0], return_output=True
         )
@@ -4048,3 +4049,191 @@ def test_single_cell_computed_figsizes_capped_at_12_inches():
     finally:
         plt.close(fig_bar)
 
+
+
+# --- scanpy keyword compatibility (scanpy 1.13 renamed use_rep/key_added/... -> use/out) ---
+
+
+def _blobs_adata(n_obs=150, n_vars=40, seed=0):
+    """Three well-separated Gaussian blobs (X, X_pca) plus pure noise in X_noise."""
+    rng = np.random.default_rng(seed)
+    centers = rng.normal(scale=6.0, size=(3, n_vars))
+    X = (centers[np.arange(n_obs) % 3] + rng.normal(size=(n_obs, n_vars))).astype(np.float32)
+    X = np.abs(X)
+    a = AnnData(X=X)
+    a.var_names = [f"g{i}" for i in range(n_vars)]
+    a.obsm["X_pca"] = X[:, :10].copy()
+    a.obsm["X_noise"] = rng.normal(size=(n_obs, 10))
+    return a
+
+
+def _legacy(fn, *args, **kwargs):
+    """Call scanpy with the pre-1.13 keyword names (reference result), hiding only
+    the rename FutureWarnings that call is expected to raise on scanpy >= 1.13."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        return fn(*args, **kwargs)
+
+
+def test_scanpy_use_out_gate_matches_installed_api():
+    """The importlib.metadata version gate agrees with the installed signature."""
+    has_use = "use" in inspect.signature(sc.pp.neighbors).parameters
+    assert scmod._scanpy_uses_use_out_kwargs() is has_use
+
+
+def test_sc_neighbors_and_leiden_match_legacy_layout():
+    a = _blobs_adata()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        scmod._sc_neighbors(a, n_neighbors=8, use_rep="X_noise", random_state=0)
+        scmod._sc_neighbors(a, n_neighbors=8, use_rep="X_pca", key_added="k", random_state=0)
+        scmod._sc_leiden(
+            a, resolution=0.5, neighbors_key="k", key_added="cl", random_state=0,
+            flavor="igraph", n_iterations=2, directed=False,
+        )
+
+    ref = _blobs_adata()
+    _legacy(sc.pp.neighbors, ref, n_neighbors=8, use_rep="X_noise", random_state=0)
+    _legacy(sc.pp.neighbors, ref, n_neighbors=8, use_rep="X_pca", key_added="k", random_state=0)
+    _legacy(
+        sc.tl.leiden, ref, resolution=0.5, neighbors_key="k", key_added="cl", random_state=0,
+        flavor="igraph", n_iterations=2, directed=False,
+    )
+
+    # legacy key_added layout: obsp['k_*'] and uns['k'] (not uns['k_connectivities'])
+    assert set(a.obsp) == set(ref.obsp) == {
+        "connectivities", "distances", "k_connectivities", "k_distances",
+    }
+    assert set(a.uns) == set(ref.uns)
+    assert "k_connectivities" not in a.uns
+    assert a.uns["k"]["connectivities_key"] == "k_connectivities"
+    assert a.uns["k"]["params"]["use_rep"] == "X_pca"
+    for key in a.obsp:
+        assert (a.obsp[key] != ref.obsp[key]).nnz == 0
+    pd.testing.assert_series_equal(a.obs["cl"], ref.obs["cl"])
+    # positive control: the blob graph recovers the 3 blobs
+    assert adjusted_rand_score(np.arange(a.n_obs) % 3, a.obs["cl"]) > 0.9
+    # negative control: leiden on the default (noise) graph does not, so neighbors_key
+    # really selected the 'k' graph
+    _legacy(
+        sc.tl.leiden, ref, resolution=0.5, key_added="cl_default", random_state=0,
+        flavor="igraph", n_iterations=2, directed=False,
+    )
+    assert adjusted_rand_score(np.arange(a.n_obs) % 3, ref.obs["cl_default"]) < 0.2
+
+
+def test_sc_neighbors_keeps_unrelated_uns_entry():
+    a = _blobs_adata()
+    a.uns["k_connectivities"] = "user value"
+    scmod._sc_neighbors(a, n_neighbors=8, use_rep="X_pca", key_added="k")
+    assert a.uns["k_connectivities"] == "user value"
+    assert a.uns["k"]["connectivities_key"] == "k_connectivities"
+
+
+@pytest.mark.parametrize(
+    "use_raw, layer",
+    [(False, None), (True, None), (None, None), (False, "L"), (None, "L")],
+)
+def test_sc_score_genes_matches_legacy_source(use_raw, layer):
+    def make():
+        a = _blobs_adata()
+        a.layers["L"] = np.log1p(a.X)
+        a.raw = a.copy()
+        a.X = a.X**2  # X, raw and layer L all differ
+        return a
+
+    genes = ["g1", "g2", "g3", "g5"]
+    a, ref = make(), make()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        scmod._sc_score_genes(a, genes, score_name="s", use_raw=use_raw, layer=layer, random_state=0)
+    legacy_kw = {k: v for k, v in dict(use_raw=use_raw, layer=layer).items() if v is not None}
+    _legacy(sc.tl.score_genes, ref, genes, score_name="s", random_state=0, **legacy_kw)
+    np.testing.assert_array_equal(a.obs["s"].to_numpy(), ref.obs["s"].to_numpy())
+
+    # negative control: the three expression sources give different scores
+    sources = {}
+    for name, kw in {"X": dict(use_raw=False), "raw": dict(use_raw=True), "L": dict(layer="L")}.items():
+        b = make()
+        scmod._sc_score_genes(b, genes, score_name="s", random_state=0, **kw)
+        sources[name] = b.obs["s"].to_numpy()
+    assert not np.allclose(sources["X"], sources["raw"])
+    assert not np.allclose(sources["X"], sources["L"])
+    assert not np.allclose(sources["raw"], sources["L"])
+
+
+def test_sc_score_genes_rejects_inconsistent_sources():
+    a = _blobs_adata()
+    with pytest.raises(ValueError, match="adata.raw is None"):
+        scmod._sc_score_genes(a, ["g1"], score_name="s", use_raw=True)
+    a.layers["L"] = a.X.copy()
+    a.raw = a.copy()
+    with pytest.raises(ValueError, match="not both"):
+        scmod._sc_score_genes(a, ["g1"], score_name="s", use_raw=True, layer="L")
+
+
+def test_knn_uses_pca_when_few_genes(adata_integer_counts):
+    """With <= 50 genes scanpy's neighbors ignores n_pcs and uses .X unless use_rep is
+    given; preprocess_subset must build the kNN graph from X_pca[:, :n_pcs]."""
+    n_pcs = 5
+    out = preprocess_subset(
+        adata_integer_counts, counts_layer="counts", hvg_flavor="seurat",
+        n_neighbors=10, n_pcs=n_pcs, copy=True,
+    )
+    assert out.n_vars <= 50
+    params = out.uns["neighbors"]["params"]
+    assert params["use_rep"] == "X_pca" and params["n_pcs"] == n_pcs
+
+    def graph(rep, **kw):
+        b = AnnData(X=np.asarray(out.X), obsm={"X_pca": out.obsm["X_pca"]})
+        scmod._sc_neighbors(b, n_neighbors=10, use_rep=rep, **kw)
+        return b.obsp["connectivities"]
+
+    assert (out.obsp["connectivities"] != graph("X_pca", n_pcs=n_pcs)).nnz == 0
+    # negative control: the .X graph (old behaviour) is a different graph
+    assert (out.obsp["connectivities"] != graph("X")).nnz > 0
+
+
+def _hvg_counts_adata(seed=0):
+    rng = np.random.default_rng(seed)
+    counts = rng.poisson(rng.gamma(1.0, 2.0, size=120)[None, :], size=(200, 120)).astype(np.float32)
+    a = AnnData(X=counts.copy())
+    a.layers["counts"] = counts
+    sc.pp.normalize_total(a)
+    sc.pp.log1p(a)
+    a.obs["b"] = pd.Categorical(np.repeat(["x", "y"], 100))
+    return a
+
+
+def test_sc_highly_variable_genes_and_pca_match_legacy():
+    a, ref = _hvg_counts_adata(), _hvg_counts_adata()
+    kw = dict(n_top_genes=30, flavor="seurat_v3")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        scmod._sc_highly_variable_genes(a, layer="counts", batch_key="b", **kw)
+        scmod._sc_pca(a, n_comps=8, mask_var="highly_variable", svd_solver="arpack", random_state=0)
+    _legacy(sc.pp.highly_variable_genes, ref, layer="counts", batch_key="b", **kw)
+    _legacy(sc.tl.pca, ref, n_comps=8, mask_var="highly_variable", svd_solver="arpack", random_state=0)
+    pd.testing.assert_frame_equal(a.var, ref.var)
+    np.testing.assert_allclose(a.obsm["X_pca"], ref.obsm["X_pca"], rtol=1e-5, atol=1e-5)
+    # kknn_ingest's reference projection reads the mask back from here
+    assert a.uns["pca"]["params"]["mask_var"] == "highly_variable"
+    # negative control: without batch_key the HVG set changes
+    nb = _hvg_counts_adata()
+    scmod._sc_highly_variable_genes(nb, layer="counts", **kw)
+    assert not nb.var["highly_variable"].equals(a.var["highly_variable"])
+
+
+def test_sc_pca_mask_var_none_means_no_mask():
+    """mask_var=None uses all genes on every scanpy (1.13's deprecated mask_var=None
+    would fall back to var['highly_variable'])."""
+    a = _hvg_counts_adata()
+    a.var["highly_variable"] = np.arange(a.n_vars) < 20
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        scmod._sc_pca(a, n_comps=5, mask_var=None, svd_solver="arpack", random_state=0)
+    loadings = np.abs(a.varm["PCs"])
+    assert loadings[20:].sum() > 0  # genes outside the HVG mask contribute
+    b = a.copy()
+    scmod._sc_pca(b, n_comps=5, mask_var="highly_variable", svd_solver="arpack", random_state=0)
+    assert np.abs(b.varm["PCs"])[20:].sum() == 0  # positive control: the mask is applied
