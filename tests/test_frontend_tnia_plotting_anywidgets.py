@@ -8,11 +8,10 @@ import threading
 from pathlib import Path
 
 import matplotlib
-import numpy as np
 import pytest
 
 from conftest import create_sham_volume
-from eigenp_utils.tnia_plotting_anywidgets import show_iso_scatter, show_zyx_max_slice_interactive
+from eigenp_utils.tnia_plotting_anywidgets import show_zyx_max_slice_interactive
 
 # Traits the front end reads, copied from a Python widget into a mock model
 _GUI_TRAITS = (
@@ -24,10 +23,6 @@ _GUI_TRAITS = (
     "gamma_list", "opacity_list", "histograms_data", "show_crosshair", "sync_on_hover",
     "scale_bar_show", "scale_bar_fontsize_pt", "warning_msg", "status_msg", "save_filename",
 )
-
-# IsoScatter is deprecated (FutureWarning, test_package_metadata checks it); its tests still run
-pytestmark = pytest.mark.filterwarnings("ignore:(show_iso_scatter|IsoScatterWidget) is deprecated:FutureWarning")
-
 
 def _gui_state(w, **extra):
     """JSON-ready dict of the traits the front end reads (lists copied)."""
@@ -102,27 +97,6 @@ def static_widget_server():
 </html>
 """
     (base_path / "dpi200.html").write_text(dpi_html)
-
-    # IsoScatter shares the theme and the status line
-    rng = np.random.default_rng(0)
-    iso = show_iso_scatter(rng.random(30), rng.random(30), rng.random(30), figsize=(4, 3))
-    (base_path / "iso_scatter.js").write_text(iso._esm)
-    iso_state = {k: getattr(iso, k) for k in ("image_data", "elev", "azim", "save_filename", "status_msg")}
-    iso_html = f"""<!DOCTYPE html>
-<html>
-<head><link rel="stylesheet" href="tnia_plotting_anywidgets.css"></head>
-<body style="margin: 0;">
-  <div id="widget-container"></div>
-  <script type="module">
-    import widget from './iso_scatter.js';
-    {_MOCK_MODEL_JS.replace("STATE", json.dumps(iso_state))}
-    widget.render({{ model: window.mockModel, el: document.getElementById('widget-container') }});
-    window.rendered = true;
-  </script>
-</body>
-</html>
-"""
-    (base_path / "iso.html").write_text(iso_html)
 
     full_html = f"""<!DOCTYPE html>
 <html>
@@ -1044,24 +1018,3 @@ def test_frontend_channel_rows_show_names_and_only_the_controls_that_act(page, s
                             "gamma of channel Circle", "opacity of channel Circle"]
     assert labels[1][1:] == [1, 3]
 
-
-def test_frontend_iso_scatter_has_the_white_theme_and_an_export_status_line(page, static_widget_server):
-    """D14 / D15: IsoScatter uses the viewers' (white) theme and reports the save outcome in the widget.
-
-    Strategy: render the IsoScatter front end with the package CSS, click the
-    save button and answer with ``status_msg`` as Python does.
-    Expected outcome: white root background with dark text; the click bumps
-    ``save_trigger``; the status line shows the message and marks an error.
-    """
-    page.goto(f"{static_widget_server}/iso.html")
-    page.wait_for_function("window.rendered === true")
-    bg, fg = page.evaluate("""() => { const s = getComputedStyle(document.getElementById('widget-container'));
-        return [s.backgroundColor, s.color]; }""")
-    assert bg == "rgb(255, 255, 255)" and fg == "rgb(34, 34, 34)"
-    page.get_by_role("button", name="Save", exact=False).click()
-    assert page.evaluate("window.mockModel.get('save_trigger')") == 1
-    status = page.locator("#widget-container .tnia-status")
-    page.evaluate("window.mockModel.set('status_msg', 'saved /abs/iso_1.svg')")
-    assert status.inner_text() == "saved /abs/iso_1.svg"
-    page.evaluate("window.mockModel.set('status_msg', 'error: could not save')")
-    assert "tnia-error" in status.get_attribute("class")

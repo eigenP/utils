@@ -30,7 +30,7 @@ NEW_PUBLIC = (
     "spline_length", "compute_drift_trajectory", "check_z_axis_orientation",
     "median_filter_fast", "clahe_u8", "correct_z_intensity_decay",
     "extract_surface", "extract_surface_tiled", "voronoi_otsu_labeling", "label_outlines",
-    "LabelAnnotator", "show_zyx_max_slice_interactive", "show_iso_scatter",
+    "LabelAnnotator", "show_zyx_max_slice_interactive",
 )
 
 
@@ -340,22 +340,6 @@ def _widget(**kw):
     return run
 
 
-def _iso_scatter(tmp_path):
-    import numpy as np
-    from eigenp_utils.tnia_plotting_anywidgets import show_iso_scatter
-
-    x = np.arange(5.0)
-    show_iso_scatter(x, x, x, sxy=1.0, sz=2.0)
-
-
-def _iso_scatter_widget(tmp_path):
-    import numpy as np
-    from eigenp_utils.tnia_plotting_anywidgets import IsoScatterWidget
-
-    x = np.arange(5.0)
-    IsoScatterWidget(x, x, x)
-
-
 def _drift_default_order():
     import numpy as np
     from eigenp_utils.maxproj_registration import estimate_drift
@@ -386,8 +370,6 @@ LEGACY = {
     "sxy/sz": _widget(sxy=0.5, sz=1.0),
     "x_s..z_s": _widget(x_s=3),
     "x_t..z_t": _widget(x_t=3),
-    "IsoScatter sxy/sz": _iso_scatter,
-    "show_iso_scatter / IsoScatterWidget": _iso_scatter_widget,  # show_iso_scatter: via the line above
     "TNIASliceWidget(colors=)": _slice_widget_colors,
     "TNIAScatterWidget x_s..z_s": _scatter(x_s=3.0),
     "TNIAScatterWidget x_t..z_t": _scatter(x_t=2.0),

@@ -65,7 +65,7 @@ _PUBLIC = {
         "show_zyx_slice", "show_zyx_max", "show_zyx_projection", "show_zyx",
         "show_zyx_max_slabs", "show_zyx_projection_slabs", "create_multichannel_rgb",
         "show_zyx_max_slice_interactive", "show_zyx_max_slice_interactive_point_annotator",
-        "show_zyx_max_scatter_interactive", "show_iso_scatter",
+        "show_zyx_max_scatter_interactive",
     ),
     "label_annotator": ("LabelAnnotator",),
     "_conventions": ("check_zyx_input",),

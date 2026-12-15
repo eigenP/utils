@@ -106,7 +106,6 @@ def test_assets_are_utf8():
     assert {p.name for p in ASSETS} >= {
         "tnia_plotting_anywidgets.js",
         "tnia_plotting_anywidgets.css",
-        "iso_scatter.js",
         "label_annotator.js",
         "label_annotator.css",
     }

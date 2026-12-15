@@ -1,4 +1,4 @@
-"""Tests for tnia_plotting_anywidgets (static ortho plots, interactive widgets, and IsoScatterWidget)."""
+"""Tests for tnia_plotting_anywidgets (static ortho plots and interactive widgets)."""
 
 import ast
 import base64
@@ -28,7 +28,6 @@ from matplotlib.figure import Figure
 import eigenp_utils.tnia_plotting_anywidgets as tpa
 from eigenp_utils.plotting_utils import labels_cmap
 from eigenp_utils.tnia_plotting_anywidgets import (
-    IsoScatterWidget,
     TNIASliceWidget,
     _attenuated_mip,
     _channel_colormaps,
@@ -44,7 +43,6 @@ from eigenp_utils.tnia_plotting_anywidgets import (
     infer_bit_depth,
     infer_histogram_range,
     resolve_color,
-    show_iso_scatter,
     show_zyx,
     show_zyx_max,
     show_zyx_max_scatter_interactive,
@@ -55,10 +53,6 @@ from eigenp_utils.tnia_plotting_anywidgets import (
     show_zyx_slice,
     white_to,
 )
-
-# IsoScatter is deprecated (FutureWarning, test_package_metadata checks it); its tests still run
-pytestmark = pytest.mark.filterwarnings("ignore:(show_iso_scatter|IsoScatterWidget) is deprecated:FutureWarning")
-
 
 # ---------------------------------------------------------------------------
 # Shared test helpers
@@ -127,20 +121,6 @@ def _two_channel_planes():
     b = np.zeros((2, 2), dtype=np.float32)
     b[0, :] = 1.0
     return a, b
-
-
-class _no_warnings_but_iso_deprecation(warnings.catch_warnings):
-    """Every warning is an error, except IsoScatter's own deprecation (see ``pytestmark``)."""
-
-    def __enter__(self):
-        super().__enter__()
-        warnings.simplefilter("error")
-        warnings.filterwarnings("ignore", "(show_iso_scatter|IsoScatterWidget) is deprecated", FutureWarning)
-
-
-def _iso_points(n=200, seed=0):
-    rng = np.random.default_rng(seed)
-    return rng.random(n) * 50, rng.random(n) * 40, rng.random(n) * 10
 
 
 def _first_run(mask):
@@ -1052,13 +1032,12 @@ def test_single_slider_start_end_sync_translate_and_clamp():
 
 
 def test_save_trigger_exports_svg(tmp_path):
-    """Verify bumping ``save_trigger`` writes a valid SVG file for slice and isometric scatter widgets.
+    """Verify bumping ``save_trigger`` writes a valid SVG file for the slice widget.
 
     Strategy: configure ``save_filename`` inside ``tmp_path`` and increment
-    ``save_trigger`` on both ``show_zyx_max_slice_interactive`` and
-    ``show_iso_scatter``.
-    Expected outcome: both target files are created, non-empty, and contain
-    an ``<svg`` root element.
+    ``save_trigger`` on ``show_zyx_max_slice_interactive``.
+    Expected outcome: the target file is created, non-empty, and contains an
+    ``<svg`` root element.
     """
     im = _structured_volume((6, 16, 16))
     w_slice = show_zyx_max_slice_interactive(im, figsize=(4, 4))
@@ -1066,13 +1045,6 @@ def test_save_trigger_exports_svg(tmp_path):
     w_slice.save_filename = str(slice_svg)
     w_slice.save_trigger += 1
     assert slice_svg.exists() and "<svg" in slice_svg.read_text()
-
-    X, Y, Z = _iso_points(n=30)
-    w_iso = show_iso_scatter(X, Y, Z, figsize=(4, 4))
-    iso_svg = tmp_path / "iso.svg"
-    w_iso.save_filename = str(iso_svg)
-    w_iso.save_trigger += 1
-    assert iso_svg.exists() and "<svg" in iso_svg.read_text()
 
 
 # ---------------------------------------------------------------------------
@@ -2662,7 +2634,6 @@ def test_widget_module_runs_without_installed_package(tmp_path):
         "tnia_plotting_anywidgets.py",
         "tnia_plotting_anywidgets.js",
         "tnia_plotting_anywidgets.css",
-        "iso_scatter.js",
         "_conventions.py",
     ):
         shutil.copy(src / name, tmp_path / name)
@@ -2685,210 +2656,6 @@ def test_widget_module_runs_without_installed_package(tmp_path):
     )
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.strip().endswith("ok")
-
-
-# ---------------------------------------------------------------------------
-# IsoScatterWidget
-# ---------------------------------------------------------------------------
-
-def test_show_iso_scatter_renders_and_responds_to_camera():
-    """The isometric viewer renders on construction and re-renders when rotated.
-
-    `elev` and `azim` are the widget's only interactive controls, and the whole
-    projection is recomputed in Python, so a missed observer would leave the
-    camera sliders visibly inert. Strategy: check an image exists after
-    construction, then rotate and require the image to actually change.
-    """
-    X, Y, Z = _iso_points()
-    w = show_iso_scatter(X, Y, Z, title="iso")
-
-    assert isinstance(w, IsoScatterWidget)
-    initial = w.image_data
-    assert initial
-
-    w.azim = w.azim + 45.0
-    assert w.image_data != initial
-
-
-@pytest.mark.parametrize("color, expect_continuous, expect_categorical", [
-    (None, False, False),
-    ("continuous", True, False),
-    ("categorical", False, True),
-])
-def test_iso_scatter_color_modes(color, expect_continuous, expect_categorical):
-    """Numeric colour arrays map through a colormap; non-numeric ones map per category.
-
-    The two paths diverge early -- continuous data is handed to Matplotlib with
-    a cmap, categorical data is pre-mapped to explicit RGBA -- and choosing
-    wrongly either crashes on string input or renders labels as a meaningless
-    gradient. Strategy: exercise all three inputs (none, numeric, string) and
-    assert both the detected mode and that rendering still succeeds.
-    """
-    X, Y, Z = _iso_points(n=60)
-    if color == "continuous":
-        color_arg = np.linspace(0.0, 1.0, X.size)
-    elif color == "categorical":
-        color_arg = np.array(["a", "b", "c"] * (X.size // 3))
-    else:
-        color_arg = None
-
-    w = show_iso_scatter(X, Y, Z, color=color_arg, figsize=(4, 4))
-
-    assert w.is_continuous is expect_continuous
-    assert w.is_categorical is expect_categorical
-    assert w.image_data
-
-
-def test_iso_scatter_subsamples_above_max_points():
-    """Point counts above max_points are randomly subsampled before rendering.
-
-    Rendering is a Matplotlib 3D scatter recomputed on every camera move, so the
-    cap is what keeps large point clouds usable. Strategy: pass twice the cap and
-    require the retained coordinates and their colours to be trimmed together --
-    trimming positions without colours would silently mis-colour every point.
-    """
-    X, Y, Z = _iso_points(n=400)
-    color = np.arange(X.size, dtype=float)
-
-    with pytest.warns(UserWarning, match=r"random subset of 200 of 400 points"):
-        w = show_iso_scatter(X, Y, Z, color=color, max_points=200, figsize=(4, 4))
-
-    assert w.X_orig.size == 200
-    assert w.Y_orig.size == 200
-    assert w.Z_orig.size == 200
-    assert w.color.size == 200
-
-
-def test_iso_scatter_handles_empty_input():
-    """An empty point cloud renders a placeholder instead of raising.
-
-    Filtering upstream can legitimately leave nothing to plot, and the widget is
-    often constructed from whatever a selection produced. Strategy: build from
-    empty arrays and require a rendered image plus a figure carrying the
-    placeholder text, since the centroid and radius maths would otherwise divide
-    by an empty reduction.
-    """
-    empty = np.array([], dtype=float)
-    w = show_iso_scatter(empty, empty, empty, figsize=(4, 4))
-
-    assert w.image_data
-
-    fig = w._render()
-    try:
-        assert any("No Data" in t.get_text() for t in fig.texts)
-    finally:
-        plt.close(fig)
-
-
-def test_iso_scatter_uses_pixel_sizes_for_radius_and_y():
-    """The isometric viewer keeps all points inside its axes with anisotropic pixels."""
-    rng = np.random.default_rng(12)
-    X, Y, Z = rng.uniform(0, 100, 300), rng.uniform(0, 100, 300), rng.uniform(0, 100, 300)
-    w = show_iso_scatter(X, Y, Z, pixel_sizes=(5, 1, 1))
-    assert w.max_radius >= 5 * (Z.max() - Z.min()) / 2
-
-    w2 = show_iso_scatter(X, Y, Z, pixel_sizes=(1, 3, 1))
-    w2.elev, w2.azim = 0, 0
-    fig = w2._render()
-    try:
-        top = [ax for ax in fig.axes if ax.get_title() == "Top View (X-Y)"][0]
-        pts = top.collections[0].get_offsets()
-        assert np.ptp(pts[:, 1]) == pytest.approx(3 * np.ptp(pts[:, 0]), rel=0.05)
-        assert w2.max_radius >= np.abs(pts).max()
-    finally:
-        plt.close(fig)
-
-
-def test_iso_scatter_subsampling_is_seeded_and_leaves_global_rng_alone():
-    """Verify ``show_iso_scatter`` subsampling is deterministic and does not mutate NumPy's global RNG.
-
-    Strategy: seed global ``np.random``, construct two widgets on 20,000 points
-    with default seed, and check both global RNG continuity and identical
-    retained coordinates.
-    Expected outcome: global ``np.random.rand()`` matches a fresh ``RandomState(42)``
-    and both widgets keep identical ``X_orig`` subsets.
-    """
-    rng = np.random.default_rng(0)
-    X, Y, Z = rng.random(20000), rng.random(20000), rng.random(20000)
-    np.random.seed(42)
-    w1 = show_iso_scatter(X, Y, Z)
-    assert np.random.rand() == np.random.RandomState(42).rand()
-    w2 = show_iso_scatter(X, Y, Z)
-    assert np.array_equal(w1.X_orig, w2.X_orig)
-
-
-def test_iso_scatter_drops_nonfinite_points_with_their_colours():
-    """Points with a NaN/inf coordinate are dropped (with a warning) together with their colour values.
-
-    One non-finite coordinate used to make the centroid and radius NaN, and
-    ``set_xlim`` then raised, so tracking or segmentation output with a few
-    missing positions could not be shown (``TNIAScatterWidget`` already drops
-    them). Strategy: put a NaN in X and an inf in Z of a 60-point cloud with a
-    per-point colour array.
-    Expected outcome: a warning, 58 points left with the matching 58 colours,
-    a finite radius and a rendered image.
-    """
-    X, Y, Z = _iso_points(n=60)
-    X[3] = np.nan
-    Z[7] = np.inf
-    color = np.arange(60.0)
-    with pytest.warns(UserWarning, match="non-finite"):
-        w = show_iso_scatter(X, Y, Z, color=color, figsize=(4, 4))
-    assert w.X_orig.size == w.Y_orig.size == w.Z_orig.size == w.color.size == 58
-    assert 3.0 not in w.color and 7.0 not in w.color
-    assert np.isfinite(w.max_radius) and w.max_radius > 0
-    assert w.image_data
-
-
-def test_iso_scatter_single_colour_and_single_point():
-    """``color='red'`` draws every point red, and one point renders without singular-limit warnings.
-
-    A colour name (the matplotlib idiom) became a 0-d array that the
-    categorical path then iterated, raising TypeError. A single point (or
-    identical points) gave a zero radius, so every axis got identical limits
-    and Matplotlib warned nine times. Strategy: render a cloud with
-    ``color='red'`` and inspect the Top View collection; render one point
-    while recording warnings.
-    Expected outcome: all face colours are red; the one-point widget has a
-    positive radius, an image and no 'singular' warning.
-    Negative control: ``color=None`` keeps the grey default.
-    """
-    X, Y, Z = _iso_points(n=30)
-    for color, expected in (("red", "red"), (None, "gray")):
-        w = show_iso_scatter(X, Y, Z, color=color, figsize=(4, 4))
-        assert not w.is_continuous and not w.is_categorical
-        fig = w._render()
-        try:
-            top = [ax for ax in fig.axes if ax.get_title() == "Top View (X-Y)"][0]
-            fc = top.collections[0].get_facecolors()
-            assert np.allclose(fc[:, :3], to_rgb(expected))
-        finally:
-            plt.close(fig)
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        w1 = show_iso_scatter([1.0], [2.0], [3.0], figsize=(4, 4))
-    assert w1.max_radius > 0 and w1.image_data
-    assert not [c for c in caught if "singular" in str(c.message)]
-
-
-def test_iso_scatter_failed_savefig_does_not_leak_a_figure(monkeypatch):
-    """A render whose PNG encoding fails still closes its pyplot figure.
-
-    Strategy: make ``Figure.savefig`` raise, rotate the camera (which
-    re-renders) and compare the open pyplot figures before and after.
-    Expected outcome: the error propagates and no figure is left open.
-    """
-    w = show_iso_scatter(*_iso_points(n=20), figsize=(4, 4))
-    open_before = plt.get_fignums()
-
-    def failing_savefig(self, *args, **kwargs):
-        raise RuntimeError("disk full")
-
-    monkeypatch.setattr(Figure, "savefig", failing_savefig)
-    with pytest.raises(RuntimeError, match="disk full"):
-        w.azim = w.azim + 10
-    assert plt.get_fignums() == open_before
 
 
 # ---------------------------------------------------------------------------
@@ -4553,8 +4320,7 @@ def test_no_pyplot_figures_after_rendering_every_viewer_with_defaults(tmp_path):
 
     Strategy: close every pyplot figure, then build and use every static view
     and every widget type with the default arguments (including the "No
-    Channels Visible" placeholder, copy-PNG, SVG export and IsoScatter's
-    camera), and finally open a user figure before rendering a scatter in
+    Channels Visible" placeholder, copy-PNG and SVG export), and finally open a user figure before rendering a scatter in
     points mode (whose figure type used to depend on that global state).
     Expected outcome: ``plt.get_fignums()`` stays empty throughout, then holds
     only the user's figure; ``show_zyx`` returns a plain ``Figure`` whose
@@ -4589,8 +4355,6 @@ def test_no_pyplot_figures_after_rendering_every_viewer_with_defaults(tmp_path):
     pts = rng.random((50, 3)) * [6, 16, 20]
     show_zyx_max_scatter_interactive(pts, render="points")
     show_zyx_max_scatter_interactive(pts, render="density", bins=16)
-    iso = show_iso_scatter(*_iso_points(n=30), figsize=(4, 4))
-    iso.azim = iso.azim + 10
     assert plt.get_fignums() == []
 
     user_fig = plt.figure()
@@ -5191,48 +4955,8 @@ def test_scatter_categories_keep_negative_and_sparse_labels():
 
 
 # ---------------------------------------------------------------------------
-# Stage 2 (viewers): IsoScatter (D16)
+# Stage 2 (viewers): export reporting (D07)
 # ---------------------------------------------------------------------------
-
-def test_iso_scatter_integer_colours_are_categories():
-    """D16 / R2-16: integer (and bool) colour arrays are categories with a legend, not a gradient.
-
-    Strategy: integer cluster labels including -1, and a bool mask; float
-    values as the negative control.
-    Expected outcome: categorical with one legend entry per label (they were
-    drawn as a continuous colormap); floats stay continuous.
-    """
-    X, Y, Z = _iso_points(n=60)
-    w = show_iso_scatter(X, Y, Z, color=np.repeat([-1, 0, 3], 20), figsize=(4, 4))
-    assert w.is_categorical and not w.is_continuous
-    assert list(w.unique_cats) == [-1, 0, 3]
-    w = show_iso_scatter(X, Y, Z, color=np.arange(60) % 2 == 0, figsize=(4, 4))
-    assert w.is_categorical
-    w = show_iso_scatter(X, Y, Z, color=np.linspace(0, 1, 60), figsize=(4, 4))
-    assert w.is_continuous and not w.is_categorical
-
-
-def test_iso_scatter_sxy_sz_are_deprecated_and_still_apply():
-    """D16 / D08 / R2-15 / R8-17: IsoScatter's ``sxy``/``sz`` warn and still apply, also for empty input.
-
-    Strategy: pass ``sxy=0.2, sz=2`` to ``show_iso_scatter`` with points and
-    with empty arrays; then no ``sxy``/``sz`` (negative control).
-    Expected outcome: a FutureWarning naming 'pixel_sizes' and 0.1.0, and
-    the sizes applied (the empty path used 1.0 and nothing warned); no
-    warning without them; one figsize default for widget and factory.
-    """
-    X, Y, Z = _iso_points(n=30)
-    with pytest.warns(FutureWarning, match=r"'sxy'/'sz'.*0\.1\.0.*'pixel_sizes'"):
-        w = show_iso_scatter(X, Y, Z, sxy=0.2, sz=2.0, figsize=(4, 4))
-    assert (w.sx, w.sy, w.sz) == (0.2, 0.2, 2.0)
-    with pytest.warns(FutureWarning, match="'sxy'/'sz'"):
-        w = IsoScatterWidget(np.array([]), np.array([]), np.array([]), sxy=0.2, sz=2.0, figsize=(4, 4))
-    assert (w.sx, w.sz) == (0.2, 2.0)
-    with _no_warnings_but_iso_deprecation():
-        show_iso_scatter(X, Y, Z, figsize=(4, 4))
-    assert (inspect.signature(IsoScatterWidget).parameters["figsize"].default
-            == inspect.signature(show_iso_scatter).parameters["figsize"].default)
-
 
 def test_exports_report_through_warnings_and_the_module_logger_not_print(tmp_path, capsys, caplog):
     """Global rule (D07): exports never ``print``; failures warn, successes go to the module logger.
@@ -5329,134 +5053,6 @@ def test_scatter_empty_channel_list_is_zero_index_lists():
     assert w.mode == 'idx_lists' and w.image_data
     with pytest.raises(ValueError, match="empty list"):
         tpa._classify_scatter_channels([], 10, 'values')
-
-
-def test_iso_scatter_many_distinct_integers_stay_continuous():
-    """D16 / R2-16: integer colours are categories only up to 64 distinct values, like the ortho scatter.
-
-    Strategy: 3000 points coloured by integers drawn from 0..999 (about 950
-    distinct values); then 10 cluster labels (negative control).
-    Expected outcome: continuous with a UserWarning naming the 64 limit (it
-    drew one tab20 colour and legend entry per value, slowly); 10 labels
-    stay categorical with no warning.
-    """
-    rng = np.random.default_rng(0)
-    X, Y, Z = (rng.normal(size=3000) for _ in range(3))
-    with pytest.warns(UserWarning, match="more than 64"):
-        w = show_iso_scatter(X, Y, Z, color=rng.integers(0, 1000, 3000), figsize=(4, 4))
-    assert w.is_continuous and not w.is_categorical
-    with _no_warnings_but_iso_deprecation():
-        w = show_iso_scatter(X, Y, Z, color=rng.integers(0, 10, 3000), figsize=(4, 4))
-    assert w.is_categorical and len(w.unique_cats) == 10
-
-
-def _iso_legend(fig):
-    """IsoScatter's category legend: in the bottom-right cell or, when it does not fit there, a figure legend."""
-    legends = [ax.get_legend() for ax in fig.axes if ax.get_legend()] + list(fig.legends)
-    assert len(legends) == 1
-    return legends[0]
-
-
-def _legend_texts(w):
-    return [t.get_text() for t in _iso_legend(w._render()).get_texts()]
-
-
-def _iso_font_context(font):
-    """rc context rendering text in ``font``, whatever fonts the machine has.
-
-    'Inter' and 'package style' use the Inter-Regular.ttf shipped with the
-    package (registered with the font manager); 'package style' is
-    ``set_plotting_style()`` (Inter, 14 pt text, 11 pt legend).
-    """
-    from matplotlib import font_manager
-    from eigenp_utils.plotting_utils import font_path, set_plotting_style
-    if font == "package style":
-        return set_plotting_style()
-    if font == "Inter":
-        font_manager.fontManager.addfont(str(font_path))
-    return matplotlib.rc_context({"font.family": [font], "font.size": 10.0,
-                                  "legend.fontsize": "medium", "legend.title_fontsize": None})
-
-
-@pytest.mark.parametrize("figsize", [(4, 4), (10, 8)])
-@pytest.mark.parametrize("n_cats", [3, 10, 20, 64])
-@pytest.mark.parametrize("font", ["DejaVu Sans", "Inter", "package style"])
-def test_iso_scatter_category_legend_fits_any_font_without_layout_warnings(font, n_cats, figsize):
-    """IsoScatter's category legend never makes tight_layout give up, and is drawn whole and apart from the panels.
-
-    Regression: the legend sat in the bottom-right grid cell inside the
-    layout; when it was larger than the cell, every render warned "Tight
-    layout not applied" (DejaVu Sans: 20 categories at (4, 4) to (8, 6), 40+
-    at the default (10, 8); Inter, taller lines: already 10 at (4, 4)), so
-    the D16 negative control failed on machines with Inter installed.
-    Strategy: 3-64 integer categories (64 = the categorical limit) at the
-    smallest and the default figure size, in DejaVu Sans, the package's
-    Inter file, and the package style (Inter 14 pt); the font is resolved
-    without fallback so the case never silently runs in another font.
-    Expected outcome: no warning at all; one legend with every category;
-    inside the saved (tight) image; overlapping no panel.
-    """
-    from matplotlib import font_manager
-    rng = np.random.default_rng(0)
-    X, Y, Z = (rng.normal(size=300) for _ in range(3))
-    color = np.arange(300) % n_cats
-    with _iso_font_context(font):
-        family = matplotlib.rcParams["font.sans-serif"][0] if font == "package style" else font
-        resolved = font_manager.findfont(font_manager.FontProperties(family=family), fallback_to_default=False)
-        assert font_manager.get_font(resolved).family_name == ("Inter" if font != "DejaVu Sans" else font)
-        with _no_warnings_but_iso_deprecation():
-            w = show_iso_scatter(X, Y, Z, color=color, figsize=figsize)
-            fig = w._render()
-            buf = io.BytesIO()
-            fig.savefig(buf, format="png", bbox_inches="tight", dpi=100)  # draws: layout runs again
-        renderer = fig.canvas.get_renderer()
-        leg = _iso_legend(fig)
-        assert [t.get_text() for t in leg.get_texts()] == [str(c) for c in range(n_cats)]
-        box = leg.get_window_extent(renderer)
-        saved = fig.get_tightbbox(renderer).transformed(fig.dpi_scale_trans)
-        assert saved.x0 <= box.x0 + 1 and box.x1 <= saved.x1 + 1
-        assert saved.y0 <= box.y0 + 1 and box.y1 <= saved.y1 + 1
-        panels = [ax for ax in fig.axes if ax.name == '3d' or ax.axison]  # not the blank, axis-off legend cell
-        assert len(panels) == 4
-        for ax in panels:
-            assert not box.overlaps(ax.get_window_extent(renderer)), (ax.name, ax.get_title())
-
-
-def test_iso_scatter_channel_labels_name_the_legend():
-    """D16 / R2-15: IsoScatter's ``channel_labels`` names the legend entries (it was stored and never used).
-
-    Strategy: labels [-1, 0, 3] with a dict naming -1 and with a list of
-    three names; float colours with a string (colorbar label); default
-    names (negative control) and a wrong-length list.
-    Expected outcome: the legend reads the given names; the colorbar label
-    is the string; without channel_labels the legend shows the labels; a
-    wrong length raises ValueError.
-    """
-    X, Y, Z = _iso_points(n=60)
-    color = np.repeat([-1, 0, 3], 20)
-    w = show_iso_scatter(X, Y, Z, color=color, figsize=(4, 4), channel_labels={-1: "noise"})
-    assert _legend_texts(w) == ["noise", "0", "3"]
-    w = show_iso_scatter(X, Y, Z, color=color, figsize=(4, 4), channel_labels=["noise", "a", "b"])
-    assert _legend_texts(w) == ["noise", "a", "b"]
-    w = show_iso_scatter(X, Y, Z, color=color, figsize=(4, 4))
-    assert _legend_texts(w) == ["-1", "0", "3"]
-    w = show_iso_scatter(X, Y, Z, color=np.linspace(0, 1, 60), figsize=(4, 4), channel_labels="depth (µm)")
-    fig = w._render()
-    assert "depth (µm)" in [ax.get_ylabel() for ax in fig.axes]
-    with pytest.raises(ValueError, match="one per category"):
-        show_iso_scatter(X, Y, Z, color=color, figsize=(4, 4), channel_labels=["a", "b"])
-
-
-def test_iso_scatter_does_not_warn_below_max_points():
-    """D16 / R2-16 negative control: no subsampling notice when every point is drawn.
-
-    Strategy: 100 points with ``max_points=100``.
-    Expected outcome: no warning, all points kept.
-    """
-    X, Y, Z = _iso_points(n=100)
-    with _no_warnings_but_iso_deprecation():
-        w = show_iso_scatter(X, Y, Z, max_points=100, figsize=(4, 4))
-    assert w.X_orig.size == 100
 
 
 def test_deprecated_tnia_plotting_3d_warning_points_at_the_importer():
@@ -5716,7 +5312,7 @@ def test_svg_export_never_overwrites_and_reports_in_the_status_line(tmp_path):
 
     Strategy: save to ``fig.svg`` three times, with a pre-existing precious
     ``fig_1.svg``; then save to ``.png`` and ``.pdf``; then to a missing
-    directory; repeat a save with the IsoScatter widget.
+    directory.
     Expected outcome: fig.svg, fig_2.svg and fig_3.svg are written and the
     precious file is untouched; the SVG keeps its text editable (``<text``);
     the PNG and PDF carry their own magic bytes; each success puts
@@ -5745,13 +5341,6 @@ def test_svg_export_never_overwrites_and_reports_in_the_status_line(tmp_path):
         w.save_filename = str(tmp_path / "missing" / "x.svg")
         w.save_trigger += 1
     assert w.status_msg.startswith("error:")
-
-    iso = show_iso_scatter(*_iso_points(n=30), figsize=(4, 4))
-    iso.save_filename = str(tmp_path / "iso.svg")
-    iso.save_trigger += 1
-    iso.save_trigger += 1
-    assert (tmp_path / "iso.svg").exists() and (tmp_path / "iso_1.svg").exists()
-    assert iso.status_msg == f"saved {tmp_path / 'iso_1.svg'}"
 
 
 def test_points_csv_has_physical_columns_is_always_written_and_never_overwritten(tmp_path):
@@ -5846,7 +5435,7 @@ def test_repeated_failing_save_reports_every_attempt(tmp_path):
     ``status_msg``; traitlets sends nothing when the value is unchanged, so
     a repeated error used to leave 'saving…' on screen.
     Strategy: observe ``status_msg``; save the figure twice to a missing
-    directory (slice widget and IsoScatter), and the points CSV twice
+    directory (slice widget), and the points CSV twice
     (annotator).
     Expected outcome: two 'error: ...' notifications per widget, and the
     final value is the error.
@@ -5869,10 +5458,6 @@ def test_repeated_failing_save_reports_every_attempt(tmp_path):
     w.save_filename = str(tmp_path / "ok.svg")
     w.save_trigger += 1
     assert seen[-1].startswith("saved ")
-
-    iso = show_iso_scatter(*_iso_points(n=30), figsize=(4, 4))
-    seen = outcomes(iso, "save_trigger", "save_filename", missing)
-    assert len(seen) == 2 and all(m.startswith("error:") for m in seen)
 
     a = show_zyx_max_slice_interactive_point_annotator(_structured_volume(), figsize=(4, 4))
     a.points = [[1, 2, 3]]

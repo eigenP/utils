@@ -1,5 +1,5 @@
-/* Light viewer theme shared by the ortho viewers (slice, annotator, scatter)
-   and IsoScatter. Always white: it does not follow the host's or the OS's
+/* Light viewer theme shared by the ortho viewers (slice, annotator, scatter).
+   Always white: it does not follow the host's or the OS's
    dark mode (color-scheme: light keeps native controls light too).
    Changed (2026-12): the dark theme of D14 (#1e1e1e) was reverted on the
    maintainer's request.
