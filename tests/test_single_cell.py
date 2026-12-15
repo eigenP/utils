@@ -2349,6 +2349,56 @@ def test_run_triku_wrapper_edge_cases_and_isolation():
     assert marker_emd_pca > 4.0 * marker_emd_rand
 
 
+def test_knn_uses_pca_when_few_genes():
+    """run_triku and preprocess_subset build their kNN on X_pca even with <= 50 genes.
+
+    Strategy: with use_rep=None, scanpy runs the kNN on X (ignoring X_pca and n_pcs)
+    when n_vars <= 50. Both functions document a PCA kNN, so they must pass
+    use_rep='X_pca'. Spy on sc.pp.neighbors with 40 kept genes (run_triku) and
+    ~25 HVGs (preprocess_subset). Regression: on X, a sparse float32 matrix hits a
+    scanpy <= 1.11 x umap-learn >= 0.6 numba TypingError (docs/MEMORIES.md
+    "[Dependencies & Environment / scanpy-umap]"); here the call must also succeed.
+    """
+    base = _make_triku_clustered_adata(n_per_main=30, n_rare=12, n_noise=30, seed=23)
+    assert sp.issparse(base.layers["log1p"]) and base.layers["log1p"].dtype == np.float32
+
+    with patch.object(sc.pp, "neighbors", wraps=sc.pp.neighbors) as spy:
+        scmod.run_triku(base.copy(), layer="log1p", n_features=20, max_genes_for_triku=40)
+    assert spy.call_count == 1
+    assert spy.call_args.kwargs.get("use_rep") == "X_pca"
+    assert spy.call_args.args[0].n_vars == 40
+
+    out = preprocess_subset(
+        base, hvg_flavor="seurat", n_top_genes=25, n_neighbors=12, copy=True
+    )
+    assert out.n_vars <= 50  # the regime where scanpy would otherwise use X
+    assert out.uns["neighbors"]["params"].get("use_rep") == "X_pca"
+
+
+def test_run_triku_single_gene_knn_is_dense_float64():
+    """run_triku with one kept gene (no PCA possible) builds its kNN on a dense float64 copy.
+
+    Strategy: a sparse float32 one-gene layer takes the n_comps < 1 branch. A kNN on
+    sparse float32 X raises a numba TypingError with scanpy <= 1.11 x umap-learn >= 0.6
+    (docs/MEMORIES.md "[Dependencies & Environment / scanpy-umap]"). Spy on
+    sc.pp.neighbors: the representation must be dense float64, the call must succeed,
+    and the single gene still gets a result row.
+    """
+    rng = np.random.default_rng(0)
+    X = rng.poisson(2.0, size=(200, 1)).astype(np.float32)
+    a = AnnData(X=sp.csr_matrix(X))
+    a.layers["log1p"] = sp.csr_matrix(np.log1p(X))
+
+    with patch.object(sc.pp, "neighbors", wraps=sc.pp.neighbors) as spy:
+        out = scmod.run_triku(a, layer="log1p", n_features=1)
+    assert spy.call_count == 1
+    tmp = spy.call_args.args[0]
+    rep = tmp.obsm[spy.call_args.kwargs["use_rep"]]
+    assert isinstance(rep, np.ndarray) and rep.dtype == np.float64
+    np.testing.assert_allclose(rep, np.log1p(X).astype(np.float64), rtol=1e-6)
+    assert len(out) == 1
+
+
 def test_preprocess_subset_triku_warns_on_batch_key():
     """preprocess_subset with hvg_flavor='triku' warns when batch_key is explicitly passed without use_rep.
 

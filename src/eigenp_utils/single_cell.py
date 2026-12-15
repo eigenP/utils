@@ -565,8 +565,14 @@ def preprocess_subset(
     if use_rep is not None:
         sc.pp.neighbors(A, n_neighbors=n_neighbors, use_rep=use_rep)
     else:
+        # use_rep="X_pca" is explicit on purpose: without it scanpy ignores X_pca
+        # (and n_pcs) when n_vars <= 50 and runs the kNN on X. See
+        # docs/MEMORIES.md "[Dependencies & Environment / scanpy-umap]".
         sc.pp.neighbors(
-            A, n_neighbors=n_neighbors, n_pcs=min(n_pcs, A.obsm["X_pca"].shape[1])
+            A,
+            n_neighbors=n_neighbors,
+            use_rep="X_pca",
+            n_pcs=min(n_pcs, A.obsm["X_pca"].shape[1]),
         )
 
     # ---------- clustering ----------
@@ -2705,17 +2711,27 @@ def run_triku(
             n_comps = min(50, n_kept - 1, adata.n_obs - 1)
             if n_comps >= 1:
                 sc.tl.pca(tmp, n_comps=n_comps, random_state=random_state)
+                # use_rep="X_pca" is explicit on purpose: without it scanpy ignores
+                # X_pca (and n_pcs) when n_vars <= 50 and runs the kNN on X. See
+                # docs/MEMORIES.md "[Dependencies & Environment / scanpy-umap]".
                 sc.pp.neighbors(
                     tmp,
                     n_neighbors=n_neighbors_eff,
+                    use_rep="X_pca",
                     n_pcs=min(n_pcs_for_knn, tmp.obsm["X_pca"].shape[1]),
                     random_state=random_state,
                 )
             else:
+                # n_kept <= 1 or n_obs <= 1, so a dense copy is tiny. Dense float64
+                # (not sparse float32 X) avoids the scanpy <= 1.11 x umap-learn >= 0.6
+                # TypingError; same distances. See docs/MEMORIES.md
+                # "[Dependencies & Environment / scanpy-umap]".
+                X_tmp = tmp.X.toarray() if sp.issparse(tmp.X) else tmp.X
+                tmp.obsm["X_knn"] = np.asarray(X_tmp, dtype=np.float64)
                 sc.pp.neighbors(
                     tmp,
                     n_neighbors=n_neighbors_eff,
-                    use_rep="X",
+                    use_rep="X_knn",
                     random_state=random_state,
                 )
 
