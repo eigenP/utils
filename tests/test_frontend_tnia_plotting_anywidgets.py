@@ -25,6 +25,9 @@ _GUI_TRAITS = (
     "scale_bar_show", "scale_bar_fontsize_pt", "warning_msg", "status_msg", "save_filename",
 )
 
+# IsoScatter is deprecated (FutureWarning, test_package_metadata checks it); its tests still run
+pytestmark = pytest.mark.filterwarnings("ignore:(show_iso_scatter|IsoScatterWidget) is deprecated:FutureWarning")
+
 
 def _gui_state(w, **extra):
     """JSON-ready dict of the traits the front end reads (lists copied)."""

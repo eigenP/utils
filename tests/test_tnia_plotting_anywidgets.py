@@ -56,6 +56,9 @@ from eigenp_utils.tnia_plotting_anywidgets import (
     white_to,
 )
 
+# IsoScatter is deprecated (FutureWarning, test_package_metadata checks it); its tests still run
+pytestmark = pytest.mark.filterwarnings("ignore:(show_iso_scatter|IsoScatterWidget) is deprecated:FutureWarning")
+
 
 # ---------------------------------------------------------------------------
 # Shared test helpers
@@ -124,6 +127,15 @@ def _two_channel_planes():
     b = np.zeros((2, 2), dtype=np.float32)
     b[0, :] = 1.0
     return a, b
+
+
+class _no_warnings_but_iso_deprecation(warnings.catch_warnings):
+    """Every warning is an error, except IsoScatter's own deprecation (see ``pytestmark``)."""
+
+    def __enter__(self):
+        super().__enter__()
+        warnings.simplefilter("error")
+        warnings.filterwarnings("ignore", "(show_iso_scatter|IsoScatterWidget) is deprecated", FutureWarning)
 
 
 def _iso_points(n=200, seed=0):
@@ -5216,8 +5228,7 @@ def test_iso_scatter_sxy_sz_are_deprecated_and_still_apply():
     with pytest.warns(FutureWarning, match="'sxy'/'sz'"):
         w = IsoScatterWidget(np.array([]), np.array([]), np.array([]), sxy=0.2, sz=2.0, figsize=(4, 4))
     assert (w.sx, w.sz) == (0.2, 2.0)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with _no_warnings_but_iso_deprecation():
         show_iso_scatter(X, Y, Z, figsize=(4, 4))
     assert (inspect.signature(IsoScatterWidget).parameters["figsize"].default
             == inspect.signature(show_iso_scatter).parameters["figsize"].default)
@@ -5334,15 +5345,81 @@ def test_iso_scatter_many_distinct_integers_stay_continuous():
     with pytest.warns(UserWarning, match="more than 64"):
         w = show_iso_scatter(X, Y, Z, color=rng.integers(0, 1000, 3000), figsize=(4, 4))
     assert w.is_continuous and not w.is_categorical
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with _no_warnings_but_iso_deprecation():
         w = show_iso_scatter(X, Y, Z, color=rng.integers(0, 10, 3000), figsize=(4, 4))
     assert w.is_categorical and len(w.unique_cats) == 10
 
 
+def _iso_legend(fig):
+    """IsoScatter's category legend: in the bottom-right cell or, when it does not fit there, a figure legend."""
+    legends = [ax.get_legend() for ax in fig.axes if ax.get_legend()] + list(fig.legends)
+    assert len(legends) == 1
+    return legends[0]
+
+
 def _legend_texts(w):
-    fig = w._render()
-    return [t.get_text() for ax in fig.axes if ax.get_legend() for t in ax.get_legend().get_texts()]
+    return [t.get_text() for t in _iso_legend(w._render()).get_texts()]
+
+
+def _iso_font_context(font):
+    """rc context rendering text in ``font``, whatever fonts the machine has.
+
+    'Inter' and 'package style' use the Inter-Regular.ttf shipped with the
+    package (registered with the font manager); 'package style' is
+    ``set_plotting_style()`` (Inter, 14 pt text, 11 pt legend).
+    """
+    from matplotlib import font_manager
+    from eigenp_utils.plotting_utils import font_path, set_plotting_style
+    if font == "package style":
+        return set_plotting_style()
+    if font == "Inter":
+        font_manager.fontManager.addfont(str(font_path))
+    return matplotlib.rc_context({"font.family": [font], "font.size": 10.0,
+                                  "legend.fontsize": "medium", "legend.title_fontsize": None})
+
+
+@pytest.mark.parametrize("figsize", [(4, 4), (10, 8)])
+@pytest.mark.parametrize("n_cats", [3, 10, 20, 64])
+@pytest.mark.parametrize("font", ["DejaVu Sans", "Inter", "package style"])
+def test_iso_scatter_category_legend_fits_any_font_without_layout_warnings(font, n_cats, figsize):
+    """IsoScatter's category legend never makes tight_layout give up, and is drawn whole and apart from the panels.
+
+    Regression: the legend sat in the bottom-right grid cell inside the
+    layout; when it was larger than the cell, every render warned "Tight
+    layout not applied" (DejaVu Sans: 20 categories at (4, 4) to (8, 6), 40+
+    at the default (10, 8); Inter, taller lines: already 10 at (4, 4)), so
+    the D16 negative control failed on machines with Inter installed.
+    Strategy: 3-64 integer categories (64 = the categorical limit) at the
+    smallest and the default figure size, in DejaVu Sans, the package's
+    Inter file, and the package style (Inter 14 pt); the font is resolved
+    without fallback so the case never silently runs in another font.
+    Expected outcome: no warning at all; one legend with every category;
+    inside the saved (tight) image; overlapping no panel.
+    """
+    from matplotlib import font_manager
+    rng = np.random.default_rng(0)
+    X, Y, Z = (rng.normal(size=300) for _ in range(3))
+    color = np.arange(300) % n_cats
+    with _iso_font_context(font):
+        family = matplotlib.rcParams["font.sans-serif"][0] if font == "package style" else font
+        resolved = font_manager.findfont(font_manager.FontProperties(family=family), fallback_to_default=False)
+        assert font_manager.get_font(resolved).family_name == ("Inter" if font != "DejaVu Sans" else font)
+        with _no_warnings_but_iso_deprecation():
+            w = show_iso_scatter(X, Y, Z, color=color, figsize=figsize)
+            fig = w._render()
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", bbox_inches="tight", dpi=100)  # draws: layout runs again
+        renderer = fig.canvas.get_renderer()
+        leg = _iso_legend(fig)
+        assert [t.get_text() for t in leg.get_texts()] == [str(c) for c in range(n_cats)]
+        box = leg.get_window_extent(renderer)
+        saved = fig.get_tightbbox(renderer).transformed(fig.dpi_scale_trans)
+        assert saved.x0 <= box.x0 + 1 and box.x1 <= saved.x1 + 1
+        assert saved.y0 <= box.y0 + 1 and box.y1 <= saved.y1 + 1
+        panels = [ax for ax in fig.axes if ax.name == '3d' or ax.axison]  # not the blank, axis-off legend cell
+        assert len(panels) == 4
+        for ax in panels:
+            assert not box.overlaps(ax.get_window_extent(renderer)), (ax.name, ax.get_title())
 
 
 def test_iso_scatter_channel_labels_name_the_legend():
@@ -5377,8 +5454,7 @@ def test_iso_scatter_does_not_warn_below_max_points():
     Expected outcome: no warning, all points kept.
     """
     X, Y, Z = _iso_points(n=100)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with _no_warnings_but_iso_deprecation():
         w = show_iso_scatter(X, Y, Z, max_points=100, figsize=(4, 4))
     assert w.X_orig.size == 100
 

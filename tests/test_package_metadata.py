@@ -348,6 +348,14 @@ def _iso_scatter(tmp_path):
     show_iso_scatter(x, x, x, sxy=1.0, sz=2.0)
 
 
+def _iso_scatter_widget(tmp_path):
+    import numpy as np
+    from eigenp_utils.tnia_plotting_anywidgets import IsoScatterWidget
+
+    x = np.arange(5.0)
+    IsoScatterWidget(x, x, x)
+
+
 def _drift_default_order():
     import numpy as np
     from eigenp_utils.maxproj_registration import estimate_drift
@@ -379,6 +387,7 @@ LEGACY = {
     "x_s..z_s": _widget(x_s=3),
     "x_t..z_t": _widget(x_t=3),
     "IsoScatter sxy/sz": _iso_scatter,
+    "show_iso_scatter / IsoScatterWidget": _iso_scatter_widget,  # show_iso_scatter: via the line above
     "TNIASliceWidget(colors=)": _slice_widget_colors,
     "TNIAScatterWidget x_s..z_s": _scatter(x_s=3.0),
     "TNIAScatterWidget x_t..z_t": _scatter(x_t=2.0),

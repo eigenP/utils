@@ -4816,6 +4816,10 @@ def show_zyx_max_scatter_interactive(
     w.z_max_phys = w.zmax * pz
     return w
 
+
+_ISO_REPLACEMENT = "show_zyx_max_scatter_interactive (TNIAScatterWidget)"
+
+
 class IsoScatterWidget(anywidget.AnyWidget):
     _esm = _ASSET_DIR.joinpath("iso_scatter.js").read_text(encoding="utf-8")
     # The light viewer theme shared with the ortho viewers
@@ -4831,9 +4835,16 @@ class IsoScatterWidget(anywidget.AnyWidget):
 
     def __init__(self, X, Y, Z, color=None, sxy=None, sz=None, figsize=(10, 8),
                  point_size=5, alpha=0.6, cmap='viridis', max_points=10000,
-                 title=None, pixel_sizes=None, channel_labels=None, seed=0):
+                 title=None, pixel_sizes=None, channel_labels=None, seed=0, _from_show_iso_scatter=False):
         """
         Isometric scatter widget of X, Y, Z coordinates (see `show_iso_scatter`).
+
+        Deprecated (2026-12): removed in eigenp_utils 0.1.0; use
+        `show_zyx_max_scatter_interactive` (`TNIAScatterWidget`). Its only
+        unique feature, oblique (elev/azim) projections, did not justify a
+        second scatter viewer: the ortho viewer's thin slabs resolve tilted
+        structures (e.g. two tilted layers show as two stripes in every
+        panel), with hover, crosshairs, density mode and no 10,000-point cap.
 
         Changed (D16, 2026-11): integer and bool ``color`` arrays are
         categories (they were a continuous gradient); ``sxy``/``sz`` are
@@ -4857,6 +4868,8 @@ class IsoScatterWidget(anywidget.AnyWidget):
         viewers; the exported figure keeps its white background.
         """
         super().__init__()
+        if not _from_show_iso_scatter:  # show_iso_scatter warns under its own name
+            warn_deprecated("IsoScatterWidget", _ISO_REPLACEMENT)
         if sxy is not None or sz is not None:
             warn_deprecated("Passing 'sxy'/'sz'", "'pixel_sizes'")
             if pixel_sizes is None:
@@ -5149,19 +5162,81 @@ class IsoScatterWidget(anywidget.AnyWidget):
             if hasattr(p3d, 'cmap'):
                  cbar = fig.colorbar(p3d, ax=ax_leg, fraction=0.8, pad=0.05, aspect=20)
                  cbar.set_label(self.legend_names)
-        elif self.is_categorical:
+        if self.title:
+            fig.suptitle(self.title, fontsize=16)
+
+        if self.is_categorical:
             handles = [
                 matplotlib.lines.Line2D([0], [0], marker='o', color='w',
                                         markerfacecolor=self.cat_color_map[cat],
                                         markersize=10, label=self.legend_names[cat])
                 for cat in self.unique_cats
             ]
-            ax_leg.legend(handles=handles, loc='center', title="Categories", frameon=False)
-
-        if self.title:
-            fig.suptitle(self.title, fontsize=16)
+            _place_iso_legend(fig, ax_leg, handles)
 
         return fig
+
+
+def _place_iso_legend(fig, ax_leg, handles):
+    """IsoScatter's category legend, sized from measured text so it fits whatever the font.
+
+    tight_layout cannot shrink a legend: one larger than its grid cell made
+    it give up ("Tight layout not applied") on every render, at sizes that
+    depend on the font (Inter is taller than DejaVu Sans) and on the number
+    of categories. So the layout runs first without the legend, which is then
+    measured against the result (fonts are never shrunk):
+
+    - it goes in the bottom-right cell, with the fewest columns that fit
+      there at the rc legend font, kept out of the layout
+      (``set_in_layout(False)``) so the draw-time layout pass is unchanged;
+    - otherwise it is a figure legend right of the panels, with the fewest
+      columns that keep it within the height of the panels. tight_layout
+      only arranges Axes and ignores figure legends; the tight bounding box
+      of ``savefig(bbox_inches='tight')`` includes it and widens the image.
+    """
+    from matplotlib.legend import Legend
+
+    fig.get_layout_engine().execute(fig)  # the geometry of the draw-time pass: the legend is not part of it
+    renderer = fig.canvas.get_renderer()
+    to_pt = 72.0 / fig.dpi
+    labels = [h.get_label() for h in handles]
+
+    common = dict(handles=handles, labels=labels, title="Categories", frameon=False)
+
+    def fewest_columns(parent, max_h_pt, **kwargs):
+        """(ncol, width pt) of the fewest columns at most ``max_h_pt`` tall, or None.
+
+        The height only falls as columns are added (fewer rows), so bisect;
+        the trial legends are measured, never attached.
+        """
+        lo, hi, best = 1, len(handles), None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            ext = Legend(parent, ncol=mid, **common, **kwargs).get_window_extent(renderer)
+            if ext.height * to_pt <= max_h_pt:
+                best, hi = (mid, ext.width * to_pt), mid - 1
+            else:
+                lo = mid + 1
+        return best
+
+    cell = ax_leg.get_window_extent(renderer)
+    fit = fewest_columns(ax_leg, cell.height * to_pt, loc='center')
+    if fit is not None and fit[1] <= cell.width * to_pt:
+        leg = ax_leg.legend(ncol=fit[0], loc='center', **common)
+        leg.set_in_layout(False)
+        return leg
+    # Right of the panels (their labels included), top-aligned with the highest one
+    panels = [ax for ax in fig.axes if ax is not ax_leg]
+    right = max(ax.get_tightbbox(renderer).x1 for ax in panels) / fig.bbox.width
+    top = max(ax.get_position().y1 for ax in panels)
+    anchor = dict(loc='upper left', bbox_to_anchor=(right, top), bbox_transform=fig.transFigure)
+    # loc's border pad (in legend font sizes) moves it down from the anchor
+    pad_pt = (matplotlib.rcParams['legend.borderaxespad']
+              * matplotlib.font_manager.FontProperties(size=matplotlib.rcParams['legend.fontsize']).get_size_in_points())
+    fit = fewest_columns(fig, top * fig.bbox.height * to_pt - pad_pt, **anchor)
+    # Taller than the panels even in one row (far beyond 64 categories): the export grows down
+    return fig.legend(ncol=len(handles) if fit is None else fit[0], **anchor, **common)
+
 
 def show_iso_scatter(
     X, Y, Z,
@@ -5179,6 +5254,13 @@ def show_iso_scatter(
 ):
     """
     Displays an interactive isometric scatter plot widget.
+
+    Deprecated (2026-12): removed in eigenp_utils 0.1.0; use
+    `show_zyx_max_scatter_interactive` (`TNIAScatterWidget`). Its only
+    unique feature, oblique (elev/azim) projections, did not justify a
+    second scatter viewer: the ortho viewer's thin slabs resolve tilted
+    structures (e.g. two tilted layers show as two stripes in every
+    panel), with hover, crosshairs, density mode and no 10,000-point cap.
 
     Parameters
     ----------
@@ -5227,6 +5309,7 @@ def show_iso_scatter(
     SVG and overwrote. The widget has a light theme; exports keep their
     white background.
     """
+    warn_deprecated("show_iso_scatter", _ISO_REPLACEMENT)
     if sxy is not None or sz is not None:
         warn_deprecated("Passing 'sxy'/'sz'", "'pixel_sizes'")
         if pixel_sizes is None:
@@ -5243,4 +5326,5 @@ def show_iso_scatter(
         pixel_sizes=pixel_sizes,
         seed=seed,
         channel_labels=channel_labels,
+        _from_show_iso_scatter=True,
     )
