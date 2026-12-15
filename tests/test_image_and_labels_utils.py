@@ -10,6 +10,7 @@ from eigenp_utils.image_and_labels_utils import (
     fit_plane_ransac,
     generate_morphological_surface_mask,
     generate_plane_basis,
+    label_outlines,
     optimized_entire_labels_touching_mask,
     sample_intensity_along_surface_normals,
     sample_intensity_around_points,
@@ -196,6 +197,155 @@ def test_voronoi_isotropic_matches_peak_local_max_reference():
     markers, _ = ndi.label(peaks)
     expected = segmentation.watershed(-outline, markers, mask=mask, compactness=0.5)
     np.testing.assert_array_equal(labels, expected)
+
+
+def _touching_labels(shape, n_labels, seed, grow=4):
+    """Labels grown from random seeds: neighbours touch each other and background (0) fills the gaps."""
+    rng = np.random.default_rng(seed)
+    seeds = np.zeros(shape, dtype=np.int32)
+    coords = tuple(rng.integers(0, s, n_labels) for s in shape)
+    seeds[coords] = np.arange(1, n_labels + 1)
+    return segmentation.expand_labels(seeds, distance=grow)
+
+
+def _outline_oracle(labels, width, in_plane):
+    """Reference outline from the exact Euclidean distance transform, one label at a time.
+
+    A pixel of label l is outline when its distance to the nearest pixel not equal
+    to l is <= width; that is the definition of `label_outlines`. With in_plane the
+    distance is taken within each Z slice.
+    """
+    if labels.ndim == 3 and in_plane:
+        return np.stack([_outline_oracle(s, width, in_plane) for s in labels])
+    out = np.zeros_like(labels)
+    for lab in np.unique(labels[labels != 0]):
+        mask = labels == lab
+        if mask.all():
+            continue  # nothing differs: no outline
+        edge = mask & (ndi.distance_transform_edt(mask) <= width)
+        out[edge] = lab
+    return out
+
+
+@pytest.mark.parametrize("ndim,in_plane", [(2, True), (3, True), (3, False)])
+def test_label_outlines_width1_matches_find_boundaries_inner(ndim, in_plane):
+    """With width=1, label_outlines equals skimage's inner boundaries times the labels.
+
+    Strategy: touching labels with background gaps (some cut by the image border);
+    the reference is np.where(find_boundaries(mode='inner'), labels, 0), computed
+    on the whole array (2D, or 3D with in_plane=False) or on each Z slice (in_plane=True).
+    Expected outcome: identical arrays.
+    """
+    shape = (40, 48) if ndim == 2 else (12, 32, 36)
+    labels = _touching_labels(shape, 25, seed=ndim)
+    if ndim == 3 and in_plane:
+        ref = np.stack([np.where(segmentation.find_boundaries(s, mode="inner"), s, 0) for s in labels])
+    else:
+        ref = np.where(segmentation.find_boundaries(labels, mode="inner"), labels, 0)
+    np.testing.assert_array_equal(label_outlines(labels, in_plane=in_plane), ref)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+@pytest.mark.parametrize("ndim,in_plane", [(2, True), (3, True), (3, False)])
+def test_label_outlines_width_matches_distance_transform(width, ndim, in_plane):
+    """Outlines of any width equal the Euclidean distance-transform definition.
+
+    Strategy: touching labels with background gaps; the oracle marks a pixel of
+    label l when its exact Euclidean distance to the nearest pixel not equal to l
+    is <= width (within each Z slice for in_plane=True). Labels cut by the image
+    border are included, so the edge handling (outside counts as the edge label)
+    is checked too.
+    Expected outcome: identical arrays, and thicker widths give supersets.
+    """
+    shape = (40, 48) if ndim == 2 else (10, 30, 34)
+    labels = _touching_labels(shape, 20, seed=10 + ndim, grow=6)
+    out = label_outlines(labels, in_plane=in_plane, width=width)
+    np.testing.assert_array_equal(out, _outline_oracle(labels, width, in_plane))
+    if width > 1:
+        thinner = label_outlines(labels, in_plane=in_plane, width=width - 1)
+        assert np.all(out[thinner > 0] == thinner[thinner > 0])
+        assert (out > 0).sum() > (thinner > 0).sum()
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int32, np.int64])
+def test_label_outlines_keep_ids_and_dtype(dtype):
+    """Every outline pixel carries its own label id, in the input dtype.
+
+    Strategy: touching labels cast to several integer dtypes.
+    Expected outcome: same shape and dtype; out[out > 0] == labels[out > 0];
+    background never appears as outline; every label has a non-empty outline
+    and keeps interior pixels (objects are larger than the outline).
+    """
+    labels = _touching_labels((10, 40, 40), 12, seed=3, grow=6).astype(dtype)
+    out = label_outlines(labels)
+    assert out.shape == labels.shape and out.dtype == labels.dtype
+    on = out > 0
+    np.testing.assert_array_equal(out[on], labels[on])
+    assert not np.any(on & (labels == 0))
+    ids = set(np.unique(labels[labels > 0]))
+    assert set(np.unique(out[on])) == ids
+    assert all(np.any((labels == i) & ~on) for i in ids)
+
+
+def test_label_outlines_sphere_caps_rings_vs_filled():
+    """In-plane outlines draw rings on every Z slice; 3D outlines fill the end caps.
+
+    Strategy: a ball of radius 8 (17 slices) in a padded volume. Its second slice
+    (the first is a single pixel) is a disk of 45 pixels; its middle slice a large one.
+    Expected outcome:
+    (+) in_plane=True: every slice's outline equals the 2D outline of that slice,
+        and under 60% of the top disk is outline (a ring);
+    (-) in_plane=False: over 90% of the top disk is outline (a filled cap; only
+        pixels whose Z neighbours are inside the ball stay interior);
+    both modes agree on the middle slice up to the few pixels that change
+    between neighbouring slices, and the middle-slice ring is far smaller than its disk.
+    """
+    from skimage.morphology import ball
+
+    labels = np.zeros((21, 25, 25), np.int32)
+    labels[2:19, 4:21, 4:21] = 7 * ball(8)
+    top, mid = 3, 10  # first slice where the digital ball is a disk; equator
+    ring = label_outlines(labels, in_plane=True)
+    full = label_outlines(labels, in_plane=False)
+    for z in (top, mid):
+        np.testing.assert_array_equal(ring[z], label_outlines(labels[z]))
+    disk = (labels[top] > 0).sum()
+    assert (ring[top] > 0).sum() < 0.6 * disk
+    assert (full[top] > 0).sum() > 0.9 * disk
+    assert np.all(full[mid][ring[mid] > 0] == 7)  # 3D outline contains the in-plane one
+    assert (ring[mid] > 0).sum() < 0.3 * (labels[mid] > 0).sum()
+
+
+def test_label_outlines_edge_cases_and_validation():
+    """Degenerate inputs give empty outlines; invalid inputs raise.
+
+    (+) all-zero labels -> all zero; a single label filling the image -> no
+        outline (no differing pixel, and outside the image counts as the edge label);
+        bool input works like 0/1 labels and returns bool;
+        2D input ignores in_plane.
+    (-) width 0, 1.5 or True -> ValueError; float labels -> TypeError;
+        1-D / 4-D input -> ValueError.
+    """
+    assert not label_outlines(np.zeros((5, 6, 7), np.int32)).any()
+    assert not label_outlines(np.full((8, 9), 3, np.uint16)).any()
+
+    square = np.zeros((9, 9), bool)
+    square[2:7, 2:7] = True
+    out = label_outlines(square)
+    assert out.dtype == bool
+    np.testing.assert_array_equal(out, label_outlines(square.astype(np.uint8)).astype(bool))
+    assert out.sum() == 16 and not out[3:6, 3:6].any()
+    np.testing.assert_array_equal(label_outlines(square, in_plane=False), out)
+
+    labels = np.ones((4, 4), np.int32)
+    for bad in (0, 1.5, True):
+        with pytest.raises(ValueError, match="width"):
+            label_outlines(labels, width=bad)
+    with pytest.raises(TypeError, match="integer"):
+        label_outlines(labels.astype(float))
+    for shape in ((4,), (2, 3, 4, 5)):
+        with pytest.raises(ValueError, match="2D or 3D"):
+            label_outlines(np.ones(shape, np.int32))
 
 
 def test_windowed_slice_projection_max():
