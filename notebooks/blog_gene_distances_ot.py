@@ -7,7 +7,7 @@
 #     "pandas",
 #     "matplotlib",
 #     "scikit-learn",
-#     "anndata",
+#     "anndata>=0.11",
 #     "scanpy",
 #     "pot",
 #     "wigglystuff",
