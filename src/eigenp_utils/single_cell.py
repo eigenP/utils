@@ -8,7 +8,7 @@
 #     "scikit-learn",
 #     "seaborn",
 #     "scanpy",
-#     "anndata",
+#     "anndata>=0.11",
 #     "pacmap>=0.7.3",  # optional from here on: the [single-cell] extra
 #     "esda",
 #     "libpysal",
