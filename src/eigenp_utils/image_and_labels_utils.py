@@ -81,26 +81,517 @@ def _pixel_sizes_to_spacing(pixel_sizes, ndim: int, stacklevel: int = 2) -> tupl
     return tuple(1.0 if v is None else float(v) for v in values)
 
 
-def voronoi_otsu_labeling(image, spot_sigma=2, outline_sigma=2, spacing=None, pixel_sizes=None):
+def _parse_sigma_arg(value, name: str, ndim: int) -> tuple[float, ...]:
+    """Parse a non-negative finite scalar or per-axis sigma sequence."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative number or length-{ndim} sequence, got {value!r}.")
+    if isinstance(value, (int, float, np.number)):
+        fval = float(value)
+        if not np.isfinite(fval) or fval < 0:
+            raise ValueError(f"{name} must be finite and >= 0, got {value!r}.")
+        return (fval,) * ndim
+    if isinstance(value, Iterable) and not isinstance(value, (str, bytes)):
+        seq = list(value)
+        if len(seq) != ndim:
+            raise ValueError(f"{name} must have length {ndim} for {ndim}D input, got {len(seq)}.")
+        out = []
+        for item in seq:
+            if isinstance(item, bool) or not isinstance(item, (int, float, np.number)):
+                raise ValueError(f"{name} entries must be finite numbers >= 0, got {item!r}.")
+            fitem = float(item)
+            if not np.isfinite(fitem) or fitem < 0:
+                raise ValueError(f"{name} entries must be finite and >= 0, got {item!r}.")
+            out.append(fitem)
+        return tuple(out)
+    raise ValueError(f"{name} must be a non-negative number or length-{ndim} sequence, got {value!r}.")
+
+
+def _get_voronoi_numba_backend(backend: str):
+    """Resolve optional numba accelerator for `voronoi_otsu_labeling`."""
+    if backend not in ("auto", "scipy", "numba"):
+        raise ValueError(f"backend must be 'auto', 'scipy', or 'numba', got {backend!r}.")
+    if backend == "scipy":
+        return None
+    try:
+        from . import _voronoi_numba
+        return _voronoi_numba
+    except ImportError as exc:
+        if backend == "numba":
+            raise ImportError(
+                'voronoi_otsu_labeling(backend="numba") needs numba: pip install "eigenp-utils[fast]"'
+            ) from exc
+        return None
+
+
+def _gaussian_blur(arr, sigmas, nb=None, output=None, truncate: float = 4.0):
+    """Separable Gaussian blur (reflect boundaries), dispatching to Numba when available."""
+    if not any(s > 0 for s in sigmas):
+        if output is not None:
+            if output is not arr:
+                np.copyto(output, arr)
+            return output
+        return arr
+    if nb is not None and arr.ndim in (2, 3) and arr.flags.c_contiguous:
+        return nb.gaussian_filter_separable(arr, sigmas, truncate=truncate, out=output)
+    return ndi.gaussian_filter(arr, sigma=sigmas, mode="reflect", truncate=truncate, output=output)
+
+
+def _histogram_float(arr, lo: float, hi: float, nbins: int = 512, nb=None):
+    """Compute exact (counts, bin_centers) histogram over [lo, hi]."""
+    if nb is not None and arr.flags.c_contiguous:
+        counts = nb.histogram_float(arr, lo, hi, nbins)
+        edges = np.linspace(lo, hi, nbins + 1, dtype=np.float64)
+    else:
+        counts, edges = np.histogram(arr, bins=nbins, range=(lo, hi))
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    return counts, centers
+
+
+def _threshold_li_hist(counts: np.ndarray, centers: np.ndarray, lo: float, hi: float) -> float:
+    """Fast iterative Li minimum cross-entropy threshold from a histogram."""
+    c_pos = centers - lo
+    w = counts.astype(np.float64)
+    total_w = float(w.sum())
+    if total_w <= 0:
+        return lo
+    t_next = float(np.sum(w * c_pos) / total_w)
+    tol = (hi - lo) / 4096.0
+    t_curr = -2.0 * tol
+    for _ in range(64):
+        if abs(t_next - t_curr) <= tol:
+            break
+        t_curr = t_next
+        fg = c_pos > t_curr
+        bg = ~fg
+        wb = float(w[bg].sum())
+        wf = float(w[fg].sum())
+        if wb <= 0 or wf <= 0:
+            break
+        mean_b = float(np.sum(w[bg] * c_pos[bg])) / wb
+        mean_f = float(np.sum(w[fg] * c_pos[fg])) / wf
+        if mean_b <= 0 or mean_f <= mean_b:
+            break
+        t_next = (mean_b - mean_f) / (np.log(mean_b) - np.log(mean_f))
+    return lo + t_next
+
+
+def _threshold_triangle_hist(counts: np.ndarray, centers: np.ndarray) -> float:
+    """Zack et al. (1977) triangle threshold from a histogram (matches skimage)."""
+    h = counts.astype(np.float64)
+    nbins = len(h)
+    nz = np.flatnonzero(h)
+    if nz.size == 0:
+        return float(centers[0])
+    arg_peak = int(np.argmax(h))
+    peak_h = float(h[arg_peak])
+    arg_lo, arg_hi = int(nz[0]), int(nz[-1])
+    if arg_lo == arg_hi:
+        return float(centers[arg_lo])
+    flip = (arg_peak - arg_lo) < (arg_hi - arg_peak)
+    if flip:
+        h = h[::-1]
+        arg_lo = nbins - arg_hi - 1
+        arg_peak = nbins - arg_peak - 1
+    width = arg_peak - arg_lo
+    if width <= 0:
+        return float(centers[arg_lo])
+    x1 = np.arange(width, dtype=np.float64)
+    y1 = h[arg_lo:arg_peak]
+    norm = np.hypot(peak_h, width)
+    length = (peak_h / norm) * x1 - (width / norm) * y1
+    arg_level = int(np.argmax(length)) + arg_lo
+    if flip:
+        arg_level = nbins - arg_level - 1
+    return float(centers[arg_level])
+
+
+def _compute_threshold(work: np.ndarray, threshold, nb=None) -> float:
+    """Compute scalar threshold for `work`."""
+    if callable(threshold):
+        return float(threshold(work))
+    if isinstance(threshold, (int, float, np.number)) and not isinstance(threshold, bool):
+        return float(threshold)
+    lo, hi = float(work.min()), float(work.max())
+    if hi <= lo:
+        return hi
+    counts, centers = _histogram_float(work, lo, hi, nbins=512, nb=nb)
+    if threshold == "otsu":
+        return float(filters.threshold_otsu(hist=(counts, centers)))
+    if threshold == "multiotsu":
+        if int(np.count_nonzero(counts)) >= 3:
+            return float(filters.threshold_multiotsu(hist=(counts, centers), classes=3)[0])
+        return float(filters.threshold_otsu(hist=(counts, centers)))
+    if threshold == "li":
+        return _threshold_li_hist(counts, centers, lo, hi)
+    if threshold == "triangle":
+        return _threshold_triangle_hist(counts, centers)
+    raise ValueError(f"Unsupported threshold {threshold!r}.")
+
+
+def _cc_edt(sub_mask: np.ndarray, sl: tuple[slice, ...], full_shape: tuple[int, ...], sp: tuple[float, ...]) -> np.ndarray:
+    """Exact anisotropic EDT of one connected component inside its bounding box.
+
+    Pads by 1 False voxel only on bbox faces strictly inside `full_shape` so the
+    result matches full-volume `ndi.distance_transform_edt(mask, sampling=sp)`
+    bit-for-bit on every voxel of the component.
     """
-    Segment spots using a marker-based watershed algorithm (Voronoi-Otsu-Labeling).
+    pad_width = tuple(
+        (1 if s.start > 0 else 0, 1 if s.stop < n else 0)
+        for s, n in zip(sl, full_shape)
+    )
+    if any(a or b for a, b in pad_width):
+        padded = np.pad(sub_mask, pad_width, mode="constant", constant_values=False)
+        edt_pad = ndi.distance_transform_edt(padded, sampling=sp)
+        unpad = tuple(slice(a, a + sz) for (a, _), sz in zip(pad_width, sub_mask.shape))
+        return edt_pad[unpad]
+    return ndi.distance_transform_edt(sub_mask, sampling=sp)
+
+
+def _local_max_2stage_and_nms(
+    score: np.ndarray,
+    mask: np.ndarray,
+    sp: tuple[float, ...],
+    min_dist_um: float,
+    positive_only: bool = False,
+    nb=None,
+) -> np.ndarray:
+    """Exact 2-stage masked local maxima over physical Euclidean ball + descending NMS."""
+    ndim = score.ndim
+    if nb is not None and ndim in (2, 3) and score.flags.c_contiguous and mask.flags.c_contiguous:
+        cand_mask = nb.local_max_3x3_masked(score, mask)
+    else:
+        m3 = ndi.maximum_filter(score, size=3, mode="nearest")
+        cand_mask = mask & (score == m3)
+    if positive_only:
+        cand_mask &= score > 0
+
+    r_eff = min_dist_um * (1.0 - 1e-9)
+    half_w = tuple(int(np.floor(r_eff / s)) for s in sp)
+    if any(h > 1 for h in half_w):
+        # Fast pre-filter with inscribed box (strictly inside the Euclidean ball) when noisy
+        inscr_h = tuple(max(1, int(np.floor(r_eff / (np.sqrt(ndim) * s)))) for s in sp)
+        if any(h > 1 for h in inscr_h) and int(np.count_nonzero(cand_mask)) > 10_000:
+            m_inscr = ndi.maximum_filter(score, size=tuple(2 * h + 1 for h in inscr_h), mode="nearest")
+            cand_mask &= score == m_inscr
+
+    cands = np.argwhere(cand_mask)
+    if len(cands) == 0:
+        return cands
+
+    if any(h >= 1 for h in half_w):
+        grids = np.meshgrid(
+            *[np.arange(-h, h + 1, dtype=np.float64) * s for h, s in zip(half_w, sp)],
+            indexing="ij",
+        )
+        ball = sum(g * g for g in grids) < (r_eff * r_eff)
+        if int(ball.sum()) > 1:
+            kept = []
+            shape = score.shape
+            for p in cands:
+                starts = [max(0, int(c) - h) for c, h in zip(p, half_w)]
+                stops = [min(n, int(c) + h + 1) for c, h, n in zip(p, half_w, shape)]
+                wsl = tuple(slice(a, b) for a, b in zip(starts, stops))
+                bsl = tuple(
+                    slice(h - (int(c) - a), h + (b - int(c)))
+                    for c, h, a, b in zip(p, half_w, starts, stops)
+                )
+                if score[tuple(p)] >= score[wsl][ball[bsl]].max():
+                    kept.append(p)
+            pts = np.asarray(kept, dtype=np.intp) if kept else np.empty((0, ndim), dtype=np.intp)
+        else:
+            pts = cands
+    else:
+        pts = cands
+
+    if len(pts) <= 1:
+        return pts
+
+    vals = score[tuple(pts.T)]
+    pts = pts[np.argsort(-vals, kind="stable")]
+    phys = pts * np.asarray(sp, dtype=np.float64)
+    nbrs = KDTree(phys).query_ball_point(phys, r=r_eff, p=2)
+    keep = np.ones(len(pts), dtype=bool)
+    for i, nbr_list in enumerate(nbrs):
+        if not keep[i]:
+            continue
+        for j in nbr_list:
+            if j > i:
+                keep[j] = False
+    return pts[keep]
+
+
+def _block_or_downsample(mask: np.ndarray, factors: tuple[int, ...]) -> np.ndarray:
+    """Downsample boolean mask by block-OR aligned with strided slices `0::f`."""
+    pad = tuple((0, (-n) % f) for n, f in zip(mask.shape, factors))
+    work = np.pad(mask, pad, mode="constant", constant_values=False) if any(p[1] > 0 for p in pad) else mask
+    reshape_dims = []
+    for n, f in zip(work.shape, factors):
+        reshape_dims.extend([n // f, f])
+    return work.reshape(reshape_dims).any(axis=tuple(range(1, 2 * mask.ndim, 2)))
+
+
+def _detect_seeds(
+    work: np.ndarray,
+    raw_copy: Optional[np.ndarray],
+    mask: np.ndarray,
+    cc: np.ndarray,
+    objs: list,
+    sp: tuple[float, ...],
+    spot_sig_px: tuple[float, ...],
+    out_sig_px: tuple[float, ...],
+    min_dist_um: float,
+    seed_method: str,
+    nb=None,
+) -> np.ndarray:
+    """Detect seed coordinates (N, ndim) inside foreground mask."""
+    ndim = work.ndim
+    if seed_method == "edt":
+        all_pts = []
+        edt_smooth_sig = tuple(0.5 * ss for ss in spot_sig_px)
+        for c_id, sl in enumerate(objs, start=1):
+            if sl is None:
+                continue
+            sub_mask = (cc[sl] == c_id)
+            sub_edt = _cc_edt(sub_mask, sl, work.shape, sp).astype(work.dtype, copy=False)
+            if any(s > 0 for s in edt_smooth_sig):
+                sub_edt = ndi.gaussian_filter(sub_edt, sigma=edt_smooth_sig, mode="nearest")
+            pts = _local_max_2stage_and_nms(sub_edt, sub_mask, sp, min_dist_um, positive_only=False, nb=None)
+            if len(pts) > 0:
+                for ax, s in enumerate(sl):
+                    pts[:, ax] += s.start
+                all_pts.append(pts)
+        return np.vstack(all_pts) if all_pts else np.empty((0, ndim), dtype=np.intp)
+
+    can_chain = all(ss >= os for ss, os in zip(spot_sig_px, out_sig_px))
+    if can_chain and work.size >= 500_000:
+        ds = tuple(2 if (ss >= 3.5 and os >= 1.5 and n >= 16) else 1 for ss, os, n in zip(spot_sig_px, out_sig_px, work.shape))
+    else:
+        ds = (1,) * ndim
+
+    use_ds = any(d > 1 for d in ds)
+    if use_ds:
+        sl_ds = tuple(slice(None, None, d) for d in ds)
+        work_w = np.ascontiguousarray(work[sl_ds])
+        mask_w = np.ascontiguousarray(_block_or_downsample(mask, ds))
+        sp_w = tuple(s * d for s, d in zip(sp, ds))
+        out_sig_w = tuple(os / d for os, d in zip(out_sig_px, ds))
+        spot_sig_w = tuple(ss / d for ss, d in zip(spot_sig_px, ds))
+    else:
+        work_w = work
+        mask_w = mask
+        sp_w = sp
+        out_sig_w = out_sig_px
+        spot_sig_w = spot_sig_px
+
+    if can_chain:
+        rem1 = tuple(np.sqrt(max(0.0, ss * ss - os * os)) for ss, os in zip(spot_sig_w, out_sig_w))
+        if any(r > 0 for r in rem1):
+            g1 = _gaussian_blur(work_w, rem1, nb=nb)
+            g1_owned = True
+        else:
+            g1 = work_w
+            g1_owned = False
+    else:
+        g1 = _gaussian_blur(raw_copy, spot_sig_w, nb=nb)
+        g1_owned = g1 is not raw_copy
+
+    has_spot_blur = any(ss > 0 for ss in spot_sig_w)
+    if seed_method == "dog" and has_spot_blur:
+        rem2 = tuple(np.sqrt(1.6 * 1.6 - 1.0) * ss for ss in spot_sig_w)
+        g2 = _gaussian_blur(g1, rem2, nb=nb)
+        if g1_owned:
+            g1 -= g2
+            score = g1
+        else:
+            score = g1 - g2
+        del g2
+        positive_only = True
+    else:
+        score = g1
+        positive_only = False
+
+    pts_w = _local_max_2stage_and_nms(score, mask_w, sp_w, min_dist_um, positive_only=positive_only, nb=nb)
+    if not use_ds or len(pts_w) == 0:
+        return pts_w
+
+    # Snap downsampled seed coordinates to brightest foreground voxel in their full-res block
+    snapped = np.empty_like(pts_w)
+    shape = work.shape
+    for i, p in enumerate(pts_w):
+        bsl = tuple(slice(int(c) * d, min(n, (int(c) + 1) * d)) for c, d, n in zip(p, ds, shape))
+        m_blk = mask[bsl]
+        if m_blk.any():
+            w_blk = np.where(m_blk, work[bsl], -np.inf)
+            local_off = np.unravel_index(int(np.argmax(w_blk)), m_blk.shape)
+            snapped[i] = [s.start + off for s, off in zip(bsl, local_off)]
+        else:
+            snapped[i] = [int(c) * d for c, d in zip(p, ds)]
+    return snapped
+
+
+def _split_connected_components(
+    cc: np.ndarray,
+    n_cc: int,
+    objs: list,
+    work: np.ndarray,
+    pts: np.ndarray,
+    sp: tuple[float, ...],
+    split_method: str,
+    keep_unseeded: bool,
+) -> np.ndarray:
+    """Assign contiguous int32 labels `1..N`, splitting only multi-seed components."""
+    if len(pts) > 0:
+        seed_cc = cc[tuple(pts.T)]
+        valid = seed_cc > 0
+        pts = pts[valid]
+        seed_cc = seed_cc[valid]
+    else:
+        seed_cc = np.empty(0, dtype=np.int32)
+
+    counts = np.bincount(seed_cc, minlength=n_cc + 1)
+    if len(seed_cc) > 0:
+        order = np.argsort(seed_cc, kind="stable")
+        seed_cc_s = seed_cc[order]
+        pts_s = pts[order]
+        starts = np.searchsorted(seed_cc_s, np.arange(n_cc + 2))
+    else:
+        pts_s = pts
+        starts = np.zeros(n_cc + 2, dtype=np.intp)
+
+    # First pass for 1-seed (and optional 0-seed) components via single LUT remap
+    lut = np.zeros(n_cc + 1, dtype=np.int32)
+    next_id = 1
+    multi_ccs = []
+    for c_id in range(1, n_cc + 1):
+        cnt = int(counts[c_id])
+        if cnt == 1 or (cnt == 0 and keep_unseeded):
+            lut[c_id] = next_id
+            next_id += 1
+        elif cnt >= 2:
+            multi_ccs.append(c_id)
+
+    out = lut[cc]
+    full_shape = cc.shape
+
+    for c_id in multi_ccs:
+        sl = objs[c_id - 1]
+        if sl is None:
+            continue
+        sub_mask = (cc[sl] == c_id)
+        local_pts = pts_s[starts[c_id]:starts[c_id + 1]].copy()
+        for ax, s in enumerate(sl):
+            local_pts[:, ax] -= s.start
+
+        # Deduplicate seeds if downsampled block-snapping mapped two to one voxel
+        if len(local_pts) > 1:
+            _, uniq_idx = np.unique(local_pts, axis=0, return_index=True)
+            if len(uniq_idx) < len(local_pts):
+                local_pts = local_pts[np.sort(uniq_idx)]
+
+        n_s = len(local_pts)
+        if n_s == 1:
+            out[sl][sub_mask] = next_id
+            next_id += 1
+            continue
+
+        local_ids = np.arange(next_id, next_id + n_s, dtype=np.int32)
+        next_id += n_s
+
+        if split_method == "voronoi":
+            seed_inv = np.ones(sub_mask.shape, dtype=bool)
+            seed_inv[tuple(local_pts.T)] = False
+            _, idx = ndi.distance_transform_edt(seed_inv, sampling=sp, return_indices=True)
+            seed_grid = np.zeros(sub_mask.shape, dtype=np.int32)
+            seed_grid[tuple(local_pts.T)] = local_ids
+            out[sl][sub_mask] = seed_grid[tuple(idx)][sub_mask]
+        elif split_method == "edt":
+            sub_edt = _cc_edt(sub_mask, sl, full_shape, sp).astype(np.float32, copy=False)
+            markers = np.zeros(sub_mask.shape, dtype=np.int32)
+            markers[tuple(local_pts.T)] = local_ids
+            sub_lab = segmentation.watershed(-sub_edt, markers, mask=sub_mask, compactness=0)
+            out[sl][sub_mask] = sub_lab[sub_mask]
+        elif split_method == "intensity":
+            markers = np.zeros(sub_mask.shape, dtype=np.int32)
+            markers[tuple(local_pts.T)] = local_ids
+            sub_lab = segmentation.watershed(-work[sl], markers, mask=sub_mask, compactness=0)
+            out[sl][sub_mask] = sub_lab[sub_mask]
+        else:  # "hybrid"
+            sub_edt = _cc_edt(sub_mask, sl, full_shape, sp).astype(np.float32, copy=False)
+            e_max = float(sub_edt.max())
+            if e_max > 0:
+                sub_edt /= e_max
+            sub_int = work[sl]
+            fg_vals = sub_int[sub_mask]
+            lo_i, hi_i = float(fg_vals.min()), float(fg_vals.max())
+            if hi_i > lo_i:
+                sub_int_n = (sub_int - lo_i) / (hi_i - lo_i)
+            else:
+                sub_int_n = np.zeros_like(sub_int, dtype=np.float32)
+            comb = 0.5 * sub_edt + 0.5 * sub_int_n
+            markers = np.zeros(sub_mask.shape, dtype=np.int32)
+            markers[tuple(local_pts.T)] = local_ids
+            sub_lab = segmentation.watershed(-comb, markers, mask=sub_mask, compactness=0)
+            out[sl][sub_mask] = sub_lab[sub_mask]
+
+    return out
+
+
+def voronoi_otsu_labeling(
+    image,
+    spot_sigma=2,
+    outline_sigma=2,
+    spacing=None,
+    pixel_sizes=None,
+    *,
+    min_distance=None,
+    threshold="otsu",
+    seed_method="dog",
+    split_method="hybrid",
+    keep_unseeded=True,
+    backend="auto",
+):
+    """
+    Segment rounded objects/nuclei in 2D or 3D using smoothed thresholding and
+    seed-based splitting (Voronoi-Otsu-Labeling).
 
     Parameters:
     - image: Input image array (2D or 3D, (Z)YX order).
-    - spot_sigma: Sigma for the Gaussian blur used to detect local maxima (spots). Can be scalar or tuple.
-            If `pixel_sizes` is provided, this is assumed to be in physical units.
-    - outline_sigma: Sigma for the Gaussian blur used to create the watershed outline. Can be scalar or tuple.
-            If `pixel_sizes` is provided, this is assumed to be in physical units.
+    - spot_sigma: Sigma for the Gaussian smoothing used in seed detection. Scalar or
+            per-axis sequence. Interpreted in µm if `pixel_sizes` is provided,
+            otherwise in pixels.
+    - outline_sigma: Sigma for the Gaussian smoothing used to build the foreground
+            mask and intensity relief. Scalar or per-axis sequence (in µm when
+            `pixel_sizes` is provided).
     - spacing: Deprecated alias of `pixel_sizes` (FutureWarning; removed in 0.1.0).
-    - pixel_sizes: Optional dict mapping dimension to pixel size, e.g., {'Z': 1.0, 'Y': 0.5, 'X': 0.5},
-            or a per-axis sequence in (Z)YX order.
-
-    Seeds are local maxima of the spot-blurred image at least 3 pixels of the finest
-    axis apart (Chebyshev distance in physical units), so coarser axes such as Z use
-    proportionally fewer pixels. Seeds on the image border are kept.
+    - pixel_sizes: Optional dict mapping dimension to pixel size, e.g.,
+            {'Z': 1.0, 'Y': 0.5, 'X': 0.5}, or a per-axis sequence in (Z)YX order.
+    - min_distance: Minimum Euclidean separation between seeds (in µm when
+            `pixel_sizes` is provided, else pixels). Defaults to `spot_sigma`
+            (or `min(spot_sigma)` for tuples), falling back to `min(pixel_sizes)`
+            if `spot_sigma` is 0.
+    - threshold: Foreground threshold method or value: ``'otsu'`` (default),
+            ``'multiotsu'`` (lower threshold of 3-class Otsu, resilient to bright
+            outliers), ``'li'``, ``'triangle'``, a numeric threshold, or a callable
+            mapping the outline-blurred array to a scalar threshold.
+    - seed_method: Seed detection filter: ``'dog'`` (Difference of Gaussians,
+            default — resists bleed from brighter touching neighbors),
+            ``'gaussian'`` (classic smoothed intensity peaks), or ``'edt'``
+            (smoothed anisotropic Euclidean distance transform maxima).
+    - split_method: How multi-seed connected components are split:
+            ``'hybrid'`` (default — watershed on 0.5 * normalized anisotropic EDT +
+            0.5 * normalized intensity inside each touching component),
+            ``'voronoi'`` (exact anisotropic Euclidean nearest-seed bisector),
+            ``'edt'`` (pure shape EDT watershed), or ``'intensity'`` (normalized
+            intensity watershed).
+    - keep_unseeded: If True (default), foreground connected components with no
+            detected peak are kept as single objects instead of being dropped.
+    - backend: Execution backend for separable Gaussian blurs, histograms, and
+            3x3 masked local maxima: ``'auto'`` (use optional Numba kernels when
+            installed, else SciPy/NumPy), ``'scipy'``, or ``'numba'``.
 
     Returns:
-    - labels: Segmented labeled mask.
+    - labels: Contiguously labeled ``int32`` mask (``0`` is background, objects are
+            numbered ``1..N``).
 
     Changed (D01, 2026-11): `pixel_sizes` go through the package's shared parser
     (`_conventions.resolve_pixel_sizes`): a dict's 'unit' (nm, mm, cm, ...) is
@@ -115,6 +606,17 @@ def voronoi_otsu_labeling(image, spot_sigma=2, outline_sigma=2, spacing=None, pi
     Changed (D31, 2026-11): an xarray.DataArray with more than 3 dims (e.g. the
     STCZYX output of load_image) raises TypeError; select one image with
     ``eigenp_utils.image_io.to_zyx`` first. 2-D / 3-D DataArrays work as before.
+
+    Changed (2026-12): Upgraded pipeline for dtype/scale invariance, physical
+    anisotropy, speed, and memory: processes in float32 without [0, 1] rescaling
+    of integers, drops the scale- and anisotropy-dependent ``compactness=0.5``
+    watershed penalty, detects seeds only inside the foreground mask using DoG
+    by default with physical Euclidean ``min_distance=spot_sigma``, splits only
+    multi-seed connected components in tight bounding boxes via ``'hybrid'``
+    EDT+intensity watershed (with ``'voronoi'``, ``'edt'``, ``'intensity'``
+    opt-in), keeps unseeded foreground components by default, returns contiguous
+    ``int32`` labels ``1..N``, and adds ``threshold``, ``seed_method``,
+    ``split_method``, ``keep_unseeded``, and ``backend`` keyword options.
     """
     check_zyx_input(image, "voronoi_otsu_labeling")
     if spacing is not None:
@@ -122,67 +624,118 @@ def voronoi_otsu_labeling(image, spot_sigma=2, outline_sigma=2, spacing=None, pi
         if pixel_sizes is None:
             pixel_sizes = spacing
 
+    arr = np.asarray(image)
+    if arr.ndim not in (2, 3):
+        raise ValueError(f"voronoi_otsu_labeling takes a 2D or 3D (Z)YX image, got {arr.ndim}-D.")
+
     if pixel_sizes is not None:
-        sp = _pixel_sizes_to_spacing(pixel_sizes, image.ndim)
+        sp = _pixel_sizes_to_spacing(pixel_sizes, arr.ndim)
     else:
-        sp = (1.0,) * image.ndim
+        sp = (1.0,) * arr.ndim
 
-    # Convert sigmas into tuples per axis, scaling by pixel size if provided
-    def _process_sigma(sigma_val):
-        if not isinstance(sigma_val, (list, tuple)):
-            sigma_val = [sigma_val] * image.ndim
+    spot_sigma_phys = _parse_sigma_arg(spot_sigma, "spot_sigma", arr.ndim)
+    outline_sigma_phys = _parse_sigma_arg(outline_sigma, "outline_sigma", arr.ndim)
+    spot_sig_px = tuple(s / ax for s, ax in zip(spot_sigma_phys, sp))
+    out_sig_px = tuple(s / ax for s, ax in zip(outline_sigma_phys, sp))
 
-        if pixel_sizes is not None:
-            sigma_val = [s / s_ax for s, s_ax in zip(sigma_val, sp)]
+    if min_distance is None:
+        min_dist_um = float(min(spot_sigma_phys))
+        if min_dist_um <= 0:
+            min_dist_um = float(min(sp))
+    else:
+        if isinstance(min_distance, bool) or not isinstance(min_distance, (int, float, np.number)):
+            raise ValueError(f"min_distance must be a positive finite number, got {min_distance!r}.")
+        min_dist_um = float(min_distance)
+        if not np.isfinite(min_dist_um) or min_dist_um <= 0:
+            raise ValueError(f"min_distance must be a positive finite number, got {min_distance!r}.")
 
-        return tuple(sigma_val)
+    if seed_method not in ("dog", "gaussian", "edt"):
+        raise ValueError(f"seed_method must be 'dog', 'gaussian', or 'edt', got {seed_method!r}.")
+    if split_method not in ("hybrid", "voronoi", "edt", "intensity"):
+        raise ValueError(
+            f"split_method must be 'hybrid', 'voronoi', 'edt', or 'intensity', got {split_method!r}."
+        )
+    if isinstance(threshold, str):
+        if threshold not in ("otsu", "multiotsu", "li", "triangle"):
+            raise ValueError(
+                f"threshold must be 'otsu', 'multiotsu', 'li', 'triangle', a number, or callable; got {threshold!r}."
+            )
+    elif not callable(threshold):
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float, np.number)) or not np.isfinite(threshold):
+            raise ValueError(
+                f"threshold must be 'otsu', 'multiotsu', 'li', 'triangle', a number, or callable; got {threshold!r}."
+            )
 
-    spot_sigma_tuple = _process_sigma(spot_sigma)
-    outline_sigma_tuple = _process_sigma(outline_sigma)
+    nb = _get_voronoi_numba_backend(backend)
 
-    # Step 1: Apply Gaussian blur for spot detection directly into a new variable
-    blurred_spot = filters.gaussian(image, sigma=spot_sigma_tuple)
+    if arr.size == 0:
+        return np.zeros(arr.shape, dtype=np.int32)
 
-    # Step 2: Detect local maxima (spots)
-    # min_distance is 3 px of the finest axis, in physical units. With isotropic pixels
-    # this is exactly peak_local_max(min_distance=3) (7^n box, Chebyshev spacing >= 3).
-    # exclude_border=False: the default (= min_distance) drops every seed within 3 px of
-    # a face, so nuclei touching the border, and all nuclei of a thin stack, got no label.
-    min_dist_um = 3 * min(sp)
-    footprint = np.ones(tuple(2 * max(1, int(round(min_dist_um / s))) + 1 for s in sp), dtype=bool)
-    local_maxi = feature.peak_local_max(blurred_spot, footprint=footprint, exclude_border=False)
-    if len(local_maxi) > 1:
-        # Greedy suppression in descending intensity (peak_local_max returns that order)
-        tree = KDTree(local_maxi * np.asarray(sp))
-        neighbours = tree.query_ball_point(local_maxi * np.asarray(sp), r=min_dist_um, p=np.inf)
-        keep = np.ones(len(local_maxi), dtype=bool)
-        for i, nbrs in enumerate(neighbours):
-            if not keep[i]:
-                continue
-            for j in nbrs:
-                if j != i and np.max(np.abs((local_maxi[j] - local_maxi[i]) * sp)) < min_dist_um:
-                    keep[j] = False
-        local_maxi = local_maxi[keep]
+    # Prepare contiguous float32/float64 working copy without integer [0, 1] rescaling
+    has_nonfinite = False
+    nonfinite_mask = None
+    if np.issubdtype(arr.dtype, np.floating):
+        finite_mask = np.isfinite(arr)
+        has_nonfinite = not bool(np.all(finite_mask))
+        if has_nonfinite:
+            warnings.warn(
+                "voronoi_otsu_labeling encountered non-finite (NaN/inf) values; treating them as background.",
+                UserWarning,
+                stacklevel=2,
+            )
+            if not np.any(finite_mask):
+                return np.zeros(arr.shape, dtype=np.int32)
+            finite_vals = arr[finite_mask]
+            arr_lo, arr_hi = float(finite_vals.min()), float(finite_vals.max())
+            nonfinite_mask = ~finite_mask
+        else:
+            arr_lo, arr_hi = float(arr.min()), float(arr.max())
+        if arr.dtype == np.float64 and (
+            abs(arr_lo) > 1e30 or abs(arr_hi) > 1e30 or (0.0 < arr_hi - arr_lo < 1e-30)
+        ):
+            work_dtype = np.float64
+        else:
+            work_dtype = np.float32
+        work = (
+            np.ascontiguousarray(np.where(finite_mask, arr, arr_lo), dtype=work_dtype)
+            if has_nonfinite
+            else np.array(arr, dtype=work_dtype, order="C", copy=True)
+        )
+    else:
+        work_dtype = np.float32
+        work = np.array(arr, dtype=work_dtype, order="C", copy=True)
 
-    # local_maxi contains the coordinates of the peaks
-    peaks = np.zeros_like(blurred_spot, dtype=bool)
-    if len(local_maxi) > 0:
-        peaks[tuple(local_maxi.T)] = True  # Transpose and index to set True at peak locations
+    can_chain = all(ss >= os for ss, os in zip(spot_sig_px, out_sig_px))
+    raw_copy = work.copy() if (seed_method in ("dog", "gaussian") and not can_chain) else None
 
-    # Step 3: Reuse blurred_spot for outline blurring to save memory
-    blurred_outline = filters.gaussian(image, sigma=outline_sigma_tuple, out=blurred_spot)
+    # Step 1: In-place Gaussian blur for foreground mask and watershed outline
+    _gaussian_blur(work, out_sig_px, nb=nb, output=work)
 
-    # Step 4: Perform Otsu thresholding directly
-    thresh = filters.threshold_otsu(blurred_outline)
-    binary_mask = blurred_outline > thresh  # In-place comparison, no need for extra space
+    # Step 2: Fast histogram thresholding
+    lo, hi = float(work.min()), float(work.max())
+    if hi <= lo:
+        return np.zeros(arr.shape, dtype=np.int32)
+    thresh_val = _compute_threshold(work, threshold, nb=nb)
+    mask = work > thresh_val
+    if has_nonfinite:
+        mask[nonfinite_mask] = False
+    if not mask.any():
+        return np.zeros(arr.shape, dtype=np.int32)
 
-    # Step 5: Label the markers (local maxima)
-    markers, _ = ndi.label(peaks, output=np.int32)  # Use int32 if default int64 is not necessary
+    # Step 3: Label foreground connected components first
+    cc, n_cc = ndi.label(mask, output=np.int32)
+    objs = ndi.find_objects(cc)
 
-    # Step 6: Perform marker-based watershed segmentation
-    labels = segmentation.watershed(-blurred_outline, markers, mask=binary_mask, compactness=0.5)
+    # Step 4: Detect seeds only inside foreground mask
+    pts = _detect_seeds(
+        work, raw_copy, mask, cc, objs, sp, spot_sig_px, out_sig_px, min_dist_um, seed_method, nb=nb
+    )
+    del mask, raw_copy
 
-    return labels
+    # Step 5: Contiguous relabeling + tight-bbox splitting of multi-seed components
+    return _split_connected_components(
+        cc, n_cc, objs, work, pts, sp, split_method=split_method, keep_unseeded=bool(keep_unseeded)
+    )
 
 
 def label_outlines(labels, *, in_plane=True, width=1):
