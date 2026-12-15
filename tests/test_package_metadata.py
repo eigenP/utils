@@ -29,7 +29,7 @@ NEW_PUBLIC = (
     "labels_cmap_black", "make_labels_cmap", "PlottingStyle",
     "spline_length", "compute_drift_trajectory", "check_z_axis_orientation",
     "median_filter_fast", "clahe_u8", "correct_z_intensity_decay",
-    "extract_surface", "extract_surface_tiled", "voronoi_otsu_labeling",
+    "extract_surface", "extract_surface_tiled", "voronoi_otsu_labeling", "label_outlines",
     "LabelAnnotator", "show_zyx_max_slice_interactive", "show_iso_scatter",
 )
 

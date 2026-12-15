@@ -185,6 +185,72 @@ def voronoi_otsu_labeling(image, spot_sigma=2, outline_sigma=2, spacing=None, pi
     return labels
 
 
+def label_outlines(labels, *, in_plane=True, width=1):
+    """
+    Outlines of a label image that keep each label's id (0 elsewhere).
+
+    A pixel of label ``l`` (non-zero) is on the outline when a pixel with a
+    different value (another label or background 0) lies within ``width``
+    pixels of it (Euclidean distance between pixel centres). Outlines therefore
+    lie inside their own label, so ``out[out > 0] == labels[out > 0]``, and two
+    touching labels each get their own outline. Pixels beyond the image edge
+    count as the edge label, so a label cut by the image border is open there.
+
+    With ``width=1`` this equals
+    ``np.where(skimage.segmentation.find_boundaries(labels, mode='inner'), labels, 0)``
+    (face-connected neighbours), computed on each Z slice when ``in_plane`` is True.
+
+    Parameters:
+    - labels: Integer (or boolean) label image, 2D or 3D in (Z)YX order; 0 is background.
+    - in_plane: 3D only. True (default) computes the outlines of each
+            Z slice on its own (neighbours along Y and X only); False computes them
+            in 3D (neighbours along Z as well). Ignored for 2D input.
+            In 3D, the first and last slice of every object are (almost) entirely
+            outline, so XY slices and projections show filled caps instead of rings.
+            In-plane outlines are rings in XY, but in XZ / YZ views an object's flat
+            top and bottom are left open. In either mode, a max projection over a
+            thick slab stacks the outlines of many slices and fills objects in.
+    - width: Outline thickness in pixels (an integer >= 1), measured inwards.
+
+    Returns:
+    - outlines: Array of the same shape and dtype as `labels`, holding each
+            outline pixel's label id and 0 elsewhere.
+
+    Added (2026-12).
+    """
+    check_zyx_input(labels, "label_outlines")
+    labels = np.asarray(labels)
+    if labels.ndim not in (2, 3):
+        raise ValueError(f"label_outlines takes a 2D or 3D (Z)YX label image, got {labels.ndim}-D.")
+    if not (np.issubdtype(labels.dtype, np.integer) or labels.dtype == bool):
+        raise TypeError(
+            f"label_outlines takes an integer label image, got dtype {labels.dtype}; "
+            "convert it with labels.astype(np.int32) if its values are label ids."
+        )
+    if isinstance(width, bool) or not isinstance(width, (int, np.integer)) or width < 1:
+        raise ValueError(f"width must be an integer >= 1, got {width!r}.")
+
+    # Euclidean ball of radius `width` (the face-connected cross for width=1)
+    fp_ndim = 2 if (labels.ndim == 2 or in_plane) else 3
+    r = np.arange(-width, width + 1)
+    grids = np.meshgrid(*([r] * fp_ndim), indexing='ij')
+    footprint = sum(g * g for g in grids) <= width * width
+    if footprint.ndim < labels.ndim:
+        footprint = footprint[None]  # no extent along Z: each slice on its own
+
+    work = labels.view(np.uint8) if labels.dtype == bool else labels
+    # Interior: every pixel within the footprint has the same value (min == max == own).
+    # Erosion and dilation run one after the other to hold one temporary at a time.
+    interior = ndi.grey_erosion(work, footprint=footprint) == work
+    interior &= ndi.grey_dilation(work, footprint=footprint) == work
+
+    edge = ~interior
+    edge &= labels != 0
+    outlines = np.zeros_like(labels)
+    outlines[edge] = labels[edge]
+    return outlines
+
+
 def windowed_slice_projection(nuclei_image, window_size=11, axis=0, operation='max', pixel_sizes=None):
     """
     Apply a thick z-slice operation on a given image array, with the option to either average or take the maximum across the window.

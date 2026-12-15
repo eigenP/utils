@@ -75,7 +75,7 @@ _PUBLIC = {
     ),
     "stitching": ("stitch_tiles",),
     "image_and_labels_utils": (
-        "voronoi_otsu_labeling", "windowed_slice_projection",
+        "voronoi_otsu_labeling", "label_outlines", "windowed_slice_projection",
         "optimized_entire_labels_touching_mask", "sample_intensity_around_points",
         "sample_intensity_along_surface_normals", "create_ellipsoid_struct",
         "generate_morphological_surface_mask", "estimate_inter_label_distance",
