@@ -621,6 +621,8 @@ export default {
 
       if (!channelNames || channelNames.length === 0) return;
 
+      const indexWidth = `${Math.max(2, String(channelNames.length - 1).length + 1)}ch`;
+
       channelNames.forEach((name, index) => {
         const dtype = (channelDtypes && channelDtypes[index]) || "unknown";
         const color = (channelColors && channelColors[index]) || "#bbbbbb";
@@ -641,13 +643,21 @@ export default {
         chDiv.style.alignItems = "center";
         chDiv.style.gap = "8px";
 
-        // Index and channel name (full name in the tooltip; R3-10)
+        // Compact coloured index (fixed width across rows so controls and
+        // histograms align; full channel name stays in the tooltip).
         const chHeader = document.createElement("strong");
         chHeader.className = "tnia-cname";
-        chHeader.textContent = `${index}: ${name}`;
+        chHeader.textContent = String(index);
         chHeader.title = name;
+        chHeader.setAttribute("aria-label", `Channel ${index}: ${name}`);
         chHeader.style.color = color;
-        chHeader.style.maxWidth = "110px";
+        chHeader.style.flex = "none";
+        chHeader.style.width = indexWidth;
+        chHeader.style.boxSizing = "border-box";
+        chHeader.style.textAlign = "center";
+        chHeader.style.fontVariantNumeric = "tabular-nums";
+        chHeader.style.whiteSpace = "nowrap";
+        chHeader.style.cursor = "default";
         chDiv.appendChild(chHeader);
 
         // `bound` = { trait, side }: keep this value at most ("max") or at least
