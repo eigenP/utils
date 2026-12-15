@@ -164,7 +164,8 @@ async def _(Path, np, tempfile):
             _centers = [
                 (14, 42, 40, 2.6, 1.0),
                 (16, 44, 58, 1.8, 0.7),
-                (22, 78, 56, 2.8, 0.95),
+                (22, 64, 56, 2.8, 0.95),
+                (22, 64, 70, 2.2, 0.85),
                 (24, 92, 68, 2.0, 0.85),
                 (28, 52, 92, 2.5, 1.0),
                 (18, 86, 98, 2.2, 0.8),
@@ -201,17 +202,15 @@ def _(mo, nuclei_vol, source_note):
         ["otsu", "multiotsu", "li", "triangle"], value="otsu", label="threshold"
     )
     keep_cb = mo.ui.checkbox(value=True, label="keep_unseeded")
-    outlines_cb = mo.ui.checkbox(value=True, label="Overlay outlines instead of filled labels")
 
     mo.vstack([
         mo.md(f"## 1. Interactive 3D Explorer\n\nDataset: `{source_note}` — shape `{nuclei_vol.shape}` (`uint16`)."),
         mo.hstack([spot_slider, outline_slider], gap=2),
-        mo.hstack([seed_dd, split_dd, thresh_dd, keep_cb, outlines_cb], gap=1.5),
+        mo.hstack([seed_dd, split_dd, thresh_dd, keep_cb], gap=1.5),
     ])
     return (
         keep_cb,
         outline_slider,
-        outlines_cb,
         seed_dd,
         split_dd,
         spot_slider,
@@ -228,7 +227,6 @@ def _(
     np,
     nuclei_vol,
     outline_slider,
-    outlines_cb,
     seed_dd,
     show_zyx_max_slice_interactive,
     split_dd,
@@ -252,19 +250,16 @@ def _(
     _elapsed_ms = (time.perf_counter() - _t0) * 1e3
     _n_labels = int(labels_live.max())
     _fg_frac = 100.0 * float(np.count_nonzero(labels_live)) / float(labels_live.size)
-    _overlay = label_outlines(labels_live) if outlines_cb.value else labels_live
+    outlines = label_outlines(labels_live, in_plane=True, width=1)
 
     _viewer = show_zyx_max_slice_interactive(
-        [nuclei_vol, _overlay],
+        [nuclei_vol, outlines],
         colormap=["lime", "labels_cmap"],
-        slabs_thickness=voxels_to_um(
-            (max(1, nuclei_vol.shape[0] // 8 - 1), max(1, nuclei_vol.shape[1] // 16 - 1), None),
-            PIXEL_SIZES,
-        ),
+        slabs_thickness=voxels_to_um((0, 0, 0), PIXEL_SIZES),
         show_crosshair=True,
         sync_on_hover=True,
         pixel_sizes=PIXEL_SIZES,
-        channel_labels=["Nuclei", "Outlines" if outlines_cb.value else "Labels"],
+        channel_labels=["Nuclei", "Outlines"],
         figsize_scale=0.75,
     )
     mo.vstack([
@@ -279,7 +274,7 @@ def _(
 
 
 @app.cell
-def _(label_rgba, mo, np, plt, voronoi_otsu_labeling):
+def _(label_outlines, label_rgba, mo, np, plt, voronoi_otsu_labeling):
     # Anisotropy test: Z step = 2.0 um vs XY = 0.325 um (6.15x anisotropy)
     _ps_aniso = {"Z": 2.0, "Y": 0.325, "X": 0.325, "unit": "µm"}
     _shape = (24, 96, 96)
@@ -305,22 +300,31 @@ def _(label_rgba, mo, np, plt, voronoi_otsu_labeling):
     _aspect_xz = _ps_aniso["Z"] / _ps_aniso["X"]
     _xc = 48
     _zc = 7
+    _out_px_xy = label_outlines(_lbl_px, in_plane=True, width=1)[_zc]
+    _out_um_xy = label_outlines(_lbl_um, in_plane=True, width=1)[_zc]
+    _out_px_xz = label_outlines(_lbl_px[:, :, _xc], in_plane=True, width=1)
+    _out_um_xz = label_outlines(_lbl_um[:, :, _xc], in_plane=True, width=1)
+
     fig_aniso, ax_aniso = plt.subplot_mosaic(
         [["raw_xz", "px_xz", "um_xz"], ["raw_xy", "px_xy", "um_xy"]],
         figsize=(11, 5.8),
     )
     ax_aniso["raw_xz"].imshow(_vol[:, :, _xc], cmap="gray", aspect=_aspect_xz)
     ax_aniso["raw_xz"].set_title("Input XZ (physical aspect)")
-    ax_aniso["px_xz"].imshow(label_rgba(_lbl_px[:, :, _xc], background="black"), aspect=_aspect_xz, interpolation="nearest")
+    ax_aniso["px_xz"].imshow(_vol[:, :, _xc], cmap="gray", aspect=_aspect_xz)
+    ax_aniso["px_xz"].imshow(label_rgba(_out_px_xz, background=(0, 0, 0, 0)), aspect=_aspect_xz, interpolation="nearest")
     ax_aniso["px_xz"].set_title(f"No pixel_sizes (count={int(_lbl_px.max())})")
-    ax_aniso["um_xz"].imshow(label_rgba(_lbl_um[:, :, _xc], background="black"), aspect=_aspect_xz, interpolation="nearest")
+    ax_aniso["um_xz"].imshow(_vol[:, :, _xc], cmap="gray", aspect=_aspect_xz)
+    ax_aniso["um_xz"].imshow(label_rgba(_out_um_xz, background=(0, 0, 0, 0)), aspect=_aspect_xz, interpolation="nearest")
     ax_aniso["um_xz"].set_title(f"With pixel_sizes (count={int(_lbl_um.max())})")
 
     ax_aniso["raw_xy"].imshow(_vol[_zc], cmap="gray")
     ax_aniso["raw_xy"].set_title("Input XY slice")
-    ax_aniso["px_xy"].imshow(label_rgba(_lbl_px[_zc], background="black"), interpolation="nearest")
+    ax_aniso["px_xy"].imshow(_vol[_zc], cmap="gray")
+    ax_aniso["px_xy"].imshow(label_rgba(_out_px_xy, background=(0, 0, 0, 0)), interpolation="nearest")
     ax_aniso["px_xy"].set_title("No pixel_sizes XY")
-    ax_aniso["um_xy"].imshow(label_rgba(_lbl_um[_zc], background="black"), interpolation="nearest")
+    ax_aniso["um_xy"].imshow(_vol[_zc], cmap="gray")
+    ax_aniso["um_xy"].imshow(label_rgba(_out_um_xy, background=(0, 0, 0, 0)), interpolation="nearest")
     ax_aniso["um_xy"].set_title("With pixel_sizes XY")
     for _ax in ax_aniso.values():
         _ax.axis("off")
@@ -339,7 +343,7 @@ def _(label_rgba, mo, np, plt, voronoi_otsu_labeling):
 
 
 @app.cell
-def _(label_rgba, mo, np, plt, voronoi_otsu_labeling):
+def _(label_outlines, label_rgba, mo, np, plt, voronoi_otsu_labeling):
     def _pair_miou(got, truth):
         _ious = []
         for _tid in range(1, int(truth.max()) + 1):
@@ -404,19 +408,22 @@ def _(label_rgba, mo, np, plt, voronoi_otsu_labeling):
         figsize=(13, 5.2),
     )
     _panels = [
-        ("u_truth", label_rgba(_truth_u, "black"), "Truth (R=8.5 vs 4)"),
-        ("u_hyb", label_rgba(_lbl_hyb, "black"), f"hybrid (mIoU={_pair_miou(_lbl_hyb, _truth_u):.2f})"),
-        ("u_vor", label_rgba(_lbl_vor, "black"), f"voronoi (mIoU={_pair_miou(_lbl_vor, _truth_u):.2f})"),
-        ("bd_dog", label_rgba(_lbl_dog, "black"), f"dog seeds (n={int(_lbl_dog.max())})"),
-        ("bd_gau", label_rgba(_lbl_gau, "black"), f"gaussian seeds (n={int(_lbl_gau.max())})"),
-        ("out_in", _img_out, "Outlier scene (6x vs 1x)"),
-        ("out_otsu", label_rgba(_lbl_otsu, "black"), f"otsu (n={int(_lbl_otsu.max())})"),
-        ("out_multi", label_rgba(_lbl_multi, "black"), f"multiotsu (n={int(_lbl_multi.max())})"),
-        ("un_keep", label_rgba(_lbl_keep, "black"), f"keep_unseeded=True (n={int(_lbl_keep.max())})"),
-        ("un_drop", label_rgba(_lbl_drop, "black"), f"keep_unseeded=False (n={int(_lbl_drop.max())})"),
+        ("u_truth", _img_unequal, "gray", None, _truth_u, "Truth (R=8.5 vs 4)"),
+        ("u_hyb", _img_unequal, "gray", None, _lbl_hyb, f"hybrid (mIoU={_pair_miou(_lbl_hyb, _truth_u):.2f})"),
+        ("u_vor", _img_unequal, "gray", None, _lbl_vor, f"voronoi (mIoU={_pair_miou(_lbl_vor, _truth_u):.2f})"),
+        ("bd_dog", _img_bd, "gray", None, _lbl_dog, f"dog seeds (n={int(_lbl_dog.max())})"),
+        ("bd_gau", _img_bd, "gray", None, _lbl_gau, f"gaussian seeds (n={int(_lbl_gau.max())})"),
+        ("out_in", _img_out, "magma", 2.5, None, "Outlier scene (6x vs 1x)"),
+        ("out_otsu", _img_out, "magma", 2.5, _lbl_otsu, f"otsu (n={int(_lbl_otsu.max())})"),
+        ("out_multi", _img_out, "magma", 2.5, _lbl_multi, f"multiotsu (n={int(_lbl_multi.max())})"),
+        ("un_keep", _img_un, "gray", None, _lbl_keep, f"keep_unseeded=True (n={int(_lbl_keep.max())})"),
+        ("un_drop", _img_un, "gray", None, _lbl_drop, f"keep_unseeded=False (n={int(_lbl_drop.max())})"),
     ]
-    for _k, _im, _t in _panels:
-        ax_gal[_k].imshow(_im, cmap="magma" if _im.ndim == 2 else None, interpolation="nearest")
+    for _k, _base, _cmap, _vmax, _lbl, _t in _panels:
+        ax_gal[_k].imshow(_base, cmap=_cmap, vmin=0, vmax=_vmax)
+        if _lbl is not None:
+            _out = label_outlines(_lbl, in_plane=True, width=1)
+            ax_gal[_k].imshow(label_rgba(_out, background=(0, 0, 0, 0)), interpolation="nearest")
         ax_gal[_k].set_title(_t, fontsize=9)
         ax_gal[_k].axis("off")
     fig_gal.tight_layout()
@@ -434,68 +441,6 @@ def _(label_rgba, mo, np, plt, voronoi_otsu_labeling):
             f"`False` **`{int(_lbl_drop.max())}`**."
         ),
         fig_gal,
-    ])
-    return
-
-
-@app.cell
-def _(PIXEL_SIZES, mo, np, nuclei_vol, plt, time, voronoi_otsu_labeling):
-    import importlib.util as _ilu
-
-    _has_numba = _ilu.find_spec("numba") is not None
-
-    def _median_ms(fn, repeats=3):
-        _ = fn()
-        _times = []
-        for _ in range(repeats):
-            _t0 = time.perf_counter()
-            _res = fn()
-            _times.append((time.perf_counter() - _t0) * 1e3)
-        return float(np.median(_times)), _res
-
-    _ms_scipy, _lbl_scipy = _median_ms(
-        lambda: voronoi_otsu_labeling(
-            nuclei_vol, spot_sigma=1.8, outline_sigma=0.5, pixel_sizes=PIXEL_SIZES, backend="scipy"
-        )
-    )
-    _rows = [("scipy (NumPy/SciPy)", _ms_scipy, int(_lbl_scipy.max()), 1.0)]
-    if _has_numba:
-        _ms_numba, _lbl_numba = _median_ms(
-            lambda: voronoi_otsu_labeling(
-                nuclei_vol, spot_sigma=1.8, outline_sigma=0.5, pixel_sizes=PIXEL_SIZES, backend="numba"
-            )
-        )
-        _agree = 100.0 * float(np.mean(_lbl_scipy == _lbl_numba))
-        _rows.append(("numba (fast)", _ms_numba, int(_lbl_numba.max()), _ms_scipy / _ms_numba))
-    else:
-        _agree = 100.0
-
-    fig_bm, ax_bm = plt.subplots(figsize=(5.5, 2.8))
-    _names = [r[0] for r in _rows]
-    _vals = [r[1] for r in _rows]
-    ax_bm.barh(_names, _vals, color=["#4c78a8", "#f58518"][: len(_rows)])
-    ax_bm.set_xlabel("Median runtime (ms)")
-    ax_bm.set_title(f"3D stack {nuclei_vol.shape} backend benchmark")
-    fig_bm.tight_layout()
-
-    _tbl_lines = "\n".join(
-        f"| {r[0]} | {r[1]:.1f} ms | {r[2]} | {r[3]:.2f}x |" for r in _rows
-    )
-    _extra = (
-        f"Voxel agreement between `scipy` and `numba`: **`{_agree:.3f}%`**."
-        if _has_numba
-        else "`numba` is not available in this environment (e.g. WASM/Pyodide); `backend='auto'` uses `scipy` cleanly."
-    )
-    mo.vstack([
-        mo.md(
-            "## 4. Runtime Benchmark (`backend='scipy'` vs `'numba'`)\n\n"
-            "| Backend | Median time | Labels | Speedup vs SciPy |\n"
-            "|---|---|---|---|\n"
-            + _tbl_lines
-            + "\n\n"
-            + _extra
-        ),
-        fig_bm,
     ])
     return
 
