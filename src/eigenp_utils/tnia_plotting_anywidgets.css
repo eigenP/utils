@@ -22,7 +22,7 @@
 .tnia-btn:hover { background: #ccc; }
 .tnia-btn:focus-visible, .tnia-thumb:focus-visible { outline: 2px solid var(--tnia-accent); outline-offset: 1px; }
 .tnia-chan { border: 1px solid var(--tnia-border); background: var(--tnia-panel); border-radius: 4px; }
-.tnia-cname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tnia-cname { white-space: nowrap; text-align: center; font-variant-numeric: tabular-nums; cursor: default; }
 .tnia-sub { color: var(--tnia-muted); }
 .tnia-track { background: var(--tnia-track); }
 .tnia-hist { background: #fff; }  /* no border: the drawing buffer is the laid-out width */

@@ -1018,18 +1018,22 @@ def test_frontend_sliders_work_from_the_keyboard_and_are_labelled(page, static_w
 
 
 def test_frontend_channel_rows_show_names_and_only_the_controls_that_act(page, static_widget_server):
-    """D14 / R3-10 / R3-09: row headers carry the channel name; 'opacity'-only channels hide the rest.
+    """D14 / R3-10 / R3-09: row headers show a compact channel index with the full name in tooltip/aria-label; 'opacity'-only channels hide the rest.
 
-    Strategy: read the row headers; then set ``channel_controls`` to
-    ['opacity', 'all'] and rebuild the rows.
-    Expected outcome: headers read '0: Cube' and '1: Circle' (full name in
-    the title); channel 0 then has an opacity box only (no vmin, vmax, gamma,
-    histogram or slider), channel 1 keeps all of them.
+    Strategy: read the row headers' text, title, and aria-label; then set
+    ``channel_controls`` to ['opacity', 'all'] and rebuild the rows.
+    Expected outcome: headers read '0' and '1' with full names in ``title``
+    ('Cube', 'Circle') and ``aria-label`` ('Channel 0: Cube', 'Channel 1: Circle');
+    channel 0 then has an opacity box only (no vmin, vmax, gamma, histogram or
+    slider), channel 1 keeps all of them.
     """
     page.goto(static_widget_server)
     page.get_by_text("X Range").wait_for(state="visible")
-    heads = page.evaluate("() => [...document.querySelectorAll('.tnia-cname')].map(h => [h.textContent, h.title])")
-    assert heads == [["0: Cube", "Cube"], ["1: Circle", "Circle"]]
+    heads = page.evaluate(
+        "() => [...document.querySelectorAll('.tnia-cname')]"
+        ".map(h => [h.textContent, h.title, h.getAttribute('aria-label')])"
+    )
+    assert heads == [["0", "Cube", "Channel 0: Cube"], ["1", "Circle", "Channel 1: Circle"]]
 
     page.evaluate("window.mockModel.state.channel_controls = ['opacity', 'all']")
     page.evaluate("window.mockModel.set('channel_names', ['Cube', 'Circle'])")
@@ -1040,6 +1044,81 @@ def test_frontend_channel_rows_show_names_and_only_the_controls_that_act(page, s
     assert labels[1][0] == ["vmin of channel Circle", "vmax of channel Circle",
                             "gamma of channel Circle", "opacity of channel Circle"]
     assert labels[1][1:] == [1, 3]
+
+
+def test_frontend_channel_rows_align_across_name_lengths_and_indices(page, static_widget_server):
+    """Channel row controls and histograms align vertically regardless of channel name length or index width.
+
+    Strategy: measure ``getBoundingClientRect()`` across ``.tnia-chan`` rows for
+    (1) 2 channels with starkly different name lengths ('BF' vs
+    'MSGN1_very_long_channel_label') and (2) 11 channels mixing 1-digit ('0')
+    and 2-digit ('10') indices alongside varying name lengths.
+    Expected outcome: ``.tnia-cname`` headers stay compact and equal in width,
+    every input column (``vmin``, ``vmax``, ``gamma``, ``opacity``) shares the
+    same ``left`` x-coordinate across all rows, and every histogram canvas
+    shares the same ``left`` x-coordinate within 0.5 px.
+    """
+    page.goto(static_widget_server)
+    page.get_by_text("X Range").wait_for(state="visible")
+
+    measure_js = """() => [...document.querySelectorAll('.tnia-chan')].map(row => {
+        const hdr = row.querySelector('.tnia-cname');
+        const inputs = [...row.querySelectorAll('input')].map(i => i.getBoundingClientRect().left);
+        const canvas = row.querySelector('canvas');
+        return {
+            text: hdr.textContent,
+            title: hdr.title,
+            hdrWidth: hdr.getBoundingClientRect().width,
+            inputs,
+            histLeft: canvas ? canvas.getBoundingClientRect().left : null,
+        };
+    })"""
+
+    def assert_aligned(rows):
+        hdr_widths = [r["hdrWidth"] for r in rows]
+        assert max(hdr_widths) - min(hdr_widths) <= 0.5
+        n_inputs = len(rows[0]["inputs"])
+        assert n_inputs == 4
+        for col in range(n_inputs):
+            lefts = [r["inputs"][col] for r in rows]
+            assert max(lefts) - min(lefts) <= 0.5
+        hist_lefts = [r["histLeft"] for r in rows]
+        assert all(x is not None for x in hist_lefts)
+        assert max(hist_lefts) - min(hist_lefts) <= 0.5
+
+    # Case 1: starkly different channel name lengths
+    page.evaluate("window.mockModel.set('channel_names', ['BF', 'MSGN1_very_long_channel_label'])")
+    rows2 = page.evaluate(measure_js)
+    assert [(r["text"], r["title"]) for r in rows2] == [
+        ("0", "BF"),
+        ("1", "MSGN1_very_long_channel_label"),
+    ]
+    assert_aligned(rows2)
+
+    # Case 2: 11 channels mixing 1-digit ('0') and 2-digit ('10') indices
+    names11 = [
+        "BF", "DAPI", "MSGN1_very_long_marker_name", "FITC", "SOX2",
+        "TBXT", "A", "CDX2_nuclear", "HOXB1", "PAX6", "LAST_long_channel_10",
+    ]
+    page.evaluate("""(names) => {
+        const st = window.mockModel.state;
+        const n = names.length;
+        const tile = (arr) => Array.from({ length: n }, (_, i) => arr[i % arr.length]);
+        st.channel_dtypes = tile(st.channel_dtypes);
+        st.channel_colors = tile(st.channel_colors);
+        st.channel_controls = Array(n).fill('all');
+        st.vmin_list = tile(st.vmin_list);
+        st.vmax_list = tile(st.vmax_list);
+        st.vmin_auto = tile(st.vmin_auto);
+        st.vmax_auto = tile(st.vmax_auto);
+        st.gamma_list = tile(st.gamma_list);
+        st.opacity_list = tile(st.opacity_list);
+        st.histograms_data = tile(st.histograms_data);
+        window.mockModel.set('channel_names', names);
+    }""", names11)
+    rows11 = page.evaluate(measure_js)
+    assert [(r["text"], r["title"]) for r in rows11] == [(str(i), nm) for i, nm in enumerate(names11)]
+    assert_aligned(rows11)
 
 
 def test_frontend_iso_scatter_has_the_white_theme_and_an_export_status_line(page, static_widget_server):
