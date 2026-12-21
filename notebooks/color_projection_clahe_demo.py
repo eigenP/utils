@@ -8,6 +8,10 @@
 #     "eigenp-utils @ git+https://github.com/eigenP/utils.git@main ; sys_platform != 'emscripten'",
 # ]
 # ///
+#
+# Run online (all notebooks: notebooks/README.md):
+#   in the browser (WASM): https://marimo.app/github.com/eigenP/utils/blob/main/notebooks/color_projection_clahe_demo.py
+#   on a server (molab):   https://molab.marimo.io/github/eigenP/utils/blob/main/notebooks/color_projection_clahe_demo.py
 
 import marimo
 

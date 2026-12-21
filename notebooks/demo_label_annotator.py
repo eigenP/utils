@@ -9,6 +9,10 @@
 #     "eigenp-utils @ git+https://github.com/eigenP/utils.git@main ; sys_platform != 'emscripten'",
 # ]
 # ///
+#
+# Run online (all notebooks: notebooks/README.md):
+#   in the browser (WASM): https://marimo.app/github.com/eigenP/utils/blob/main/notebooks/demo_label_annotator.py
+#   on a server (molab):   https://molab.marimo.io/github/eigenP/utils/blob/main/notebooks/demo_label_annotator.py
 
 import marimo
 

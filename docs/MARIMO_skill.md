@@ -23,3 +23,6 @@ Rules for the notebooks in `notebooks/` (marimo `.py` apps). Edit only the bodie
 - From a source checkout set `PYTHONPATH=src` (and optionally `EIGENP_UTILS_NO_INSTALL=1`) so the notebook uses the local code. If the environment has no marimo (e.g. the shared sandbox `.venv`), install it into a scratch directory (`pip install --target <dir> marimo`) and add that directory to `PYTHONPATH` rather than changing the venv.
 - Test under both marimo versions: the locked 0.20.4 (`uv.lock`) and 0.25.1 (`uv run --with marimo==0.25.1 python notebooks/<name>.py`).
 - Notebooks that cannot run in WASM (`demo_sc_*`) say so in a header comment and point to molab or `uvx marimo edit --sandbox`.
+
+## Online launch links
+- Every `notebooks/*.py` has a row in `notebooks/README.md` and a comment right after its PEP 723 block with its *Open in molab* link (`https://molab.marimo.io/github/eigenP/utils/blob/main/notebooks/<file>`) and, unless its header says "Not runnable in the browser", its *Open in marimo* WASM link (`https://marimo.app/github.com/eigenP/utils/blob/main/notebooks/<file>`). Add both when you add a notebook; `tests/test_notebook_links.py` checks them. Links point at `main` (the WASM wheel is built from `main`). `.ipynb` files and non-demo marimo apps (`tests/marimo_app.py`, `task_calendar_scheduler.py`) get no links.

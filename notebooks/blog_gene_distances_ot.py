@@ -14,6 +14,10 @@
 #     "eigenp-utils[single-cell] @ git+https://github.com/eigenP/utils.git@main",
 # ]
 # ///
+#
+# Run online (all notebooks: notebooks/README.md):
+#   in the browser (WASM): https://marimo.app/github.com/eigenP/utils/blob/main/notebooks/blog_gene_distances_ot.py
+#   on a server (molab):   https://molab.marimo.io/github/eigenP/utils/blob/main/notebooks/blog_gene_distances_ot.py
 
 # Notes for editors (numbers on the default data; recheck them whenever the
 # simulation or the default drawing changes):
