@@ -1156,6 +1156,47 @@ def test_z_axis_orientation_return_image_and_invalid_channel_dims():
         _z_orientation(np.zeros((8, 8)), channel=0, return_image=False)
 
 
+@pytest.mark.parametrize("yx", [(4, 6), (1, 6), (6, 1)], ids=["YX", "Y=1", "X=1"])
+@pytest.mark.parametrize(
+    "lead", [(), (1,), (1, 1), (1, 1, 1), (1, 3, 1), (2, 3, 1)],
+    ids=["ZYX", "CZYX", "TCZYX", "STCZYX", "STCZYX-T3", "STCZYX-S2T3"],
+)
+@pytest.mark.parametrize("bright_bottom", [True, False])
+def test_z_axis_orientation_flag_is_invariant_to_layout(yx, lead, bright_bottom):
+    """The flag depends only on the (Z, Y, X) stack at index 0 of the leading axes, whatever their sizes.
+
+    Strategy: a Z = 5 stack (odd, so the halves are 2 and 3 slices) whose
+    slice brightness rises strictly with Z (analytic oracle: flag True), or
+    the reverse (False), including single-row (Y = 1) and single-column
+    (X = 1) geometries. It is embedded at index 0 of the documented
+    (S, T, C, Z, Y, X) layouts; the other S/T entries are decoys of the
+    opposite orientation, 10x brighter, so reading another entry or
+    treating T as Z flips the answer. No `channel` is passed.
+    Expected outcome: the same flag as the bare 3D stack in every layout;
+    the returned image is the input flipped along axis -3 (all entries) when
+    flagged and the input itself otherwise; the flipped image re-checks as
+    False (the flip is the correction the flag asks for).
+    Regression: `np.squeeze` dropped the size-1 Y/X axis, so these
+    layouts raised ValueError (Y = 1 with T = 1) or compared the halves of
+    T instead of Z (wrong flag).
+    """
+    Z = 5
+    ramp = np.arange(1, Z + 1, dtype=np.float64)[:, None, None] * np.ones((1, *yx))
+    stack = ramp if bright_bottom else ramp[::-1]
+    assert _z_orientation(stack, return_image=False) is bright_bottom  # oracle on the bare stack
+
+    img = np.broadcast_to(10.0 * stack[::-1], (*lead, Z, *yx)).copy()
+    img[(0,) * len(lead)] = stack
+
+    out, flag = _z_orientation(img, return_image=True)
+    assert flag is bright_bottom
+    if bright_bottom:
+        np.testing.assert_array_equal(out, img[..., ::-1, :, :])
+        assert _z_orientation(out, return_image=False) is False
+    else:
+        assert out is img
+
+
 def test_z_axis_orientation_check_is_quiet_nan_safe_and_renamed(capsys):
     """R6-16 / R6-15: check_z_axis_orientation prints nothing, ignores NaN voxels, and the old name warns.
 

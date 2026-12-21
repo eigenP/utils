@@ -660,6 +660,12 @@ def check_z_axis_orientation(img, channel=None, return_image=True):
     (pytest collected it as a test; the old name is a deprecated alias); it no
     longer prints the two metrics; NaN voxels are ignored (one NaN made the
     comparison silently False).
+
+    Changed (Testr, 2026-12-21): without `channel`, an nD image keeps its last
+    three axes as (Z, Y, X) and takes index 0 of every leading axis. It used to
+    ``np.squeeze`` first, which also dropped a size-1 Y or X: a (S, T, C, Z, 1, X)
+    stack then raised, or with T > 1 compared the halves of T instead of Z (wrong
+    flag, while the returned image was flipped along the real Z).
     """
     # Extract Z-stack for metric calculation
     if img.ndim == 3:
@@ -670,11 +676,11 @@ def check_z_axis_orientation(img, channel=None, return_image=True):
         # C is the 4th axis from the end in (S, T, C, Z, Y, X), (T, C, Z, Y, X) and (C, Z, Y, X)
         img_Z = np.take(img, channel, axis=-4)
     else:
-        img_Z = np.squeeze(img)
+        img_Z = img
 
     # Ensure img_Z is 3D (Z, Y, X) for the split
     if img_Z.ndim > 3:
-        # If squeeze didn't reduce enough, take the first element of extra dims
+        # Take the first element of each leading (S, T, C) axis; the last three stay Z, Y, X
         while img_Z.ndim > 3:
             img_Z = img_Z[0]
 
