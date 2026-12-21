@@ -215,6 +215,16 @@ export default {
       // While a thumb is dragged the new bounds live here and only the slider
       // follows; the model (and the Python render) is updated once, on
       // release, as for the vmin/vmax thumbs. Keys and boxes commit at once.
+      //
+      // Trade-off: the ortho panels jump to the new slab on release instead of
+      // following the drag. Committing on every pointermove queued one full
+      // matplotlib render + PNG round trip per move in the kernel (visible
+      // lag). Possible live preview for later: commit during the drag at most
+      // one render in flight (latest-wins): send, hold further moves in
+      // `pending`, and send the newest one when Python acknowledges the render
+      // (e.g. a `render_seq` trait echoed back with image_data); commit the
+      // final value on release as now. Needs that Python-side ack; a plain
+      // time throttle would still pile up renders slower than its interval.
       let pending = null;  // { start, end }
       const curStart = () => (pending ? pending.start : model.get(startTrait) || 0);
       const curEnd = () => (pending ? pending.end : model.get(endTrait) || 0);
