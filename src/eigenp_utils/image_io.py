@@ -6,6 +6,46 @@
 #     "tifffile",
 # ]
 # ///
+"""Format-agnostic STCZYX xarray loading, TIFF calibration, and channel metadata.
+
+Design & Invariants
+-------------------
+- **Format-agnostic ``load_image``**: Reads TIFF directly (samples axis
+  ``'S'`` -> ``C``, same-shape multi-series stacked along ``S``, X/Y = 1.0
+  without unit treated as unknown) and otherwise accepts arrays or DataArrays
+  from the caller's own reader. Never add vendor-reader dependencies (e.g.
+  ``nd2``) to ``eigenp_utils``. Per-axis ``pixel_sizes`` overrides merge in µm.
+  ``lazy=True`` (TIFF only) memmaps uncompressed contiguous series or wraps
+  tifffile's zarr store in dask (full-resolution level 0 for pyramidal TIFFs).
+- **``array_to_stczyx_xarray`` (deprecated alias ``numpy_to_stczyx_xarray``)**:
+  Accepts NumPy/dask arrays and ``xr.DataArray`` without materialising lazy
+  data; preserves existing coords, name, and attrs; defaults ``input_axes`` to
+  dims (``P`` -> ``S`` when no ``S``; nd2 names RGB-component axis ``S``, so
+  RGB nd2 inputs need explicit ``input_axes``); relabels dims via temporary
+  names; drops the old coord if relabelled to a different spatial letter;
+  rebuilt coords keep float origin and direction (descending stays descending).
+- **Pixel sizes**: Physical coordinates are the source of truth (follow slicing
+  and ``coarsen``); ``attrs['pixel_sizes']`` is a conversion snapshot that can
+  go stale or be dropped (dict attrs also cannot be saved to netCDF). Read back
+  with ``get_stczyx_pixel_sizes`` (uniform float step per axis, else attrs;
+  integer coords mean uncalibrated; note ``coarsen().mean()`` on uncalibrated
+  arrays yields uniform floats that look calibrated). Precedence in
+  ``array_to_stczyx_xarray``: explicit ``pixel_sizes`` > calibrated coords >
+  stored attrs (contradictions warn and rebuild coords).
+- **``get_tiff_voxel_size``**: Follows ImageJ decoding (Z = ``abs(spacing)``,
+  multi-slice stack without ``spacing`` defaults to 1.0, ImageJ ``unit`` wins
+  over TIFF ``ResolutionUnit``). Mixed per-axis units (ImageJ ``zunit``, OME
+  per-axis, cm/inch) convert to µm; spellings of the same unit (``um``, ``µm``,
+  ``micron``) count as one unit and preserve the original string.
+- **Channel & stage metadata**: Per-channel metadata lives as auxiliary coords
+  along ``C`` (``set_channel_info``; missing strings filled with ``""`` because
+  xarray stores ``None`` as NaN; vendor readers should pass ``squeeze=False``).
+  Stage positions live along ``S`` as non-dimension coords ``stage_y``,
+  ``stage_x`` (optional ``stage_z``), stored raw as reported by the microscope
+  (in nd2 they live in ``f.experiment`` ``XYPosLoop``, not ``to_xarray()``).
+- **``to_zyx``**: Extracts ``(Z)YX`` preserving NumPy/dask laziness plus
+  ``get_stczyx_pixel_sizes`` of the selection.
+"""
 import warnings
 from pathlib import Path
 

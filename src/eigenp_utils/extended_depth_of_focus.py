@@ -6,7 +6,21 @@
 #     "scipy",
 # ]
 # ///
-"""extended depth of focus with patch blending"""
+"""Extended depth of focus (EDOF) reconstruction with smoothstep patch blending.
+
+Design & Invariants
+-------------------
+- ``best_focus_image`` blends patches with smoothstep tapers of overlap
+  ``patch_size // 3`` (overlap 1 px uses weight 0.5 since a 1-sample
+  smoothstep is 0 on both sides of a seam; overlap 0 uses no taper) and
+  context-aware boundary weights preserving partition of unity.
+- Default ``DEFAULT_PATCH_SIZE = 32`` px capped at ``min(H, W)`` sets the
+  lateral resolution of the heightmap. Output is ``float32``.
+- Catmull-Rom undershoot is clamped at the input minimum (preserving signed
+  data rather than clamping at 0), while overshoot is kept intentionally to
+  recover focus peaks between slices. Returned heightmap is clipped to
+  ``[0, Z - 1]``.
+"""
 
 import os
 

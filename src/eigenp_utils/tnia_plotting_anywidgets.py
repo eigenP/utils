@@ -8,6 +8,133 @@
 #     "scipy",
 # ]
 # ///
+"""Static and interactive orthogonal/scatter viewers (Matplotlib and AnyWidget).
+
+Design & Invariants
+-------------------
+- **Layout & sizing**: Ortho viewers (``show_zyx``, ``TNIASliceWidget``,
+  ``TNIAAnnotatorWidget``, ``TNIAScatterWidget``) place panels via
+  ``fig.add_axes`` from physical extents (e.g. ``X * p_x + Z * p_z``) with
+  fixed ``gap_in = 1.0 / 16.0`` in. ``figsize=None`` auto-fits from physical
+  extents (10 in box for static views, 8 in for widgets). Axes are attached to
+  the Figure by name (``fig.axXY``, ``fig.axZY``, ``fig.axXZ``, ``fig.axLabels``,
+  ``fig.axBar``); never index ``fig.axes[i]``.
+- **Channel labels & colours**: ``axLabels`` has height
+  ``0.10 + fontsize_pt / 72`` in (0 when ``channel_labels`` is None), spans XY's
+  width with a transparent patch, anchors text at ``bbox_to_anchor=(0.5, 0.2)``
+  (``loc='lower center'``), and draws its ``(0.85, 0.85, 0.85)`` underbar
+  (thickness ``max(1, 0.15 * fontsize)`` pt) via ``_draw_channel_label_bar``
+  (1x1 ``AxesImage`` spanning [0, 1] for imshow panels, snapped ``Rectangle``
+  for scatter; never a plotted line whose caps overshoot). Labels and scale bar
+  share ``_auto_fontsize_pt`` (3% of figure width, clipped to 8-24 pt). PNG
+  labels are darkened (``get_gui_channel_color``, RGB * 0.75); white-theme GUI
+  headers/histograms/scatter colours scale towards black to luma 0.45 preserving
+  hue (``_gui_channel_color``). ``resolve_color`` checks ``is_colormap(c)``
+  before ``to_rgb(c)`` (``matplotlib.colormaps[c]`` catching ``(ValueError, KeyError)``)
+  so colormap names like ``'gray'`` or ``'pink'`` win over CSS hex colours.
+- **Pixel sizes & scale bar**: ``_viewer_pixel_sizes`` ->
+  ``_conventions.resolve_pixel_sizes`` converts known length units to µm,
+  treats pixel units as uncalibrated silently, and keeps genuinely unknown
+  units (e.g. ``'a.u.'``) verbatim on the scale bar. Scale bar reads ``N px``
+  unless both X and Y sizes were given (``_xy_pixel_sizes_given``; Z-only slice
+  widgets use ``_UncalibratedXYPixelSizes``). Widgets keep ``self._length_unit``
+  and pass pixel sizes to ``show_zyx`` as a dict so the unit survives; range
+  boxes show physical ``range_display``. ``_add_scale_bar`` draws both bar and
+  ``annotate`` label on ``fig.axXY`` (leaving ``axBar`` empty) with 30%-opacity
+  black ``withStroke``; ``scale_bar_fontsize_pt`` (0 hides label, keeps bar;
+  widget accepts ``''``) scales line width, and ``scale_bar_show`` belongs to
+  ``_RENDER_STATE_TRAITS`` (emitted in copy-params only when False).
+- **Inputs & DataArrays**: ``_viewer_input_from_xarray`` extracts channel names
+  from ``C``, colours from ``color`` coord, and pixel sizes from
+  ``get_stczyx_pixel_sizes`` (dims outside CZYX must have size 1). Static
+  wrappers, ``TNIASliceWidget``, and ``TNIAAnnotatorWidget`` also accept tuples/
+  lists of channels, ``channel_axis=``, and 2D images (4D ndarray without
+  ``channel_axis`` raises ``ValueError``).
+- **Compositing, blending & display range**: One compositor ``_composite``
+  backs ``create_multichannel_rgb``, ``create_multichannel_rgb_cmap`` (via
+  ``_composite_planes``), and ``blend_colors`` (normalise in window with
+  NaN/inf = no signal, gamma, 8-bit LUT for colormaps or ramp black->colour for
+  plain colours; ``'additive'`` soft-clips > 1). ``blending`` (``'additive'``,
+  ``'maximum'``, ``'screen'``, ``'minimum'``; aliases ``add``/``max``/``min``)
+  and ``projection`` (``'mip'``, ``'minip'``, ``'average'``,
+  ``'attenuated_mip'``) are ordinary kwargs, not GUI traits. ``blending=None``
+  resolves via ``_conventions.resolve_blending``; ``'minimum'`` draws
+  white->colour ramps (``white_to``) and switches figure panels to white
+  (``PALETTE_MINIMUM``, white rotation padding, black scale bar).
+  ``_attenuated_mip`` follows napari (ray enters at index 0, data units out);
+  default projector ignores NaN voxels. Static viewers compute the default
+  display range once on the source volume (``default_display_range``) before
+  slab/rotation, cached in ``_auto_vmin``/``_auto_vmax`` (synced
+  ``vmin_auto``/``vmax_auto``; cleared box reverts to auto). Requested
+  ``vmin > vmax`` draws with ``vmax = vmin + 1`` (widgets warn in
+  ``warning_msg``; JS boxes clamp against each other, empty auto does not). NaN
+  pixels and rotation corners show ``subplot_bg``.
+- **Slabs, rotation & coordinates**: Widget slab traits ``x_start..z_end`` are
+  inclusive (internal truth); ``TNIASliceWidget._render`` passes half-open
+  ``[start, end + 1)`` to ``show_zyx_max_slabs``. Deprecated ``x_s..z_t`` are
+  derived/observable in Python only (never synced to JS); half-voxel
+  ``slabs_position``/``slabs_thickness`` are accepted, and ``x_s`` writes keep
+  slab width. Trait updates use ``with self.hold_trait_notifications():``;
+  ``_draw_slab_crosshairs`` marks voxel edges ``[start * s, (end + 1) * s)``
+  (Y scaled by ``self.sy``). ``rotate_view`` rotates CCW on screen in physical
+  space via ``_PanelRotation`` (images/crosshairs/clicks; anisotropic panels
+  resample onto isotropic pixels capped at ~4x pixel count; never rotate in
+  index space then stretch) and ``_PointRotation`` (scatter). ``axis_bounds``
+  maps ``ax.get_xlim()``/``ax.get_ylim()`` through ``ax.transData.transform``
+  and ``fig.transFigure.inverted().transform`` (never ``ax.get_position()``),
+  flipped to top-left origin in Python (``y0_js = 1.0 - y1_mpl``, read by JS
+  ``getBbox``).
+- **Widget render lifecycle & JS front end**:
+  - ``TNIAWidgetBase._render_wrapper`` returns early while ``_syncing_traits``
+    is set (avoids 3x/7x duplicate renders on paired trait writes;
+    ``_init_observers`` renders explicitly after initial sync) and skips
+    ``_RENDER_STATE_TRAITS`` notifications when render state matches the last
+    successful render (subclasses render on extra traits like ``points``).
+  - Rendered PNGs save under ``rc_context({'savefig.bbox': 'standard'})`` at
+    ``display_dpi`` (default 100, independent of ``rcParams['figure.dpi']``).
+    Render errors during interaction keep the last frame, close leaked pyplot
+    figures, and set ``warning_msg``; errors during construction raise.
+  - Chrome is always white/light (``tnia_plotting_anywidgets.css`` /
+    ``IsoScatter._css``, ``color-scheme: light``). Channel rows show compact
+    fixed-width coloured indices (``0``, ``1``, ..., width ``max(2, digits + 1)ch``;
+    full name in ``title``/``aria-label``).
+  - ``updateChannelsUI()`` rebuilds rows from scratch and the model has no
+    ``off``: collect callbacks in ``inputRefreshers`` / ``histogramRedraws`` and
+    register ``model.on`` once outside rebuilds. ``render()`` returns a cleanup
+    function (never rely on ``model.on('destroy')``).
+  - Synced status traits pre-empted by JS (``status_msg``,
+    ``copy_params_string``) must be reset to ``''`` before writing the final
+    message so traitlets notifies on repeat text. ``sync_on_hover`` consumes
+    ``'C'`` in capture phase while pointing at a panel (no Ctrl/Cmd/Alt, not in
+    editable targets). Copy uses the ClipboardItem-promise-in-click pattern
+    (subclasses override ``_copy_params_lines()``). ``_export_figure`` infers
+    format from extension (default ``.svg``) and never overwrites
+    (``_unique_path``).
+  - Channel histograms span bit-depth range (``infer_bit_depth`` /
+    ``infer_histogram_range``, ``bit_depth=`` on slice widgets, 8-bit on
+    annotator annotations, 1-bit on bools; ``compute_histogram(value_range=None)``
+    keeps dtype/data-range default for scatter). Dragging thumbs stages pending
+    values and commits on ``pointerup``/``pointercancel``; ``ResizeObserver`` is
+    disconnected on rebuild and view cleanup.
+  - Load assets from ``_ASSET_DIR = Path(__file__).parent`` (not
+    ``importlib.resources``) so standalone PEP 723 runs work.
+- **Subclasses**:
+  - ``TNIAAnnotatorWidget`` appends ``'Annotations'`` channel, maps clicks via
+    ``_panel_geometry(plane).inverse`` + ``np.floor(phys / s)`` (ignoring
+    rotation padding), deletes nearest visible point within
+    ``_DELETE_RADIUS_PX = 12`` px (``_delete_near``), snaps depth when
+    ``snap_depth=True``, normalizes ``points`` to ``[z, y, x]`` ints (drops
+    out-of-volume with ``UserWarning``, not synced to JS), and always writes a
+    non-overwriting CSV with ``z,y,x,z_um,y_um,x_um`` (``*_px`` uncalibrated;
+    header-only when empty; tests saving it must pass ``save_csv_filename``
+    under ``tmp_path``).
+  - ``TNIAScatterWidget`` uses point-centred bins ``[min + i - 0.5, min + i + 0.5)``,
+    physical ``slabs_position``/``slabs_thickness``, Z-binned density mode, and
+    strict ``channel_mode='auto'`` (raises on ambiguous ints or > 64 distinct
+    values); continuous ``vmin=None`` is 0 (or min if negative).
+  - ``IsoScatterWidget`` treats int/bool colours <= 64 distinct values as
+    categorical (more -> continuous with warning) and warns above ``max_points``.
+"""
 
 import logging
 import os

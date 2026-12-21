@@ -16,6 +16,66 @@
 #     "adjustText",
 # ]
 # ///
+"""Single-cell RNA-seq annotation, kkNN mapping, spatial Moran's I, and embeddings.
+
+Design & Invariants
+-------------------
+- **WASM-safe lazy imports**: ``scanpy`` and ``anndata`` are imported via
+  ``_LazyModule`` so graph helpers that need only ``anndata``/``scikit-learn``
+  remain usable in Pyodide; never reference ``sc.`` or ``anndata.`` at module
+  level.
+- **Raw & expression sources**: ``adata.raw`` usually keeps all genes while
+  ``adata`` is gene-filtered: always extract counts with
+  ``adata.raw[:, adata.var_names].X`` (``_raw_counts_for_vars``), never raw
+  ``adata.raw.X``. Scoring resolves ``layer`` > ``.raw`` (when ``use_raw`` and
+  present) > ``.X``, and marker presence checks must use the same source.
+- **Gene lookup & deduplication**: ``_match_gene_indices`` (used by
+  ``_extract_gene_vector``, ``_extract_gene_matrix``, and
+  ``filter_markers_by_moran``) prefers exact case-sensitive matches, combining
+  case variants (e.g. ``'Actb'`` for ``'ACTB'``) only when no exact name exists.
+  ``_build_dedup_aggregator`` and ``morans_i_all_fast(deduplicate=...)`` group
+  identical names only so case variants stay distinct.
+- **``score_celltypes``**: Supports ``scanpy``, ``binned``, and
+  ``binned_weighted`` plus ``net_*`` variants that subtract negative marker
+  scores (``net_binned*`` strictly clipped to ``[0, 1]``). Plain methods ignore
+  negative markers, so negative-marker tests must use a ``net_*`` method.
+- **``kknn_ingest``**: ``_project_onto_reference_pca`` repeats the reference's
+  ``sc.pp.scale`` preprocessing (``(x - var['mean']) / var['std']``: centre
+  BEFORE dividing), the same ``+-max_value`` clipping (detected from tied
+  maxima), and centres on the reference PCA matrix's column means (never the
+  query's own mean, which shifts with cell-type composition).
+  ``barycenter='transform'`` models must receive ``adata_ref.obsm[use_rep]``
+  (all reference cells in order, checked by ``_check_embedding_model``). kkNN
+  curvature bounds cache per ``use_rep|k=max_neighbors`` with an embedding
+  fingerprint, never for ``__temp_`` keys.
+- **Graphs & Moran's I**: ``sc.pp.neighbors`` only writes ``'connectivities'``
+  or ``'<key_added>_connectivities'``; ``_compute_neighbors_graph`` maps
+  requested ``obsp`` keys to that convention and raises otherwise (never builds
+  the default graph silently). ``morans_i_all_fast`` accumulates column sums in
+  ``float64`` even for ``float32`` sparse inputs (prevents drift giving ``I = 1``
+  on constant genes), treats float32-rounding sum-of-squares as zero variance
+  (``I = NaN``), and keeps z/p in ``float64`` (float32 p underflows to 0 for
+  ``|z| > ~13``).
+- **``tl_pacmap``**: ``init=None`` uses PaCMAP's ``'pca'`` init at any feature
+  count (``'random'`` only with ``distance='precomputed'``) and warns;
+  ``init == use_rep`` routes to ``'pca'`` because PaCMAP standardises ndarray
+  inits per axis; ``init='paga'`` uses local ``_paga_init_positions`` and falls
+  back with a warning when the PAGA connectivity graph has no edges.
+- **``run_triku`` & preprocessing**: Delegates to the in-house pure
+  NumPy/SciPy solver in ``_triku.py`` (exact ``k - 1`` null convolutions,
+  scale-invariant float binning, rolling baseline subtraction, signed knee; no
+  ``triku`` dep). ``preprocess_subset`` and ``run_triku`` pass
+  ``use_rep="X_pca"`` explicitly (since ``sc.pp.neighbors`` with ``use_rep=None``
+  ignores ``X_pca`` when ``n_vars <= 50``), and ``run_triku``'s no-PCA fallback
+  builds its kNN on a dense ``float64`` copy in ``obsm["X_knn"]`` to avoid the
+  ``scanpy <= 1.11.x`` + ``umap-learn >= 0.6`` non-contiguous ``float32``
+  ``TypingError``.
+- **``calculate_lineage_coupling``**: ``method='hypergeometric'`` computes the
+  exact permutation mean and variance (including inter-clone covariance via
+  ``_lineage_coupling_variance``, matching exhaustive relabelling to ``~1e-13``).
+- **Testing note**: When wrapping/spying on ``adjust_text`` in tests that
+  inspect its signature, preserve metadata with ``functools.wraps``.
+"""
 from __future__ import annotations
 from typing import Iterable, List, Optional, Sequence, Tuple, Dict, Literal, Any, Union
 import contextlib

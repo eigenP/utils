@@ -6,6 +6,47 @@
 #     "scikit-image",
 # ]
 # ///
+"""Intensity rescaling, Z-decay correction, and BaSiC shading correction.
+
+Design & Invariants
+-------------------
+- **Contrast rescaling**: ``PROCESSING_PERCENTILES = (0.1, 99.9)`` is used by
+  ``contrast_stretching`` and ``normalize_image`` (``clahe_u8`` uses
+  ``_conventions.robust_range`` with the same defaults).
+- **``correct_z_intensity_decay``** (replaces deprecated
+  ``adjust_gamma_per_slice`` and ``adjust_brightness_per_slice``;
+  ``method='exponential'`` raises): Fits per-slice p99 (``'exponential'`` is
+  bounded NLLS with rate <= 0 seeded by log-OLS; ``'linear'`` is exact OLS).
+  Gamma is anchored at ``t = 0.5``, ``s = 2 * y_ref``: ``s * (I / s) ** g_i``
+  with ``g_i = log(t) / log(t * y_fit_i / y_ref)`` clipped to ``[0.1, 10]``
+  (gain to ``[0.1, 100]``), so uint8/uint16/raw float inputs with matching
+  counts agree. 8/16-bit ints saturate at dtype max; 32/64-bit floats at data
+  max. ``exclude_background=True`` omits background-only and all-NaN slices only
+  in sparse stacks (brightest p25 within 10 MAD of dimmest slice median B with
+  MAD > 0; omitted slices interpolate between fitted neighbours without
+  extrapolation). ``gain`` with ``fit_model=None`` raises; brightening stacks
+  warn and remain unchanged. Open (D21b): legacy ``fit_model=None`` ramp still
+  depends on the dtype container.
+- **BaSiC shading (``fit_basic_shading``, ``apply_basic_shading``)**:
+  - NaN/inf inputs raise.
+  - Darkfield is identifiable only from variation of per-sample baselines
+    ``B_i`` (``I_i = B_i S + D``): when ``s_s < 2`` (e.g. one 3D volume with
+    ``is_3d=True``), ``get_darkfield=True`` warns once and fits flatfield only
+    (zero darkfield); ``'approximate'`` also skips darkfield updates in
+    iterations where no sample has ``B < 1``.
+  - ``fitting_mode='ladmap'`` starts with tiny ``mu``, shrinking ``S`` toward 0
+    in early iterations: stop only when residual ratio <= ``optimization_tol``
+    AND update ratio <= ``optimization_tol_diff``, and keep ``B`` when
+    ``||S||^2 == 0``. Ladmap darkfield is unreliable (R6-07 open: dark offset is
+    absorbed into ``S``; ``get_darkfield=True`` warns -> use
+    ``fitting_mode='approximate'``). Darkfield convergence follows MATLAB
+    BaSiC, not BaSiCPy (R6-17).
+  - ``apply_basic_shading`` computes ``(I - D) / F - baseline + offset``. With
+    ``baseline``, output defaults to ``float32`` (zero-centred background);
+    ``offset='baseline_mean'`` (or numeric) shifts back and keeps the input
+    dtype. ``return_offset=True`` returns ``(corrected, offset_value)``. Integer
+    casts warn when > 0.1% of pixels clip at either end.
+"""
 import numpy as np
 import functools
 import logging

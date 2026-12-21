@@ -6,6 +6,26 @@
 #     "matplotlib",
 # ]
 # ///
+"""Cubic spline fitting, resampling, rasterisation, and polyline comparison.
+
+Design & Invariants
+-------------------
+- ``_mark_points`` rasterises spline points with round-half-up
+  (``floor(c + 0.5)``; voxel centres at integers, bounds ``[-0.5, n - 0.5)``)
+  and skips out-of-bounds points; never use ``int()`` + ``try/except IndexError``
+  because negative indices wrap instead of raising.
+- ``spline_length(points, pixel_sizes=None)`` is point-major;
+  ``calculate_spline_length(coords, pixel_sizes=)`` takes pixel sizes in the
+  same axis order as ``coords`` (a ``[Z, Y, X]`` triple also works for 2D;
+  ``resolution=`` is deprecated; ambiguous square arrays warn; ``None`` entries
+  fall back to 1.0 with a warning).
+- ``create_resampled_spline`` drops repeated consecutive points and raises for
+  fewer than 2 distinct points; ``fit_cubic_spline`` uses ``k = min(3, n - 1)``.
+- ``calculate_vector_difference(overlap_only=True)`` clips each polyline
+  exactly at the overlap box faces (``_clip_polyline_to_box``, Liang-Barsky)
+  before resampling (``resample=True`` by default; returns ``NaN`` when there
+  is no overlap).
+"""
 import warnings
 
 import numpy as np

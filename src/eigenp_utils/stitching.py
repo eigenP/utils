@@ -7,7 +7,27 @@
 #     "tifffile",  # imported by image_io
 # ]
 # ///
-"""Minimal 2D tile stitching for STCZYX xarray images (see :func:`stitch_tiles`)."""
+"""Minimal 2D tile stitching for STCZYX xarray images (see :func:`stitch_tiles`).
+
+Design & Invariants
+-------------------
+- Intentionally minimal (translation-only, whole-pixel); emits a once-per-process
+  warning pointing to ``multiview-stitcher`` for richer workflows.
+- Stage prior is ``(stage_yx @ stage_to_image.T) / pixel_yx`` (stage units
+  converted to pixel unit; unit-less pixel sizes mean µm). ``register=False``
+  places tiles at the stage prior only.
+- Only side neighbours are registered (overlap >= half the tile along one axis;
+  corner pairs give biased NCC shifts). Registration runs NCC template
+  matching (``skimage.feature.match_template``) within radius
+  ``min(max_shift, narrow_overlap // 2)``, rejecting border peaks and matches
+  below ``min_ncc=0.6``.
+- Global positions solve weighted least squares plus ``prior_weight > 0`` (so
+  unregistered tiles do not collapse), dropping worst edges until all residuals
+  <= ``max_residual``. ``max_area_ratio=4.0`` bounds the canvas relative to
+  ``n * h * w`` so diagonal strips pass; aux ``C``/``T``/``Z`` coords are kept.
+- Note: fit BaSiC shading across many planes/tiles (fitting on ~9 sparse tiles
+  absorbs content into the flatfield and creates seams).
+"""
 
 import warnings
 

@@ -37,6 +37,30 @@ The module itself needs only numpy / scipy / pandas; AnnData is used duck-typed,
 does not depend on the ``[single-cell]`` extra.
 
 Bonsai is licensed CC BY-NC 4.0 (non-commercial use only); it is not redistributed here.
+
+Implementation & Performance Notes
+----------------------------------
+- Subprocess runs execute with ``cwd`` = Bonsai clone root (pass absolute paths
+  since Bonsai resolves relative paths against it) and ``PYTHONUTF8=1``
+  (``setdefault``) so Bonsai's file I/O matches our UTF-8 files/pandas readers.
+  Cell IDs are written as ``cell_<i>`` (Bonsai exits on Newick characters
+  ``:,(); ``) and mapped back to vertices by name (cells can be internal nodes
+  when zero-time children merge). Refuses non-empty result folders because
+  existing ``*_bonsai*`` directories would be picked up instead of recomputing.
+  Zero-length csgraph edges use weight ``1e-300`` so ``eliminate_zeros`` or
+  dense round-trips do not drop edges.
+- Determinism & speed: single-process ``run_bonsai(n_threads=1)`` (default) is
+  deterministic across runs/BLAS threads and 1.3-1.7x faster than multi-threaded
+  BLAS (Bonsai sets ``OPENBLAS_NUM_THREADS=1`` after importing numpy, too late).
+  MPI (``n_procs``, ``[bonsai-mpi]``) speeds up runs (~1.4x at 2 procs, ~1.9x at
+  4) but changes greedy merge order (equal log-likelihood, different tree):
+  never claim MPI runs are output-identical across process counts.
+- ``tl_bonsai`` consumes raw counts (``layers['counts']`` / ``X`` / ``.raw``)
+  and computes library sizes over all genes before ``mask_var`` subsetting;
+  ``bonsai_neighbors`` writes UMAP connectivity weights matching
+  ``scanpy.neighbors._connectivity.umap`` (``_umap_connectivities`` passes
+  contiguous ``knn_indices``/``knn_dists`` via ``np.ascontiguousarray`` and
+  ``compatibility_layout=False`` when available under ``umap-learn >= 0.6``).
 """
 from __future__ import annotations
 

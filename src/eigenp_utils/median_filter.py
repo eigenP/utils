@@ -24,7 +24,20 @@ for every dtype. Other odd k use a per-pixel selection (numba) or
 
 The networks are data (`_COLSORT3`, `_NET3`, `_COLSORT5`, `_NET5`) checked by
 the 0-1 principle in ``tests/test_median_filter.py``; the NumPy backend applies
-them to whole row blocks, and ``_median_numba.py`` has them unrolled.
+them to whole row blocks, and ``_median_numba.py`` has them unrolled
+(regenerate ``_median_numba.py`` if a network changes).
+
+Design & Edge Notes
+-------------------
+- Bit-identity tie rules across backends: any NaN in the reflected window
+  propagates as NaN (numba detects NaN rows during column sort and fixes them
+  up after), and zero medians return ``+0.0`` (``+ 0``).
+- ``scipy.ndimage.median_filter(..., mode='reflect')`` is half-sample
+  symmetric, matching OpenCV ``BORDER_REPLICATE`` for ``k = 3`` only.
+- A trailing axis of length 3 or 4 among the filtered axes emits a warning
+  (looks like colour).
+- Benchmarking note: wall times on large 2D frames (e.g. 2048x2048) are bimodal
+  (~1 vs ~2.4 ms) due to page faults on fresh outputs, so quote medians.
 """
 import warnings
 

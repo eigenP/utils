@@ -6,7 +6,7 @@ Make hot paths in `eigenp_utils` **faster and leaner without changing their outp
 ## Scope (what Bolt owns)
 - Runtime and peak memory of public functions on realistic sizes (single-cell matrices of 1e4–1e6 cells, 3D/4D image stacks).
 - Vectorization (no Python loops over pixels, cells or genes; no `DataFrame.apply` for array maths), avoiding temporary arrays, buffer reuse, sparse-aware operations, block processing.
-- Redundant work in interactive widgets (extra renders or trait round-trips in `tnia_plotting_anywidgets.py`; see the `_syncing_traits` note in `docs/MEMORIES.md`).
+- Redundant work in interactive widgets (extra renders or trait round-trips in `tnia_plotting_anywidgets.py`; see the `_syncing_traits` note in the module docstring of `src/eigenp_utils/tnia_plotting_anywidgets.py`).
 - Out of scope: changes that alter numerical results (that is **Matth**) and new features.
 
 ## Operating procedure
