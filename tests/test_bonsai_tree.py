@@ -530,12 +530,17 @@ def test_tl_bonsai_scanpy_object_counts_hvg_and_downstream(fake_bonsai, tmp_path
     np.testing.assert_allclose(np.sort(D.toarray(), axis=1)[:, -(k - 1):], np.sort(dist, axis=1))
     assert abs(C - C.T).max() < 1e-12
 
-    # identical to scanpy's own UMAP weights for the same kNN (incl. self)
+    # same as scanpy's own UMAP weights for the same kNN (incl. self). The weights
+    # are float32 and umap-learn >= 0.6 has two kernels (compatibility_layout)
+    # whose results differ by up to ~2e-5 relative; which one a given scanpy uses
+    # has changed between releases. rtol=1e-4 tolerates that float32 rounding
+    # while still catching any real difference in the weights (wrong sigma/rho,
+    # missing self-neighbour or union), which changes them at the 1e-2 level.
     from scanpy.neighbors._connectivity import umap as sc_umap
     n = adata.n_obs
     ref = sc_umap(np.hstack([np.arange(n)[:, None], idx]), np.hstack([np.zeros((n, 1)), dist]),
                   n_obs=n, n_neighbors=k)
-    np.testing.assert_allclose(C.toarray(), ref.toarray())
+    np.testing.assert_allclose(C.toarray(), ref.toarray(), rtol=1e-4, atol=1e-7)
 
     sc.tl.leiden(adata, neighbors_key="bonsai_neighbors", key_added="bonsai_leiden",
                  flavor="igraph", n_iterations=2, directed=False)
