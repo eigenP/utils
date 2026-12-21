@@ -966,9 +966,21 @@ def _umap_connectivities(knn_indices, knn_dists, n_obs, n_neighbors):
             "bonsai_neighbors needs umap-learn (installed with scanpy, "
             "`pip install eigenp-utils[single-cell]`)."
         ) from e
+    import inspect
+
+    # umap-learn >= 0.6 has a faster kernel (compatibility_layout=False), which
+    # sc.pp.neighbors uses; its float32 weights differ from the old kernel's by up
+    # to ~2e-5 relative. Use it when available, as scanpy does.
+    kernel_kw = (
+        {"compatibility_layout": False}
+        if "compatibility_layout" in inspect.signature(fuzzy_simplicial_set).parameters
+        else {}
+    )
     conn, _, _ = fuzzy_simplicial_set(
         sp.coo_matrix((n_obs, 1)), n_neighbors, None, None,
-        knn_indices=knn_indices, knn_dists=knn_dists,
+        knn_indices=np.ascontiguousarray(knn_indices),
+        knn_dists=np.ascontiguousarray(knn_dists),
+        **kernel_kw,
     )
     return sp.csr_matrix(conn)
 
