@@ -212,9 +212,26 @@ export default {
       const show = (i, rd) => rd.calibrated ? fmt((i + rd.offset) * rd.scale) : i + rd.offset;
       const toIndex = (v, rd) => Math.round(rd.calibrated ? v / rd.scale - rd.offset : v - rd.offset);
 
+      // While a thumb is dragged the new bounds live here and only the slider
+      // follows; the model (and the Python render) is updated once, on
+      // release, as for the vmin/vmax thumbs. Keys and boxes commit at once.
+      //
+      // Trade-off: the ortho panels jump to the new slab on release instead of
+      // following the drag. Committing on every pointermove queued one full
+      // matplotlib render + PNG round trip per move in the kernel (visible
+      // lag). Possible live preview for later: commit during the drag at most
+      // one render in flight (latest-wins): send, hold further moves in
+      // `pending`, and send the newest one when Python acknowledges the render
+      // (e.g. a `render_seq` trait echoed back with image_data); commit the
+      // final value on release as now. Needs that Python-side ack; a plain
+      // time throttle would still pile up renders slower than its interval.
+      let pending = null;  // { start, end }
+      const curStart = () => (pending ? pending.start : model.get(startTrait) || 0);
+      const curEnd = () => (pending ? pending.end : model.get(endTrait) || 0);
+
       function update() {
-        const startVal = model.get(startTrait) || 0;
-        const endVal = model.get(endTrait) || 0;
+        const startVal = curStart();
+        const endVal = curEnd();
         const maxVal = getMax();
         const rd = rangeDisplay(axis, scaleTrait);
         labelEl.textContent = rd.unit ? `${label} (${rd.unit})` : label;
@@ -259,26 +276,33 @@ export default {
       }
       update();
 
-      function setRange(newStart, newEnd) {
+      let dragging = false;
+      function commitRange(newStart, newEnd) {
         if (newStart !== model.get(startTrait) || newEnd !== model.get(endTrait)) {
           model.set(startTrait, newStart);
           model.set(endTrait, newEnd);
           model.save_changes();
         }
       }
+      function setRange(newStart, newEnd) {
+        if (!dragging) { commitRange(newStart, newEnd); return; }
+        if (newStart === curStart() && newEnd === curEnd()) return;
+        pending = { start: newStart, end: newEnd };
+        update();
+      }
       function setStart(v) {
-        const endVal = model.get(endTrait) || 0;
+        const endVal = curEnd();
         setRange(Math.max(0, Math.min(endVal, v)), endVal);
       }
       function setEnd(v) {
-        const startVal = model.get(startTrait) || 0;
+        const startVal = curStart();
         setRange(startVal, Math.max(startVal, Math.min(getMax(), v)));
       }
       // Move the slab so that its centre is near `targetMid`, keeping its width
       function translateTo(targetMid) {
         const maxVal = getMax();
-        const startVal = model.get(startTrait) || 0;
-        const endVal = model.get(endTrait) || 0;
+        const startVal = curStart();
+        const endVal = curEnd();
         const span = endVal - startVal;
         let newStart = Math.round(targetMid - span / 2);
         let newEnd = newStart + span;
@@ -307,6 +331,7 @@ export default {
           thumb.setPointerCapture(e.pointerId);
           thumb.focus({ preventScroll: true });
           if (onStart) onStart();
+          dragging = true;
 
           const handlePointerMove = (ev) => {
             onDrag(ev);
@@ -316,11 +341,20 @@ export default {
             thumb.releasePointerCapture(ev.pointerId);
             thumb.removeEventListener("pointermove", handlePointerMove);
             thumb.removeEventListener("pointerup", handlePointerUp);
+            thumb.removeEventListener("pointercancel", handlePointerUp);
+            dragging = false;
+            if (pending) {
+              const p = pending;
+              pending = null;
+              commitRange(p.start, p.end);
+              update();
+            }
             if (onEnd) onEnd();
           };
 
           thumb.addEventListener("pointermove", handlePointerMove);
           thumb.addEventListener("pointerup", handlePointerUp);
+          thumb.addEventListener("pointercancel", handlePointerUp);
         });
       }
 

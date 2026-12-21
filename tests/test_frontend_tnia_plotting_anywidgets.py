@@ -351,7 +351,9 @@ def test_frontend_rangeslider_ui(page, static_widget_server):
 
     Strategy: locate the ``Translate Range`` thumb on the X range slider, drag it
     30 px to the right, and read ``x_start`` and ``x_end`` back from the mock model.
-    Expected outcome: both bounds shift upward by the exact same delta.
+    Expected outcome: mid-drag only the thumb moves (model untouched, no
+    ``save_changes``, so Python does not re-render per pointer move); after
+    release both bounds shift upward by the exact same delta.
     """
     page.goto(static_widget_server)
 
@@ -369,10 +371,18 @@ def test_frontend_rangeslider_ui(page, static_widget_server):
     start_x = box["x"] + box["width"] / 2
     start_y = box["y"] + box["height"] / 2
 
+    page.evaluate("window.saveTriggered = false")
     page.mouse.move(start_x, start_y)
     page.mouse.down()
-    page.mouse.move(start_x + 30, start_y)
+    page.mouse.move(start_x + 30, start_y, steps=5)
+    # While dragging only the slider moves; the model (and the Python render)
+    # is updated once, on release.
+    assert page.evaluate("window.saveTriggered") is False
+    assert page.evaluate("window.mockModel.get('x_start')") == initial_x_start
+    moved = translate_thumb.bounding_box()
+    assert moved["x"] > box["x"] + 15
     page.mouse.up()
+    assert page.evaluate("window.saveTriggered") is True
 
     new_x_start = page.evaluate("window.mockModel.get('x_start')")
     new_x_end = page.evaluate("window.mockModel.get('x_end')")
