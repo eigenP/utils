@@ -6,8 +6,30 @@
 #     "scipy",
 # ]
 # ///
+"""2D surface heightmap extraction and peeling from 3D volumes.
 
-
+Design & Invariants
+-------------------
+- Split into ``_bin_volume`` / ``_reduced_surface`` / ``_upscale_surface``. For
+  out-of-core volumes (dask, zarr, memmap), use ``extract_surface_tiled`` over
+  block-aligned tiles rather than mapping ``extract_surface`` over chunks
+  (``dask_extract_surface`` is a deprecated stub returning ``None``). The tiled
+  path bins tile-by-tile and runs smoothing, thresholding, and the 10%-of-largest
+  debris filter once on the reduced volume so results match whole-volume calls.
+- ``_tile_bounds`` merges a trailing tile shorter than one block plus the
+  remainder into the previous tile because the trailing partial block is
+  reflect-padded from preceding rows.
+- ``DEFAULT_GAUSSIAN_SIGMA = (1, 4, 4)`` binned voxels (D19); pass
+  ``gaussian_sigma_um=`` + ``pixel_sizes=`` for physical blur (``pixel_sizes``
+  alone warns). Strong illumination gradients skew global Otsu heights
+  (flat-field first or pass ``threshold=`` in binned blurred units, not with
+  CLAHE). Open (D19): depth-dependent bias spread on shallow stacks (2.77
+  voxels at Z=64) and block-boundary snapping on flat synthetic steps.
+- Columns foreground from slice 0 take refined reduced height ``-0.5`` (top
+  edge of first block), upscaling to full-resolution ``0``.
+  ``_upscale_heightmap`` clips valid heights to ``[0, Z - 1]`` after cubic
+  upscaling; ``-1`` stays the no-surface sentinel.
+"""
 
 ### References ###
 # https://forum.image.sc/t/surface-peeler-fiji-macro-for-fast-near-real-time-3d-surface-identification-and-extraction/61966

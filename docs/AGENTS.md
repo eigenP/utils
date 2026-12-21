@@ -3,12 +3,13 @@
 This document serves as the primary overview for both AI agents and human contributors working on this project. The project includes specialized guidelines and "personalities" for agents to adopt depending on the task.
 
 ## Documentation Structure
-The `docs/` directory contains several important resources to help you write better code and tests for this project:
+The `docs/` directory and module-level docstrings work together to keep guidance close to the code:
 
-- **`MEMORIES.md`**: Tracks important context, learnings, and general behavioral rules established over time. Review this to understand existing conventions, performance gotchas, and architectural decisions.
-- **`MARIMO_skill.md`**: Provides specific instructions and skills for working with `marimo` notebooks and applications within the project.
+- **Module docstrings (`src/eigenp_utils/*.py`)**: Document module-specific design, coordinate/wire conventions, invariants, and edge-case policies. Read a module's top-level docstring before using or editing it.
+- **`MEMORIES.md`**: Concise repo-wide rules, maintainer constraints, and cross-module or CI/testing gotchas.
+- **`MARIMO_skill.md`**: Rules and workflows for `marimo` notebooks (`notebooks/*.py`) and live `marimo-pair` sessions.
 
-**Where to record learnings:** repo-wide rules and learnings go in `docs/MEMORIES.md`; derivations and learnings specific to one persona go in that persona's journal (`docs/matth.md`, `docs/testr.md`, `docs/bolt.md`). The root `AGENTS.md` is only a pointer to these files.
+**Where to record learnings:** module-specific invariants go in that module's top-level docstring (`src/eigenp_utils/<module>.py`); repo-wide rules and cross-module gotchas go in `docs/MEMORIES.md` (never single-module specs, lockfile version snapshots, or machine-specific paths); marimo and `marimo-pair` rules go in `docs/MARIMO_skill.md`; derivations and learnings specific to one persona go in that persona's journal (`docs/matth.md`, `docs/testr.md`, `docs/bolt.md`). The root `AGENTS.md` is only a pointer to these files.
 
 ### Agent Personalities
 For specialized tasks, agents should refer to these files to channel specific expertise:

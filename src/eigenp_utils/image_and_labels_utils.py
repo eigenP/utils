@@ -6,6 +6,46 @@
 #     "scikit-image",
 # ]
 # ///
+"""3D/2D segmentation, label outlines, plane sampling, and projection helpers.
+
+Design & Invariants
+-------------------
+- **Pixel sizes**: Resolved via ``_pixel_sizes_to_spacing`` ->
+  ``_conventions.resolve_pixel_sizes`` (dict/sequence/scalar in µm; dict ``unit``
+  converted to µm; missing Z with known Y/X takes ``min(Y, X)`` with a
+  warning; other missing axes default to 1.0 with a warning; non-finite or
+  non-positive sizes raise).
+- **``voronoi_otsu_labeling``**: Runs in float32 without ``[0, 1]`` rescaling of
+  integers (float64 for extreme scales), drops voxel-space ``compactness=0.5``,
+  keeps border seeds (``exclude_border=False``), detects masked seeds via
+  ``'dog'`` (default), ``'gaussian'``, or ``'edt'`` with physical Euclidean
+  open-ball NMS (``min_distance=spot_sigma`` via 2-stage check + ``KDTree``),
+  thresholds via 512-bin histograms (``'otsu'``, ``'multiotsu'``, ``'li'``,
+  ``'triangle'``), splits only multi-seed connected components in tight
+  bounding boxes (``'hybrid'`` 50/50 normalized anisotropic EDT+intensity
+  watershed default, or ``'voronoi'``, ``'edt'``, ``'intensity'``), keeps
+  unseeded foreground components (``keep_unseeded=True``), returns contiguous
+  ``int32`` IDs ``1..N``, and lazily accelerates Gaussian blur, float
+  histogram, and masked 3x3 maxima via ``_voronoi_numba.py``
+  (``backend='auto'|'scipy'|'numba'``).
+- **``label_outlines(labels, *, in_plane=True, width=1)``**: Returns outlines
+  keeping each label's ID (Euclidean ball footprint grey erosion/dilation,
+  ``reflect`` edges so border-cut labels remain open). ``width=1`` matches
+  ``np.where(find_boundaries(mode='inner'), labels, 0)``. 3D defaults to
+  per-Z-slice (``in_plane=True``) because 3D outlines fill each object's top
+  and bottom caps; note that thick-slab max projections still stack outlines
+  into filled nuclei.
+- **Sampling & morphology**: Samplers share ``method='nearest'|'linear'|'cubic'``
+  and ``cval`` (``'bicubic'`` is deprecated; unknown names raise).
+  ``sample_volume_plane`` returns ``{'Z': offset, 'Y': u, 'X': v}`` and
+  prefilters for ``'cubic'``. ``fit_plane_ransac`` accepts ``seed=``;
+  ``generate_morphological_surface_mask`` accepts 2D or 3D masks;
+  ``create_ellipsoid_struct`` has keyword-only ``ndim=3``.
+- **Projections & masking**: ``windowed_slice_projection(operation='average')``
+  divides each window by the number of in-bounds slices (edge windows are not
+  dimmed by zero padding). ``crop_edges`` zeroes border fractions and returns
+  the same array shape (it does not crop).
+"""
 import inspect
 import logging
 import warnings

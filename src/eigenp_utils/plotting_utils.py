@@ -6,6 +6,46 @@
 #     "pandas",
 # ]
 # ///
+"""Publication plotting helpers, label colormaps, and image inspection views.
+
+Design & Invariants
+-------------------
+- **SVG & plotting style (``savefig_svg``, ``set_plotting_style``)**: Default
+  ``editable_text=True`` sets ``svg.fonttype = 'none'`` (editable ``<text>`` in
+  Inkscape/Illustrator) and ``axes.unicode_minus = False``; ``editable_text=False``
+  forces ``'path'`` regardless of global rcParams. Omitting ``fig`` is
+  deprecated (``ValueError`` when no figure is open). Default background is
+  opaque white; rasterization flags set during export are restored.
+  ``set_plotting_style()`` returns a ``PlottingStyle`` handle (``.restore()``
+  or ``with set_plotting_style(): ...``) that restores every rcParam except
+  ``backend``; fonts are Inter / DejaVu Sans including math text (no ``cmr10``).
+  For Inkscape SVG editing, prefer ``xml:space="preserve"`` and avoid
+  multi-line breaks or mixed LaTeX/text strings.
+- **Label colormaps**: ``labels_cmap`` (``_LabelsColormap``, 256 entries: 0
+  transparent, 1..255 Glasbey with CIELAB L* >= 40 from ``labels_cmap_data``),
+  ``labels_cmap_black``, and ``make_labels_cmap(background=...)`` emit nothing
+  at import. ``vmin=0`` alone does not cycle IDs >= 256: use
+  ``ax.imshow(label_rgba(lab))`` or ``imshow(lab, cmap=labels_cmap, norm=LabelNorm(), interpolation='nearest')``
+  to match ``LabelAnnotator``'s ``(id - 1) % 255 + 1`` rule.
+- **``describe_image`` (deprecated alias ``hist_imshow``)**: Places a single
+  column in inches without a layout engine (image of ``image_size``, 0.9 in flat
+  histogram below with log-y only when bars span > 1 decade, dashed norm
+  ``vmin``/``vmax`` with shaded clipping, point-unit monospace
+  ``_draw_info_table`` with zebra rows and aux ``C`` swatch table). Margins
+  come from one ``draw_without_rendering()`` + ``get_tightbbox()`` measurement
+  pass. Returns ``info`` (plain text) and ``info_html`` (``str`` subclass with
+  ``_repr_html_``, ``color:inherit``, escaped metadata). Keep the signature
+  small (layout constants are not parameters). Defaults: ``origin='upper'``
+  (D26), ``interpolation='nearest'``. ``rgb='auto'`` renders trailing-3/4
+  uint8 or [0, 1] float ndarrays as colour (DataArrays are never RGB). Integer
+  histograms use level-aligned bins (fallback to equal-width above 2**53
+  levels). nD inputs are indexed before ``np.asarray`` so lazy volumes load one
+  plane.
+- **``color_coded_projection``**: Normalises globally by default using robust
+  ``(0.1, 99.99)`` percentiles (``normalize='frame'``, ``vmin``/``vmax``, and
+  ``combine='argmax'`` are opt-in). Default ``'plasma'`` encodes time/depth as
+  brightness, so early frames appear dark.
+"""
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.font_manager as font_manager

@@ -73,6 +73,45 @@ Design
   background, 1..65534 cells. ``labels_signed`` / ``save(signed=True)`` give
   the signed convention (-1 background) used for sparse Cellpose training.
 
+- Chrome & inline geometry: UI chrome is always white/light
+  (``label_annotator.css``, ``color-scheme: light``, ``#f0f0f0`` viewport
+  surround, ``AXIS_INK`` text/glyphs on white, ``AXIS_RGB`` overlays on image,
+  dark brush halo). JS sets geometry-critical styles inline (viewport
+  ``position:relative; overflow:hidden``, stage ``transform-origin: 0 0``,
+  absolute canvases) so hosts that skip ``_css`` still map paint coordinates
+  accurately.
+- Sync & state invariants: ``labels_from_js`` is ``traitlets.Any`` (buffers
+  arrive as ``memoryview``) and resets to ``None`` after each message;
+  ``labels_rev`` forces browser reload after Python volume edits; ``undo_epoch``
+  clears browser slice snapshots on stack switch / ``set_labels`` (not track
+  ops); track-op serials are widget-wide and never reused across stacks;
+  ``_slice_hist`` caches per-slice ``(ids, counts)`` for ``_next_label``,
+  ``counts()``, and z-extent; ``active_label`` <= 65535 and refuses
+  ``BACKGROUND_ID``; letter hotkeys ignore ctrl/meta/alt; ``mode`` and
+  ``background`` are read-only after construction; unknown or computed-trait
+  kwargs raise ``TypeError``.
+- Unified ``axes`` & samples: ``axes`` accepts any subset/order of ``STCZYX``
+  (Y, X required; ``_check_axes``). ``T`` is split like ``S`` (warns only when
+  ``T > 1``, entries named ``s<i> t<j>``). Entries with ``Z == 1`` everywhere
+  enter samples mode (does not compose with stacks); instance ids stay unique
+  across samples (``_shift_colliding_ids`` warns on input collisions,
+  ``merge_ids`` refuses cross-sample ids, ``counts`` excludes padding).
+- Visibility (``show_labels``): ``show_labels`` (``v`` key / *labels* row
+  sharing ``opacity``) toggles CSS ``visibility`` on label and z+-1 canvases
+  only (the only way to hide labels since background hatching and outlined
+  borders remain visible at low opacity). Pointer edits except picker are
+  refused while hidden.
+- Ortho extras: ``ortho="ABC"`` accepts any three ``STCZYX`` letters; displays
+  at physical aspect (``ortho_spacing``) with circular physical-µm brush and
+  ``ortho_position`` cursor dict; ``S``/``T`` ortho requires equal entry shapes
+  and sums all stacks' versions in the tag; ``C`` panels broadcast changed
+  pixels along ``C`` (``bcastC``).
+- Persistence & tests: ``save()`` writes tifffile axes (``YX``/``CYX``), µm
+  X/Y resolution, and ``photometric='minisblack'`` (``save(stacks='all')``
+  never mutates ``self.stack``). ``tests/test_label_annotator.py`` pins JS
+  literals (``state.lab.z``, ``stepZ(k === "ArrowRight" ? 1 : -1)``), so keep
+  the ``state.lab`` getter intact.
+
 Requires numpy, anywidget, traitlets and matplotlib (colour names; all core
 dependencies; also works in marimo WASM). ``tifffile`` is imported lazily by
 ``save``; DataArray input is unpacked by ``tnia_plotting_anywidgets``

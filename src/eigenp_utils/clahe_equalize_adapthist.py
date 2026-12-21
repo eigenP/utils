@@ -21,6 +21,24 @@ and if there are any flaws or problems with any Gems code, nobody involved with
 Gems - authors, editors, publishers, or webmasters - are to be held
 responsible.  Basically, don't be a jerk, and remember that anything free
 comes with no guarantee.
+
+Implementation Notes (``clahe_u8``)
+-----------------------------------
+- ``clahe_u8`` is the fast N-D 8-bit CLAHE (``_my_clahe_`` is deprecated in its
+  favour). ``'auto'`` dispatches to lazy ``_clahe_numba.py`` when importable
+  and ``ndim <= 3``, else the NumPy fallback (Pyodide, ``ndim > 3``). Both
+  backends are bit-identical: keep float32 leading-axis LUT blend, ``np.rint``
+  to int16, and 7-bit fixed-point lerps ``a + (((b - a) * w + 64) >> 7)`` in
+  lockstep.
+- Y/X tiling (``x / k - 0.5``) and single-pass clip (``clipLimit = 256 * clip_limit``)
+  follow OpenCV (2D output is bit-identical to ``cv2.createCLAHE``; <= 2 levels
+  overall). Leading axes (Z, ...) use pixel-centred tile coordinates (D20), so
+  permuting an axis into/out of leading position shifts output by ~2 levels.
+- Edge rules: ``clip_limit=0`` returns the 8-bit identity (after percentile
+  rescaling); empty input returns empty uint8; NaNs map to 0 with a warning;
+  trailing axis length 3/4 warns (looks like colour). Non-uint8 inputs map
+  between ``PROCESSING_PERCENTILES`` (0.1, 99.9) via histogram + LUT for
+  <= 16-bit ints.
 """
 import numbers
 import warnings

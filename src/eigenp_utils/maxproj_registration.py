@@ -9,6 +9,23 @@
 # ]
 # ///
 #@markdown `maxproj_registration.py`
+"""Maximum-projection 2D/3D+t drift estimation and subpixel correction.
+
+Design & Invariants
+-------------------
+- ``estimate_shift_1d_iterative`` and ``estimate_drift`` subtract each max
+  projection's minimum and use unwhitened cross-correlation
+  (``phase_cross_correlation(..., normalization=None)``) on Tukey-windowed
+  ``float32`` projections. Removing the background pedestal prevents zero-pulling
+  and spurious Poisson peaks; keeping projections ``float32`` avoids rounding
+  sensitivity on noise-free synthetic profiles under whitening.
+- ``estimate_drift(..., order='zyx')`` returns the correction in array-axis
+  order (``(dy, dx)`` or ``(dz, dy, dx)``) accepted directly by
+  ``apply_subpixel_drift_correction(image, shift)``; the legacy default
+  ``order='xy'`` swaps axes and warns until 0.1.0.
+- ``max_step=0.2`` is validated (``None`` or finite > 0) and rejected steps
+  warn; progress and diagnostics go through the module logger and ``progress=``.
+"""
 
 ### Imports
 import logging

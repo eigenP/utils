@@ -8,6 +8,26 @@
 #     "statsmodels",
 # ]
 # ///
+"""Statistical testing, effect sizes, outlier detection, and plot annotations.
+
+Design & Invariants
+-------------------
+- ``cohens_d`` computes exact Hedges' g via ``scipy.special.gammaln`` and returns
+  ``+-inf`` for constant groups with different means.
+- ``bootstrap_ci`` uses the BCa method with row-wise (``axis=0``) jackknife
+  acceleration matching row-wise resampling.
+- ``remove_outliers`` z-scores treat zero-variance columns as outlier-free
+  (``scipy.stats.zscore`` yields NaN). For ``method='mahalanobis'``,
+  ``_mahalanobis_keep`` (shared by DataFrame and array paths) uses
+  ``np.linalg.pinv`` and exact scaled Beta bounds
+  ``D^2 ~ ((N - 1)^2 / N) * Beta(r / 2, (N - r - 1) / 2)`` where
+  ``r = np.linalg.matrix_rank(S)`` (same cutoff as ``pinv``, handling
+  collinear/compositional columns; ``r == 0`` keeps all rows), falling back to
+  Chi-Square(d) when ``N <= r + 1``.
+- ``add_stat_annotations`` reads the drawn group order from axis tick labels
+  when ``order=None`` (statannotations otherwise assumes first-appearance
+  order).
+"""
 import numpy as np
 import pandas as pd
 from scipy import stats

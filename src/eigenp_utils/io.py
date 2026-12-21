@@ -1,3 +1,14 @@
+"""File download, gzip, and filesystem safety utilities.
+
+- ``download_file`` writes to ``<dest>.part``, verifies byte count against
+  ``Content-Length`` (skipped for content-encoded ``requests`` responses), and
+  atomically ``os.replace``s onto ``dest`` so truncated transfers are never
+  cached. Raises in Pyodide (use ``download_file_async`` via ``pyfetch``).
+- ``check_file_before_save`` raises ``FileExistsAssertionError`` (a subclass of
+  both ``FileExistsError`` and ``AssertionError``) instead of bare ``assert`` so
+  the check still holds under ``python -O``.
+"""
+
 from pathlib import Path
 import asyncio
 import gzip

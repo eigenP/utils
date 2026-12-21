@@ -1,6 +1,7 @@
 """
 Auto-generated Glasbey-style categorical colormap colors.
-Lightness-boosted in CIELAB space so all colors pop against black.
+All 255 non-background label colors are scaled in CIELAB space so lightness
+L* >= 40 against black backgrounds, while index 0 remains transparent (0, 0, 0, 0).
 """
 
 LABELS_CMAP_COLORS = [
