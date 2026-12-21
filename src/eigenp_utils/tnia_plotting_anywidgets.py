@@ -113,8 +113,9 @@ Design & Invariants
   - Channel histograms span bit-depth range (``infer_bit_depth`` /
     ``infer_histogram_range``, ``bit_depth=`` on slice widgets, 8-bit on
     annotator annotations, 1-bit on bools; ``compute_histogram(value_range=None)``
-    keeps dtype/data-range default for scatter). Dragging thumbs stages pending
-    values and commits on ``pointerup``/``pointercancel``; ``ResizeObserver`` is
+    keeps dtype/data-range default for scatter). Dragging any thumb (vmin/vmax
+    and the X/Y/Z range sliders) stages pending values and commits on
+    ``pointerup``/``pointercancel``, so Python renders once per drag; ``ResizeObserver`` is
     disconnected on rebuild and view cleanup.
   - Load assets from ``_ASSET_DIR = Path(__file__).parent`` (not
     ``importlib.resources``) so standalone PEP 723 runs work.
