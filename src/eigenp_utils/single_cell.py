@@ -3174,6 +3174,168 @@ def tl_pacmap(
 # ------------------------- Lineage -------------------------
 
 
+_LOG_FACT = np.zeros(1)
+
+
+def _log_comb(n, k):
+    """log C(n, k) elementwise for integer-valued n, k; -inf where k < 0 or k > n.
+
+    Uses a cached table of log(m!) (``scipy.special.gammaln``), so each value is
+    three lookups.
+    """
+    global _LOG_FACT
+    import scipy.special
+
+    n = np.rint(np.asarray(n)).astype(np.int64)
+    k = np.rint(np.asarray(k)).astype(np.int64)
+    top = int(n.max(initial=0))
+    if top >= len(_LOG_FACT):
+        _LOG_FACT = scipy.special.gammaln(np.arange(max(top + 1, 2 * len(_LOG_FACT))) + 1.0)
+    nk = n - k
+    out = (_LOG_FACT[np.maximum(n, 0)] - _LOG_FACT[np.maximum(k, 0)]
+           - _LOG_FACT[np.maximum(nk, 0)])
+    return np.where((k >= 0) & (nk >= 0), out, -np.inf)
+
+
+def _avoid_prob(m, pool, K):
+    """P(m cells drawn without replacement from ``pool`` cells hit none of K marked ones).
+
+    0 where the draw is impossible (m > pool); such terms only occur for pairs of
+    clone sizes that have zero weight.
+    """
+    return _ratio_exp(_log_comb(pool - K, m), _log_comb(pool, m))
+
+
+def _ratio_exp(log_num, log_den):
+    """exp(log_num - log_den), and 0 where the denominator is -inf (an impossible draw)."""
+    ok = np.isfinite(log_den)
+    return np.where(ok, np.exp(log_num - np.where(ok, log_den, 0.0)), 0.0)
+
+
+def _avoid_cross_terms(N, Ka, Kb, m, n):
+    """P(a set of m cells avoids type a and a disjoint set of n cells avoids type b).
+
+    Vectorised over type pairs: ``Ka``, ``Kb`` are (P,) type counts, ``m`` a
+    scalar size and ``n`` an (Q,) vector of sizes; returns (P, Q). Sums over x,
+    the number of type-b cells in the first set: C(Kb, x) C(N - Ka - Kb, m - x) /
+    C(N, m) (it avoids type a and holds x of type b) times
+    C(N - Kb - m + x, n) / C(N - m, n) (the second set avoids type b among the
+    remaining cells). x is a hypergeometric count, so terms more than sqrt(20 m)
+    from its mean carry less than 2 exp(-40) ~ 1e-17 of the mass (Hoeffding);
+    the sum runs over the union of these windows across the pairs.
+    """
+    Ka = np.asarray(Ka, dtype=float)
+    Kb = np.asarray(Kb, dtype=float)
+    pool = np.maximum(N - Ka, 1.0)
+    mu = m * Kb / pool
+    half = np.sqrt(20.0 * m) + 1.0
+    lo = max(0, int(np.floor(mu.min() - half)))
+    hi = min(int(m), int(Kb.max()), int(np.ceil(mu.max() + half)))
+    if hi < lo:
+        return np.zeros((len(Ka), len(n)))
+    x = np.arange(lo, hi + 1, dtype=float)[None, :, None]
+    Ka3, Kb3 = Ka[:, None, None], Kb[:, None, None]
+    w = _ratio_exp(_log_comb(Kb3, x) + _log_comb(N - Ka3 - Kb3, m - x), _log_comb(N, m))
+    nn = np.asarray(n, dtype=float)[None, None, :]
+    f = _ratio_exp(_log_comb(N - Kb3 - m + x, nn), _log_comb(N - m, nn))
+    return (w * f).sum(axis=1)
+
+
+def _avoid_cross_matrix(N, Ka, Kb, sizes):
+    """D[p, a, b] = P(clone of size a avoids type Ka[p], disjoint clone of size b avoids Kb[p]).
+
+    D(a, b; i, j) = D(b, a; j, i), so each pair of sizes sums over the smaller one
+    (``sizes`` sorted ascending).
+    """
+    sizes_f = sizes.astype(float)
+    n_sz = len(sizes)
+    D = np.zeros((len(Ka), n_sz, n_sz))
+    for r in range(n_sz):
+        m = sizes_f[r]
+        D[:, r, r:] = _avoid_cross_terms(N, Ka, Kb, m, sizes_f[r:])  # b >= a: sum over a
+        if r + 1 < n_sz:  # a > b = m: sum over the b side with the roles swapped
+            D[:, r + 1:, r] = _avoid_cross_terms(N, Kb, Ka, m, sizes_f[r + 1:])
+    return D
+
+
+def _lineage_coupling_variance(N, K, sizes, n_per_size, p_present):
+    """Exact permutation variance of the clone co-occurrence counts.
+
+    Under a random relabelling of the N cells (type counts ``K`` fixed), the count
+    S_ij = sum_c X_c, with X_c = 1 if clone c holds both type i and type j (for
+    i = j: holds type i), has Var = sum_c Var X_c + sum_{c != c'} Cov(X_c, X_c').
+    Clones share one pool of labels, so the covariances are not zero.
+
+    Writing X_c = 1 - M_i - M_j + M_ij (M_T = "clone c holds no type in T"),
+    E[X_c X_c'] is a signed sum of P(c avoids A, c' avoids B) over A, B in
+    {{}, {i}, {j}, {i, j}}. For disjoint clones of sizes a, b with h(m, K) =
+    C(N - K, m) / C(N, m): P = h(a + b, K_A) if A = B; h(a + b, K_A) times
+    C(N - K_B, b) / C(N - K_A, b) if A is inside B (the union avoids A, and c' is
+    a uniform subset of the non-A cells); and, for A = {i}, B = {j}, a short
+    hypergeometric sum (:func:`_avoid_cross_terms`). Covariances depend only on
+    the clone sizes, so they are computed per pair of distinct sizes and
+    weighted by n_s (n_t - [s == t]). Matches exhaustive enumeration of all
+    relabellings to ~1e-13 (tests).
+
+    Returns the (types x types) variance matrix.
+    """
+    K = np.asarray(K, dtype=float)
+    n_types = len(K)
+    a = sizes.astype(float)[None, :, None]
+    b = sizes.astype(float)[None, None, :]
+    n_s = n_per_size.astype(float)
+    pair_w = n_s[:, None] * n_s[None, :] - np.diag(n_s)  # n_s (n_t - [s == t])
+
+    def h(m, Kv):
+        return _avoid_prob(m, N, Kv)
+
+    var = np.zeros((n_types, n_types))
+
+    # Diagonal: X_c = 1 - M_i
+    d = np.arange(n_types)
+    Kd = K[:, None, None]
+    p_d = p_present[d, d]
+    exx = 1.0 - h(a, Kd) - h(b, Kd) + h(a + b, Kd)
+    cov = exx - p_d[:, :, None] * p_d[:, None, :]
+    var[d, d] = np.sum(n_s * p_d * (1.0 - p_d), axis=-1) + np.sum(pair_w * cov, axis=(-2, -1))
+
+    if n_types > 1:
+        iu, ju = np.triu_indices(n_types, 1)
+        Ki, Kj = K[iu], K[ju]
+        d_ij = _avoid_cross_matrix(N, Ki, Kj, sizes)  # c avoids i, c' avoids j
+        d_ji = np.swapaxes(d_ij, 1, 2)                 # c avoids j, c' avoids i
+        Ki3, Kj3 = Ki[:, None, None], Kj[:, None, None]
+        K_set = {1: Ki3, 2: Kj3, 3: Ki3 + Kj3}
+        sign = {0: 1.0, 1: -1.0, 2: -1.0, 3: 1.0}
+        shape = d_ij.shape
+        exx = np.zeros(shape)
+        for A in range(4):
+            for B in range(4):
+                if A == 0 and B == 0:
+                    term = 1.0
+                elif A == 0:
+                    term = h(b, K_set[B])
+                elif B == 0:
+                    term = h(a, K_set[A])
+                elif A == B:
+                    term = h(a + b, K_set[A])
+                elif B == 3:  # A = {i} or {j}, inside B = {i, j}
+                    term = h(a + b, K_set[A]) * _avoid_prob(b, N - K_set[A], K_set[3] - K_set[A])
+                elif A == 3:  # B inside A
+                    term = h(a + b, K_set[B]) * _avoid_prob(a, N - K_set[B], K_set[3] - K_set[B])
+                elif A == 1:  # c avoids i, c' avoids j
+                    term = d_ij
+                else:  # c avoids j, c' avoids i
+                    term = d_ji
+                exx = exx + sign[A] * sign[B] * np.broadcast_to(term, shape)
+        p_o = p_present[iu, ju]
+        cov = exx - p_o[:, :, None] * p_o[:, None, :]
+        v = np.sum(n_s * p_o * (1.0 - p_o), axis=-1) + np.sum(pair_w * cov, axis=(-2, -1))
+        var[iu, ju] = v
+        var[ju, iu] = v
+    return np.maximum(var, 0.0)
+
+
 def calculate_lineage_coupling(
     adata, label_key="cell_type", clone_key="CloneID", method="hypergeometric", n_permutations=1000
 ):
@@ -3196,11 +3358,15 @@ def calculate_lineage_coupling(
 
     Notes
     -----
-    The 'hypergeometric' variance treats clones as independent and ignores the
-    negative covariance between clones that compete for the same fixed pool of
-    cells. Its z-scores are therefore smaller than the permutation z-scores
-    (most visibly on the diagonal) and its p-values are conservative. Use
-    'permutation' when calibrated p-values matter.
+    'hypergeometric' uses the exact mean and the exact variance of each count
+    under a random relabelling of the cells (the null of 'permutation'),
+    including the covariance between clones that draw from the same fixed pool
+    of labels; its p-values are the normal tail of the resulting z-score.
+
+    Changed (2026-12 Matth): the 'hypergeometric' variance used to treat clones
+    as independent. That overestimated it (null z-scores had a standard
+    deviation of 0.68-0.86 instead of 1), so z-scores were too small and
+    p-values conservative. Expected counts are unchanged.
 
     Returns
     -------
@@ -3320,8 +3486,11 @@ def calculate_lineage_coupling(
         # Analytical Expectations and Variance
         expected_counts = np.sum(p_c_ij * clones_per_size, axis=-1)
 
-        var_counts = np.sum(p_c_ij * (1.0 - p_c_ij) * clones_per_size, axis=-1)
-        var_counts = np.maximum(var_counts, 0) # Clamp for numerical stability
+        # Exact permutation variance, including the covariance between clones that
+        # draw from the same fixed pool of labels
+        var_counts = _lineage_coupling_variance(
+            N, cell_counts_per_type, clone_sizes, clones_per_size, p_c_ij
+        )
 
         std_counts = np.sqrt(var_counts)
         std_counts[std_counts == 0] = 1.0 # Avoid division by zero
