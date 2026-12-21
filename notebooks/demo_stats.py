@@ -10,6 +10,10 @@
 #     "eigenp-utils[plotting] @ git+https://github.com/eigenP/utils.git@main ; sys_platform != 'emscripten'",
 # ]
 # ///
+#
+# Run online (all notebooks: notebooks/README.md):
+#   in the browser (WASM): https://marimo.app/github.com/eigenP/utils/blob/main/notebooks/demo_stats.py
+#   on a server (molab):   https://molab.marimo.io/github/eigenP/utils/blob/main/notebooks/demo_stats.py
 
 import marimo
 

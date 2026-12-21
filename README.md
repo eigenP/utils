@@ -59,7 +59,7 @@
 * **Imports**: `import eigenp_utils` is lazy: apart from `plotting_utils` (which registers the package colormaps by name), each top-level name imports its module on first use. Submodules are reachable the same way (`eigenp_utils.image_io`). A name whose optional dependencies are missing raises an ImportError naming the missing distributions and the extra to install (e.g. `eigenp_utils.estimate_drift needs scikit-image: pip install "eigenp-utils[image-analysis]"`); other import errors are not hidden.
 
 ### Examples
-* **Notebooks**: The `notebooks/` directory contains Marimo notebooks demonstrating package functionalities, such as using statistical utilities with classic datasets.
+* **Notebooks**: The `notebooks/` directory contains marimo notebooks demonstrating package functionalities, such as using statistical utilities with classic datasets. [`notebooks/README.md`](notebooks/README.md) lists them with *Open in marimo* (runs in the browser, WASM) and *Open in molab* (runs on a server) links; each notebook's header comment carries the same links.
 
 ## Installation
 

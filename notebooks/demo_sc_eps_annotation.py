@@ -12,10 +12,13 @@
 # ]
 # ///
 #
+# Run online (all notebooks: notebooks/README.md):
+#   on a server (molab):   https://molab.marimo.io/github/eigenP/utils/blob/main/notebooks/demo_sc_eps_annotation.py
+#
 # Not runnable in the browser (marimo WASM / Pyodide): scanpy, pacmap and their
 # numba dependency have no WebAssembly builds. Run it locally with
 #   uvx marimo edit --sandbox <this file>
-# or on molab (https://molab.marimo.io), which runs a regular Python kernel.
+# or on molab (link above), which runs a regular Python kernel.
 
 import marimo
 
