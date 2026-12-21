@@ -3626,7 +3626,13 @@ def test_lineage_coupling_permutation_with_integer_labels():
 
 
 def test_lineage_coupling_hypergeometric_matches_per_clone_formula():
-    """Grouping clones by size matches the exact per-clone hypergeometric inclusion-exclusion formula."""
+    """Grouping clones by size matches the exact per-clone hypergeometric inclusion-exclusion formula.
+
+    Negative control for the exact-variance change: the expected counts
+    (``obs - z * std``) still equal the per-clone inclusion-exclusion formula;
+    the standard deviation is the exact permutation one, checked separately
+    against exhaustive enumeration.
+    """
     import scipy.special
 
     rng = np.random.default_rng(1)
@@ -3658,9 +3664,122 @@ def test_lineage_coupling_hypergeometric_matches_per_clone_formula():
     p = 1 - Pi[:, None, :] - Pi[None, :, :] + Pij
     p[np.arange(3), np.arange(3), :] = 1 - Pi
     expected = p.sum(-1)
-    std = np.sqrt(np.maximum((p * (1 - p)).sum(-1), 0))
+    # Exact permutation std (validated by enumeration in the test below)
+    sizes, n_per = np.unique(k_c, return_counts=True)
+    Pi_s = _p0(K[:, None], sizes[None, :])
+    p_s = 1 - Pi_s[:, None, :] - Pi_s[None, :, :] + _p0(K[:, None, None] + K[None, :, None], sizes[None, None, :])
+    p_s[np.arange(3), np.arange(3), :] = 1 - Pi_s
+    std = np.sqrt(scmod._lineage_coupling_variance(N, K, sizes, n_per, p_s))
     std[std == 0] = 1
-    np.testing.assert_allclose(z.to_numpy(), (obs.to_numpy() - expected) / std, atol=1e-10)
+    np.testing.assert_allclose(obs.to_numpy() - z.to_numpy() * std, expected, atol=1e-9)
+
+
+def _multiset_permutations(items):
+    """All distinct orderings of a multiset (small inputs only)."""
+    items = sorted(items)
+    n = len(items)
+    used = [False] * n
+    cur = []
+
+    def rec():
+        if len(cur) == n:
+            yield list(cur)
+            return
+        prev = None
+        for i in range(n):
+            if used[i] or items[i] == prev:
+                continue
+            prev = items[i]
+            used[i] = True
+            cur.append(items[i])
+            yield from rec()
+            cur.pop()
+            used[i] = False
+
+    yield from rec()
+
+
+@pytest.mark.parametrize("clone_sizes, type_counts", [
+    ([1, 2, 2, 3], [3, 3, 2]),
+    ([2, 2, 2, 3, 1], [4, 3, 3]),
+    ([3, 4, 1, 2], [2, 2, 3, 3]),
+    ([5, 1, 1, 2], [4, 4, 1]),
+])
+def test_lineage_coupling_moments_match_exhaustive_enumeration(clone_sizes, type_counts):
+    """Expected counts and the variance equal the exact moments over every relabelling.
+
+    Model (the 'permutation' null): the N cell-type labels are randomly
+    reassigned to cells, type counts fixed. Strategy (analytic oracle):
+    enumerate every distinct relabelling of small problems (560-25 200 of them),
+    compute the clone co-occurrence matrix for each, and compare its exact mean
+    and variance with ``obs - z * std`` and ``std**2`` from the hypergeometric
+    method. Clones compete for the same labels, so the counts of different
+    clones are negatively correlated; the old independence variance was off by
+    0.6-0.9 here. Expected: mean and variance equal to ~1e-12.
+    """
+    labels = np.repeat(np.arange(len(type_counts)), type_counts)
+    clones = np.repeat(np.arange(len(clone_sizes)), clone_sizes)
+    L = len(type_counts)
+    mats = []
+    for perm in _multiset_permutations(labels.tolist()):
+        B = np.zeros((len(clone_sizes), L))
+        B[clones, perm] = 1
+        mats.append(B.T @ B)
+    mats = np.array(mats)
+
+    a = AnnData(np.zeros((len(labels), 1)))
+    a.obs["cell_type"] = pd.Categorical(np.array(list("ABCD"))[labels])
+    a.obs["CloneID"] = clones.astype(str)
+    obs, z, _ = calculate_lineage_coupling(a, method="hypergeometric")
+    # rebuild std the way the function does, then the mean from z
+    N = len(labels)
+    sizes, n_per = np.unique(clone_sizes, return_counts=True)
+    K = np.asarray(type_counts, dtype=float)
+    import scipy.special
+    lc = lambda n_, k_: scipy.special.gammaln(n_ + 1) - scipy.special.gammaln(k_ + 1) - scipy.special.gammaln(n_ - k_ + 1)
+    def p0(Kv, k):
+        Kv, k = np.broadcast_arrays(Kv, k)
+        out = np.zeros(Kv.shape)
+        ok = (N - Kv) >= k
+        out[ok] = np.exp(lc(N - Kv[ok], k[ok]) - lc(N, k[ok]))
+        return out
+    Pi = p0(K[:, None], sizes[None, :])
+    p = 1 - Pi[:, None, :] - Pi[None, :, :] + p0(K[:, None, None] + K[None, :, None], sizes[None, None, :])
+    p[np.arange(L), np.arange(L), :] = 1 - Pi
+    var = scmod._lineage_coupling_variance(N, K, sizes, n_per, p)
+    np.testing.assert_allclose(var, mats.var(axis=0), rtol=0, atol=1e-12)
+    std = np.sqrt(var)
+    std[std == 0] = 1
+    np.testing.assert_allclose(obs.to_numpy() - z.to_numpy() * std, mats.mean(axis=0), rtol=0, atol=1e-12)
+    # negative control: the independence variance is measurably wrong on these inputs
+    assert np.abs((p * (1 - p) * n_per).sum(-1) - mats.var(axis=0)).max() > 0.5
+
+
+def test_lineage_coupling_hypergeometric_z_is_calibrated_under_the_null():
+    """Null z-scores have unit variance and a one-sided 5% test fires about 5% of the time.
+
+    Strategy: 120 random relabellings of 200 clones of 2-6 cells with 4 balanced
+    types (no coupling). With the independence variance the z-scores had an SD
+    of 0.68 (diagonal) / 0.80 (off-diagonal) and P(z > 1.645) of 0.007 / 0.016.
+    Expected: SD within 0.9-1.1 and P(z > 1.645) within 0.03-0.07 for both the
+    diagonal (720 values) and off-diagonal (720 values) entries.
+    """
+    rng = np.random.default_rng(0)
+    sizes = rng.integers(2, 7, 200)
+    clones = np.repeat(np.arange(len(sizes)), sizes).astype(str)
+    N = len(clones)
+    diag, off = [], []
+    for _ in range(120):
+        a = AnnData(np.zeros((N, 1)))
+        a.obs["cell_type"] = pd.Categorical(rng.choice(list("ABCD"), N))
+        a.obs["CloneID"] = clones
+        _, z, _ = calculate_lineage_coupling(a, method="hypergeometric")
+        zv = z.to_numpy()
+        diag.extend(np.diag(zv))
+        off.extend(zv[np.triu_indices(4, 1)])
+    for v in (np.array(diag), np.array(off)):
+        assert 0.9 < v.std() < 1.1, v.std()
+        assert 0.03 < np.mean(v > 1.645) < 0.07, np.mean(v > 1.645)
 
 
 @pytest.mark.parametrize("title", ["Test Title 1", "Lineage Coupling"])
