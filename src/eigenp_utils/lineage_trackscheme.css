@@ -1,0 +1,15 @@
+/* TrackSchemeWidget chrome: always white/light (color-scheme: light), like the
+   ortho viewers and LabelAnnotator. Geometry lives inline in the ESM. */
+.lineage-scheme {
+  color-scheme: light;
+  font: 12px/1.4 system-ui, sans-serif; color: #222; background: #ffffff;
+  padding: 6px; border-radius: 6px; max-width: 100%; box-sizing: border-box;
+}
+.lineage-scheme button, .lineage-scheme input { font: inherit; }
+.lineage-btn { background: #e0e0e0; color: #333; border: 1px solid #999; border-radius: 4px;
+  padding: 2px 8px; cursor: pointer; }
+.lineage-btn:hover { background: #ccc; }
+.lineage-btn:focus-visible, .lineage-canvas:focus-visible { outline: 2px solid #2d6cdf; outline-offset: 1px; }
+.lineage-canvas { border: 1px solid #ccc; border-radius: 3px; background: #fff; cursor: crosshair; }
+.lineage-muted { color: #666; }
+.lineage-status { color: #666; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }

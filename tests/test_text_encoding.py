@@ -21,7 +21,7 @@ import eigenp_utils
 PKG_DIR = Path(eigenp_utils.__file__).resolve().parent
 SOURCES = sorted(PKG_DIR.glob("*.py"))
 ASSETS = sorted([*PKG_DIR.glob("*.js"), *PKG_DIR.glob("*.css"), *PKG_DIR.glob("*.mplstyle")])
-WIDGET_MODULES = ("eigenp_utils.tnia_plotting_anywidgets", "eigenp_utils.label_annotator")
+WIDGET_MODULES = ("eigenp_utils.tnia_plotting_anywidgets", "eigenp_utils.label_annotator", "eigenp_utils.lineage_widgets")
 
 
 def _text_calls_without_encoding(tree: ast.AST):
@@ -109,6 +109,8 @@ def test_assets_are_utf8():
         "iso_scatter.js",
         "label_annotator.js",
         "label_annotator.css",
+        "lineage_trackscheme.js",
+        "lineage_trackscheme.css",
     }
     for path in ASSETS:
         path.read_bytes().decode("utf-8")  # raises UnicodeDecodeError if not UTF-8

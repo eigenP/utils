@@ -112,4 +112,6 @@ eigenp_utils = [
   "Inter-Regular.ttf",
   "label_annotator.js",
   "label_annotator.css",
+  "lineage_trackscheme.js",
+  "lineage_trackscheme.css",
 ]

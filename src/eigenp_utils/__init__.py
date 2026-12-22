@@ -36,6 +36,8 @@ _EXTRA_OF_MODULE = {
     "spline_utils": None,
     "clahe_equalize_adapthist": None,
     "median_filter": None,
+    "lineage": None,
+    "lineage_widgets": None,
     "image_io": "image-analysis",
     "stitching": "image-analysis",
     "image_and_labels_utils": "image-analysis",
@@ -68,6 +70,8 @@ _PUBLIC = {
         "show_zyx_max_scatter_interactive", "show_iso_scatter",
     ),
     "label_annotator": ("LabelAnnotator",),
+    "lineage": ("Lineage", "read_trackmate_xml", "write_trackmate_xml", "read_mastodon", "open_bdv"),
+    "lineage_widgets": ("TrackSchemeWidget", "LineageOrthoWidget", "link_lineage_views"),
     "_conventions": ("check_zyx_input",),
     "image_io": (
         "load_image", "set_channel_info", "channels_where", "channels_by", "to_zyx",
