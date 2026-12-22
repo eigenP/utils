@@ -21,13 +21,15 @@ python-lsp-ruff = ">=2.3.4,<3"
 
 [pypi-dependencies]
 # Local package, editable so changes in src/ are picked up by notebooks.
-eigenp-utils = { path = ".", editable = true, extras = ["plotting", "single-cell", "image-analysis"] }
+eigenp-utils = { path = ".", editable = true, extras = ["plotting", "single-cell", "image-analysis", "bonsai", "fast"] }
 
 # Dev only: tests, notebooks, and POT as the reference OT solver for cross-checks.
 [feature.dev.dependencies]
 marimo = "*"
 pytest = "*"
 pot = "*"
+# browser tests (tests/test_frontend_*.py); the browser itself is installed separately
+pytest-playwright = "*"
 
 [feature.dev.pypi-dependencies]
 wigglystuff = "*"
