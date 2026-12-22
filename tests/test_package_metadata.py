@@ -20,7 +20,7 @@ import eigenp_utils
 # D06: lazy top-level API
 # ---------------------------------------------------------------------------
 
-DEPRECATED_TOP_LEVEL = ("hist_imshow", "numpy_to_stczyx_xarray")
+REMOVED_TOP_LEVEL = ("hist_imshow", "numpy_to_stczyx_xarray")
 
 # Names that were missing from __all__ (R8-12) and the Stage-2 additions.
 NEW_PUBLIC = (
@@ -39,20 +39,20 @@ def test_all_lists_the_image_api_and_every_name_resolves():
 
     (+) the names R8-12 found missing and the Stage-2 additions are in ``__all__``;
         ``getattr`` resolves each of them (all extras are installed here).
-    (-) deprecated names are NOT in ``__all__`` but stay importable;
-        ``test_z_axis_orientation`` (pytest would collect it) is not exported at all.
+    (-) removed 0.1.0 names and ``test_z_axis_orientation`` are not exported or
+        reachable on the package at all.
     """
     missing = [n for n in NEW_PUBLIC if n not in eigenp_utils.__all__]
     assert not missing
     assert len(set(eigenp_utils.__all__)) == len(eigenp_utils.__all__)
     for name in eigenp_utils.__all__:
         assert getattr(eigenp_utils, name) is not None, name
-    for name in DEPRECATED_TOP_LEVEL:
+    for name in REMOVED_TOP_LEVEL:
         assert name not in eigenp_utils.__all__
-        assert callable(getattr(eigenp_utils, name))
+        assert name not in dir(eigenp_utils)
+        assert not hasattr(eigenp_utils, name)
     assert "test_z_axis_orientation" not in eigenp_utils.__all__
     assert not hasattr(eigenp_utils, "test_z_axis_orientation")
-    assert set(DEPRECATED_TOP_LEVEL) <= set(dir(eigenp_utils))
     with pytest.raises(AttributeError, match="no attribute 'not_a_name'"):
         eigenp_utils.not_a_name
 

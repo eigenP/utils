@@ -5,8 +5,6 @@ import pytest
 import scipy.ndimage as ndimage
 
 from eigenp_utils.intensity_rescaling import (
-    adjust_brightness_per_slice,
-    adjust_gamma_per_slice,
     apply_basic_shading,
     contrast_stretch_per_slice,
     contrast_stretching,
@@ -16,7 +14,6 @@ from eigenp_utils.intensity_rescaling import (
     normalize_image,
     check_z_axis_orientation as _z_orientation,
 )
-from eigenp_utils.intensity_rescaling import test_z_axis_orientation as _legacy_z_orientation
 
 
 def _radial_gradient(sizes):
@@ -436,41 +433,39 @@ def test_processing_percentile_defaults_are_shared():
     assert inspect.signature(clahe_u8).parameters["percentiles"].default == (0.1, 99.9)
 
 
-def test_percentile_and_dtype_names_have_deprecated_aliases():
-    """R6-21: percentiles=(lo, hi) and output_dtype= are the names; the old ones still work with a FutureWarning.
+def test_percentile_and_dtype_aliases_removed():
+    """Verify deprecated percentile/dtype aliases were removed in 0.1.0.
 
-    Strategy: call each function with the new names, and with the old
-    keywords and positional forms (contrast_stretching(img, p_min, p_max),
-    normalize_image(img, lower, upper, dtype)). Expected outcome: identical
-    results; each old form warns (FutureWarning naming 0.1.0); passing both a
-    new name and its alias raises TypeError. Negative control: the new names
-    do not warn.
+    Strategy: call `contrast_stretching` and `normalize_image` with current
+    names and with removed legacy keywords/positional forms.
+    Expected outcome: current names run cleanly without warnings; removed
+    aliases raise TypeError.
     """
     img = np.random.default_rng(6).gamma(3.0, 40.0, (32, 32)).astype(np.float32)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         cs = contrast_stretching(img, percentiles=(1.0, 99.0))
         ni = normalize_image(img, percentiles=(1.0, 99.0), output_dtype=np.uint16)
-    for call in (lambda: contrast_stretching(img, 1.0, 99.0),
-                 lambda: contrast_stretching(img, p_min=1.0, p_max=99.0)):
-        with pytest.warns(FutureWarning, match=r"removed in eigenp_utils 0\.1\.0.*percentiles"):
-            np.testing.assert_array_equal(call(), cs)
-    for call in (lambda: normalize_image(img, 1.0, 99.0, np.uint16),
-                 lambda: normalize_image(img, lower_percentile=1.0, upper_percentile=99.0, dtype=np.uint16)):
-        with pytest.warns(FutureWarning, match=r"removed in eigenp_utils 0\.1\.0"):
-            np.testing.assert_array_equal(call(), ni)
-    with pytest.raises(TypeError, match="p_min"):
-        contrast_stretching(img, percentiles=(1.0, 99.0), p_min=1.0)
-    with pytest.raises(TypeError, match="dtype"):
-        normalize_image(img, output_dtype=np.uint8, dtype=np.uint8)
+        ni_pos = normalize_image(img, (1.0, 99.0), np.uint16)
+    np.testing.assert_array_equal(ni_pos, ni)
+    assert cs.shape == img.shape and ni.dtype == np.uint16
+    for call in (
+        lambda: contrast_stretching(img, p_min=1.0),
+        lambda: contrast_stretching(img, p_max=99.0),
+        lambda: contrast_stretching(img, 1.0, 99.0),
+        lambda: normalize_image(img, lower_percentile=1.0),
+        lambda: normalize_image(img, upper_percentile=99.0),
+        lambda: normalize_image(img, dtype=np.uint16),
+    ):
+        with pytest.raises(TypeError):
+            call()
 
 
-def test_contrast_stretch_per_slice_names_and_deprecated_aliases():
-    """R6-10 / R6-21: in_min / in_max (absolute intensities) and flip_z replace p_min_array / p_max_array / FLIP_Z_AXIS.
+def test_contrast_stretch_per_slice_aliases_removed():
+    """Verify deprecated p_min_array / p_max_array / FLIP_Z_AXIS aliases were removed in 0.1.0.
 
-    The old names meant intensities while p_min elsewhere is a percentile.
-    Expected outcome: the old keywords give the same result with a
-    FutureWarning; the new names do not warn; both forms together raise.
+    Strategy: call `contrast_stretch_per_slice` with current names and removed kwargs.
+    Expected outcome: current names run cleanly without warnings; removed kwargs raise TypeError.
     """
     base = np.array([[0.0, 100.0], [200.0, 400.0]], dtype=np.float64)
     img = np.stack([base, base, base], axis=0)
@@ -479,13 +474,10 @@ def test_contrast_stretch_per_slice_names_and_deprecated_aliases():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         new = contrast_stretch_per_slice(img, in_min=lo, in_max=hi, flip_z=True)
-    with pytest.warns(FutureWarning, match="deprecated") as rec:
-        old = contrast_stretch_per_slice(img, p_min_array=lo, p_max_array=hi, FLIP_Z_AXIS=True)
-    assert any("in_min" in str(w.message) for w in rec)
-    np.testing.assert_array_equal(old, new)
     np.testing.assert_allclose(new, contrast_stretch_per_slice(img, lo[::-1], hi[::-1]))
-    with pytest.raises(TypeError, match="p_min_array"):
-        contrast_stretch_per_slice(img, in_min=lo, p_min_array=lo)
+    for kw in ({"p_min_array": lo}, {"p_max_array": hi}, {"FLIP_Z_AXIS": True}):
+        with pytest.raises(TypeError):
+            contrast_stretch_per_slice(img, **kw)
 
 
 # --- Z-axis intensity decay correction & deprecated wrappers ---
@@ -588,34 +580,17 @@ def test_return_diagnostic_dict():
     np.testing.assert_allclose(diag["y_fit_norm"], diag["y_data_norm"], atol=0.03)
 
 
-def test_deprecated_z_decay_wrappers():
-    """Deprecated adjust_gamma_per_slice and adjust_brightness_per_slice warn and remap kwargs.
+def test_deprecated_z_decay_wrappers_removed():
+    """Verify adjust_gamma_per_slice and adjust_brightness_per_slice were removed in 0.1.0.
 
-    Changed (D08, R6-14): they emit a FutureWarning naming the removal version
-    (was DeprecationWarning, hidden from users), and FLIP_Z_AXIS=True is no
-    longer dropped silently: it is still ignored (the result equals the
-    unflipped correction) but a UserWarning says so and how to flip.
-    FLIP_Z_AXIS=False stays silent.
+    Strategy: inspect ``eigenp_utils.intensity_rescaling``.
+    Expected outcome: neither deprecated wrapper exists while ``correct_z_intensity_decay`` remains.
     """
-    stack, _ = _generate_trend_stack(shape=(8, 32, 32), decay_func=lambda z: 0.8 * np.exp(-0.1 * z), seed=9)
+    import eigenp_utils.intensity_rescaling as ir
 
-    ref_gamma = correct_z_intensity_decay(stack, method="gamma", fit_model="linear")
-    with pytest.warns(FutureWarning, match=r"adjust_gamma_per_slice is deprecated and will be removed in eigenp_utils 0\.1\.0"):
-        with pytest.warns(UserWarning, match="FLIP_Z_AXIS"):
-            out_gamma = adjust_gamma_per_slice(stack, gamma_fit_func="linear", FLIP_Z_AXIS=True)
-    np.testing.assert_array_equal(out_gamma, ref_gamma)
-
-    ref_gain = correct_z_intensity_decay(stack, method="gain", fit_model="exponential")
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        out_gain = adjust_brightness_per_slice(
-            stack, method="gain", gamma_fit_func="exponential", FLIP_Z_AXIS=False
-        )
-    assert [str(w.message) for w in caught if w.category is FutureWarning][0].startswith(
-        "adjust_brightness_per_slice is deprecated")
-    assert not [w for w in caught if "FLIP_Z_AXIS" in str(w.message)]
-    assert all(w.filename == __file__ for w in caught)
-    np.testing.assert_array_equal(out_gain, ref_gain)
+    assert not hasattr(ir, "adjust_gamma_per_slice")
+    assert not hasattr(ir, "adjust_brightness_per_slice")
+    assert callable(ir.correct_z_intensity_decay)
 
 
 def test_correct_z_intensity_decay_fit_model_none_custom_callable_and_edge_cases():
@@ -1198,22 +1173,23 @@ def test_z_axis_orientation_flag_is_invariant_to_layout(yx, lead, bright_bottom)
 
 
 def test_z_axis_orientation_check_is_quiet_nan_safe_and_renamed(capsys):
-    """R6-16 / R6-15: check_z_axis_orientation prints nothing, ignores NaN voxels, and the old name warns.
+    """Verify check_z_axis_orientation prints nothing, ignores NaN, and legacy name is removed.
 
-    Strategy: (1) a stack brighter at the bottom with one NaN voxel in the
-    top half: np.percentile made the comparison False (no flip, no warning);
-    (2) the deprecated name test_z_axis_orientation; (3) an all-NaN half.
-    Expected outcome: (1) True and nothing on stdout; (2) a FutureWarning
-    and the same result; (3) a UserWarning and no flip.
+    Strategy: (1) a stack brighter at the bottom with one NaN voxel in the top half;
+    (2) check that deprecated `test_z_axis_orientation` was removed in 0.1.0;
+    (3) an all-NaN half.
+    Expected outcome: (1) True and nothing on stdout; (2) attribute absent;
+    (3) UserWarning and no flip.
     """
+    import eigenp_utils.intensity_rescaling as ir
+
     vol = np.zeros((4, 8, 8), np.float32)
     vol[3] = 1.0
     vol[0, 0, 0] = np.nan
     assert _z_orientation(vol, return_image=False) is True
     assert capsys.readouterr().out == ""
 
-    with pytest.warns(FutureWarning, match="test_z_axis_orientation is deprecated.*check_z_axis_orientation"):
-        assert _legacy_z_orientation(vol, return_image=False) is True
+    assert not hasattr(ir, "test_z_axis_orientation")
 
     half_nan = vol.copy()
     half_nan[:2] = np.nan

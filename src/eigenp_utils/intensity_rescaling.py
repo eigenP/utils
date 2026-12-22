@@ -13,10 +13,9 @@ Design & Invariants
 - **Contrast rescaling**: ``PROCESSING_PERCENTILES = (0.1, 99.9)`` is used by
   ``contrast_stretching`` and ``normalize_image`` (``clahe_u8`` uses
   ``_conventions.robust_range`` with the same defaults).
-- **``correct_z_intensity_decay``** (replaces deprecated
-  ``adjust_gamma_per_slice`` and ``adjust_brightness_per_slice``;
-  ``method='exponential'`` raises): Fits per-slice p99 (``'exponential'`` is
-  bounded NLLS with rate <= 0 seeded by log-OLS; ``'linear'`` is exact OLS).
+- **``correct_z_intensity_decay``** (``method='exponential'`` raises): Fits
+  per-slice p99 (``'exponential'`` is bounded NLLS with rate <= 0 seeded by
+  log-OLS; ``'linear'`` is exact OLS).
   Gamma is anchored at ``t = 0.5``, ``s = 2 * y_ref``: ``s * (I / s) ** g_i``
   with ``g_i = log(t) / log(t * y_fit_i / y_ref)`` clipped to ``[0.1, 10]``
   (gain to ``[0.1, 100]``), so uint8/uint16/raw float inputs with matching
@@ -57,7 +56,7 @@ import scipy.ndimage as ndimage
 from scipy.fft import dctn, idctn
 import skimage.transform as transform
 
-from ._conventions import check_zyx_input, robust_range, warn_deprecated
+from ._conventions import check_zyx_input, robust_range
 
 logger = logging.getLogger(__name__)
 
@@ -151,32 +150,16 @@ def ensure_float_and_restore_dtype(func):
 PROCESSING_PERCENTILES = (0.1, 99.9)
 
 
-def _resolve_percentiles(func, percentiles, lo_name, lo, hi_name, hi, stacklevel):
-    """(lo, hi) from ``percentiles`` or from the deprecated per-bound names (R6-21).
-
-    A scalar in the ``percentiles`` slot is the legacy positional lower bound.
-    ``stacklevel`` is passed to warn_deprecated (frames up to the user's call).
-    """
-    if percentiles is not None and np.ndim(percentiles) == 0:
-        if lo is not None:
-            raise TypeError(f"{func}() got multiple values for {lo_name!r}")
-        lo, percentiles = percentiles, None
-    if lo is None and hi is None:
-        pct = PROCESSING_PERCENTILES if percentiles is None else tuple(percentiles)
-        if len(pct) != 2:
-            raise ValueError(f"percentiles must be a (lower, upper) pair, got {percentiles!r}")
-        return pct
-    if percentiles is not None:
-        raise TypeError(f"{func}() got both 'percentiles' and its deprecated aliases "
-                        f"{lo_name!r}/{hi_name!r}")
-    warn_deprecated(f"{func}({lo_name}, {hi_name})", f"{func}(image, percentiles=(lo, hi))",
-                    stacklevel=stacklevel)
-    d_lo, d_hi = PROCESSING_PERCENTILES
-    return (d_lo if lo is None else lo, d_hi if hi is None else hi)
+def _parse_percentiles(percentiles):
+    """Validate and return a (lower, upper) percentile pair, defaulting to PROCESSING_PERCENTILES."""
+    pct = PROCESSING_PERCENTILES if percentiles is None else tuple(percentiles)
+    if len(pct) != 2:
+        raise ValueError(f"percentiles must be a (lower, upper) pair, got {percentiles!r}")
+    return pct
 
 
 @ensure_float_and_restore_dtype
-def contrast_stretching(image, percentiles=None, p_max=None, *, p_min=None):
+def contrast_stretching(image, percentiles=None):
     """
     Stretch the intensity range between two percentiles to [0, 1].
 
@@ -186,10 +169,6 @@ def contrast_stretching(image, percentiles=None, p_max=None, *, p_min=None):
     percentiles : (float, float), optional
         Lower and upper percentiles of the input range, default
         ``PROCESSING_PERCENTILES`` = (0.1, 99.9).
-    p_min, p_max : float, deprecated
-        Old names of the two bounds (also accepted positionally,
-        ``contrast_stretching(image, p_min, p_max)``); FutureWarning, removed
-        in eigenp_utils 0.1.0.
 
     Returns
     -------
@@ -207,13 +186,11 @@ def contrast_stretching(image, percentiles=None, p_max=None, *, p_min=None):
 
     Changed (D02, 2026-11): the degenerate case used to return the input
     unchanged (raw units, not mapped to [0, 1]).
-    Changed (D27, 2026-11): the default lower percentile is 0.1 (was 0.0,
-    so one dead pixel set the floor); a constant image gives 0 (it was
-    returned unchanged, while normalize_image gave 0); the bounds are passed
-    as ``percentiles=(lo, hi)`` (R6-21).
+    Changed (D27, 2026-11): the default lower percentile is 0.1 (was 0.0);
+    a constant image gives 0; bounds are passed as ``percentiles=(lo, hi)``.
+    Changed (0.1.0, 2026-12): removed deprecated ``p_min`` / ``p_max`` aliases.
     """
-    lo_pct, hi_pct = _resolve_percentiles("contrast_stretching", percentiles,
-                                          "p_min", p_min, "p_max", p_max, stacklevel=5)
+    lo_pct, hi_pct = _parse_percentiles(percentiles)
     v_min, v_max = robust_range(image, lo_pct, hi_pct, n=max(np.size(image), 1), stacklevel=3)
     if v_min == v_max:
         image = np.asarray(image)
@@ -227,8 +204,7 @@ def contrast_stretching(image, percentiles=None, p_max=None, *, p_min=None):
     return out
 
 
-def normalize_image(image, percentiles=None, upper_percentile=None, dtype=None, *,
-                    output_dtype=None, lower_percentile=None):
+def normalize_image(image, percentiles=None, output_dtype=None):
     """
     Normalize intensities between two percentiles to [0, 1] (float) or [0, dtype max] (int).
 
@@ -241,10 +217,6 @@ def normalize_image(image, percentiles=None, upper_percentile=None, dtype=None, 
     output_dtype : dtype, optional
         Output dtype, default the input dtype. Integer outputs span
         [0, dtype max] for every integer width (int64 included).
-    lower_percentile, upper_percentile, dtype : deprecated
-        Old names (also accepted positionally,
-        ``normalize_image(image, lower, upper, dtype)``); FutureWarning,
-        removed in eigenp_utils 0.1.0.
 
     NaN pixels are ignored when computing the percentiles; they stay NaN in float
     outputs and become 0 in integer outputs (inf is ignored too). The
@@ -256,18 +228,12 @@ def normalize_image(image, percentiles=None, upper_percentile=None, dtype=None, 
     for float32 input and float64 otherwise, without the dtype decorator.
 
     Changed (D02, 2026-11): the degenerate case used to give an all-zero image.
-    Changed (D27, 2026-11): the default lower percentile is 0.1 (was 0.5),
-    shared with contrast_stretching and clahe_u8; the bounds are passed as
-    ``percentiles=(lo, hi)`` and the dtype as ``output_dtype`` (R6-21).
+    Changed (D27, 2026-11): default lower percentile is 0.1 (was 0.5); bounds
+    are ``percentiles=(lo, hi)`` and dtype is ``output_dtype``.
+    Changed (0.1.0, 2026-12): removed deprecated ``lower_percentile``,
+    ``upper_percentile``, and ``dtype`` aliases.
     """
-    lo_pct, hi_pct = _resolve_percentiles("normalize_image", percentiles, "lower_percentile",
-                                          lower_percentile, "upper_percentile",
-                                          upper_percentile, stacklevel=4)
-    if dtype is not None:
-        if output_dtype is not None:
-            raise TypeError("normalize_image() got both 'output_dtype' and its deprecated alias 'dtype'")
-        warn_deprecated("normalize_image(dtype=...)", "output_dtype=...")
-        output_dtype = dtype
+    lo_pct, hi_pct = _parse_percentiles(percentiles)
 
     image = np.asarray(image)
     lower_bound, upper_bound = robust_range(image, lo_pct, hi_pct, n=max(image.size, 1))
@@ -315,48 +281,6 @@ FIT_MODELS = {
     'linear': _fit_linear,
     'exponential': _fit_exponential
 }
-
-def _legacy_z_decay_kwargs(kwargs):
-    """Map the deprecated wrappers' keywords onto correct_z_intensity_decay's.
-
-    gamma_fit_func -> fit_model. FLIP_Z_AXIS was dropped silently; it is still
-    ignored (the wrappers never flipped anything), but True now warns (R6-14).
-    """
-    if 'gamma_fit_func' in kwargs:
-        kwargs['fit_model'] = kwargs.pop('gamma_fit_func')
-    if kwargs.pop('FLIP_Z_AXIS', False):
-        warnings.warn(
-            "FLIP_Z_AXIS=True is ignored: correct_z_intensity_decay has no flip option. "
-            "Flip the stack yourself (image[::-1]; check_z_axis_orientation tells "
-            "whether it is needed) and flip the result back.",
-            UserWarning, stacklevel=3)
-    return kwargs
-
-
-# Removed @ensure_float_and_restore_dtype to avoid double-decoration
-def adjust_gamma_per_slice(*args, **kwargs):
-    """Deprecated: use ``correct_z_intensity_decay(image, method='gamma', fit_model=...)``.
-
-    Emits a FutureWarning; removed in eigenp_utils 0.1.0 (D08).
-    ``gamma_fit_func`` maps to ``fit_model``; ``FLIP_Z_AXIS=True`` is ignored
-    with a UserWarning.
-    """
-    warn_deprecated("adjust_gamma_per_slice", "correct_z_intensity_decay(image, method='gamma')")
-    kwargs = _legacy_z_decay_kwargs(kwargs)
-    return correct_z_intensity_decay(*args, method='gamma', **kwargs)
-
-
-# Removed @ensure_float_and_restore_dtype to avoid double-decoration
-def adjust_brightness_per_slice(*args, **kwargs):
-    """Deprecated: use ``correct_z_intensity_decay`` (``method='gamma'`` or ``'gain'``).
-
-    Emits a FutureWarning; removed in eigenp_utils 0.1.0 (D08). Its default
-    method is 'gamma', as correct_z_intensity_decay's. ``gamma_fit_func``
-    maps to ``fit_model``; ``FLIP_Z_AXIS=True`` is ignored with a UserWarning.
-    """
-    warn_deprecated("adjust_brightness_per_slice", "correct_z_intensity_decay")
-    kwargs = _legacy_z_decay_kwargs(kwargs)
-    return correct_z_intensity_decay(*args, **kwargs)
 
 @ensure_float_and_restore_dtype
 def correct_z_intensity_decay(image, method='gamma', fit_model='exponential', final_gamma=0.8,
@@ -601,8 +525,7 @@ def _background_only_slices(image, p99, idx):
     sel = (p99[idx] <= b + _BG_MADS * mad) & (p99[idx] - b <= _BG_FRACTION * top)
     return idx[sel]
 
-def contrast_stretch_per_slice(image, in_min=None, in_max=None, flip_z=False, *,
-                               p_min_array=None, p_max_array=None, FLIP_Z_AXIS=None):
+def contrast_stretch_per_slice(image, in_min=None, in_max=None, flip_z=False):
     """
     Adjusts the intensity of each slice in a 3D image along the Z-axis using per-slice min/max intensity values.
 
@@ -613,34 +536,19 @@ def contrast_stretch_per_slice(image, in_min=None, in_max=None, flip_z=False, *,
         in_max (numpy.ndarray): Per-slice upper bound, in intensity units.
             None: each slice's own maximum.
         flip_z (bool): Reverse in_min / in_max along Z before applying them.
-        p_min_array, p_max_array, FLIP_Z_AXIS: deprecated names of in_min,
-            in_max and flip_z (FutureWarning, removed in eigenp_utils 0.1.0).
-            They were renamed because p_min elsewhere means a percentile.
 
     Returns:
         numpy.ndarray: A new 3D image array with adjusted intensities per slice,
         in [0, 1] for floats and [0, dtype max] for unsigned integers.
 
     Changed (R6-21, 2026-11): parameters renamed (in_min, in_max, flip_z).
+    Changed (0.1.0, 2026-12): removed deprecated `p_min_array`, `p_max_array`,
+    and `FLIP_Z_AXIS` aliases.
     """
-    renamed = (("in_min", in_min, "p_min_array", p_min_array),
-               ("in_max", in_max, "p_max_array", p_max_array),
-               ("flip_z", flip_z or None, "FLIP_Z_AXIS", FLIP_Z_AXIS))
-    values = []
-    for new, new_value, old, old_value in renamed:
-        if old_value is not None:
-            if new_value is not None:
-                raise TypeError(f"contrast_stretch_per_slice() got both {new!r} and its "
-                                f"deprecated alias {old!r}")
-            warn_deprecated(f"contrast_stretch_per_slice({old}=...)", f"{new}=...")
-            new_value = old_value
-        values.append(new_value)
-    p_min_array, p_max_array, flip = values
-
     # Validate inputs
     if not isinstance(image, np.ndarray) or image.ndim != 3:
         raise ValueError("Image must be a 3D numpy array.")
-    if p_min_array is None and p_max_array is None:
+    if in_min is None and in_max is None:
         raise ValueError("in_min and in_max are both None, no difference will be produced in the image")
 
     # Floats always map to [0, 1]: out_range='dtype' gives [-1, 1] for a float
@@ -653,26 +561,20 @@ def contrast_stretch_per_slice(image, in_min=None, in_max=None, flip_z=False, *,
     # Create an output image array
     adjusted_image = np.empty_like(image)
 
-    if flip:
-        if p_min_array is not None:
-            p_min_array = p_min_array[::-1]
-        if p_max_array is not None:
-            p_max_array = p_max_array[::-1]
+    if flip_z:
+        if in_min is not None:
+            in_min = in_min[::-1]
+        if in_max is not None:
+            in_max = in_max[::-1]
 
     # Apply contrast stretching slice by slice
     for i in range(num_slices):
-        # Use provided min/max or defaults (min/max of slice or image logic could be applied,
-        # but rescale_intensity handles "image" range if not specified.
-        # However, here we assume arrays are meant to define the range).
-
         # A missing bound defaults to the slice's own min / max.
-        in_range_min = p_min_array[i] if p_min_array is not None else np.nanmin(image[i])
-        in_range_max = p_max_array[i] if p_max_array is not None else np.nanmax(image[i])
-
-        # Construct in_range tuple
-        current_in_range = (in_range_min, in_range_max)
-
-        adjusted_image[i, :, :] = rescale_intensity(image[i, :, :], in_range=current_in_range, out_range=out_range)
+        in_range_min = in_min[i] if in_min is not None else np.nanmin(image[i])
+        in_range_max = in_max[i] if in_max is not None else np.nanmax(image[i])
+        adjusted_image[i, :, :] = rescale_intensity(
+            image[i, :, :], in_range=(in_range_min, in_range_max), out_range=out_range
+        )
 
     return adjusted_image
 
@@ -753,20 +655,6 @@ def check_z_axis_orientation(img, channel=None, return_image=True):
         return img, FLAG
     else:
         return FLAG
-
-
-def test_z_axis_orientation(img, channel=None, return_image=True):
-    """Deprecated alias of `check_z_axis_orientation` (FutureWarning; removed in eigenp_utils 0.1.0).
-
-    The ``test_`` prefix made pytest collect this library function as a test
-    whenever a test module imported it under its own name.
-    """
-    warn_deprecated("test_z_axis_orientation", "check_z_axis_orientation")
-    return check_z_axis_orientation(img, channel=channel, return_image=return_image)
-
-
-# Do not let pytest collect the deprecated alias in modules that import it
-test_z_axis_orientation.__test__ = False
 
 
 def _tshrinkage(x, thresh):

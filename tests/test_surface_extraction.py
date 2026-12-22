@@ -4,7 +4,6 @@ from scipy import ndimage
 
 from eigenp_utils.surface_extraction import (
     adjust_mask_location,
-    dask_extract_surface,
     crop_edges,
     expand_surface_z,
     extract_surface,
@@ -811,11 +810,13 @@ def test_adjust_mask_location_prints_nothing(capsys):
         adjust_mask_location(mask, translation=(1, 0, 0))
 
 
-def test_dask_extract_surface_is_deprecated():
-    """R7-15 / D08: the dask_extract_surface stub warns that it will be removed in 0.1.0.
+def test_dask_extract_surface_removed():
+    """Verify the deprecated dask_extract_surface stub was removed in 0.1.0.
 
-    Strategy: call the stub.
-    Expected outcome: a FutureWarning naming 0.1.0 and extract_surface_tiled; returns None.
+    Strategy: inspect ``eigenp_utils.surface_extraction``.
+    Expected outcome: ``dask_extract_surface`` is absent while ``extract_surface_tiled`` exists.
     """
-    with pytest.warns(FutureWarning, match=r"0\.1\.0.*extract_surface_tiled"):
-        assert dask_extract_surface() is None
+    import eigenp_utils.surface_extraction as se
+
+    assert not hasattr(se, "dask_extract_surface")
+    assert callable(se.extract_surface_tiled)

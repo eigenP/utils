@@ -10,9 +10,9 @@ any other import error propagates unchanged, so a genuine bug is not hidden.
 Submodules are attributes too (``eigenp_utils.image_io`` imports
 :mod:`eigenp_utils.image_io` on first access, with the same install hint).
 
-Deprecated names (``hist_imshow``, ``numpy_to_stczyx_xarray``) stay importable
-but are not in ``__all__``. ``from eigenp_utils import *`` imports every module
-in ``__all__`` and therefore needs the ``image-analysis`` extra.
+Deprecated top-level names (``hist_imshow``, ``numpy_to_stczyx_xarray``) were
+removed in 0.1.0. ``from eigenp_utils import *`` imports every module in
+``__all__`` and therefore needs the ``image-analysis`` extra.
 
 Changed (D06, 2026-11): lazy attributes instead of eager ``try: ... except
 ImportError: pass`` blocks, which silently dropped a whole group of functions
@@ -102,14 +102,7 @@ _PUBLIC = {
     "surface_extraction": ("extract_surface", "extract_surface_tiled"),
 }
 
-# Deprecated: importable (they warn when called), not in __all__.
-_DEPRECATED = {
-    "hist_imshow": "plotting_utils",
-    "numpy_to_stczyx_xarray": "image_io",
-}
-
 _LAZY = {name: mod for mod, names in _PUBLIC.items() for name in names}
-_LAZY.update(_DEPRECATED)
 
 __all__ = [name for names in _PUBLIC.values() for name in names]
 
@@ -180,10 +173,9 @@ def __getattr__(name):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod = _import(name, module)
     value = getattr(mod, name)
-    if name not in _DEPRECATED:
-        globals()[name] = value  # cache; deprecated names stay on the slow path
+    globals()[name] = value
     return value
 
 
 def __dir__():
-    return sorted(set(globals()) | set(__all__) | set(_DEPRECATED))
+    return sorted(set(globals()) | set(__all__))
