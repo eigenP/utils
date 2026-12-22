@@ -100,7 +100,6 @@ from matplotlib.lines import Line2D
 import re
 from .plotting_utils import get_nice_number
 from .stats import robust_standardize
-from ._conventions import warn_deprecated
 from ._triku import build_knn_adjacency, triku_scores
 
 logger = logging.getLogger(__name__)
@@ -4437,7 +4436,6 @@ def annotate_clusters_by_markers(
     cell_type_negative_markers_dict: Optional[Dict[str, Sequence[str]]] = None,
     layer: Optional[str] = None,
     use_raw: bool = True,
-    beta: float = None,  # Deprecated
     min_markers: int = 1,
     normalize_scores: bool = True,
     write_to_obs: bool = True,
@@ -4480,14 +4478,8 @@ def annotate_clusters_by_markers(
         `consensus_frac` is the fraction of the cluster's cells whose own best type is the
         assigned type.
 
-    Changed (D08, 2026-11): passing the ignored `beta` emits a FutureWarning (removal in
-    eigenp_utils 0.1.0); it was a DeprecationWarning.
+    Changed (0.1.0, 2026-12): removed deprecated unused `beta` parameter.
     """
-    if beta is not None:
-        warn_deprecated(
-            "The `beta` parameter of annotate_clusters_by_markers (ignored: the "
-            "confidence score is parameter-free)"
-        )
 
     # Get per-cell scores S only if not provided
     if scores is None:
@@ -4661,7 +4653,6 @@ def sweep_leiden_and_annotate(
     use_raw: bool = True,
     normalize_scores: bool = True,
     min_markers: int = 1,
-    beta: float = None,  # Deprecated
     leiden_key_prefix: str = "leiden",
     score_method: Literal[
         "scanpy",
@@ -4682,6 +4673,7 @@ def sweep_leiden_and_annotate(
     Changed (D07, 2026-11): messages that used to be printed go to the
     ``eigenp_utils.single_cell`` logger (INFO/DEBUG; configure logging to see them);
     those the user can act on are UserWarnings.
+    Changed (0.1.0, 2026-12): removed deprecated unused `beta` parameter.
     """
     if not neighbors_already_computed and "connectivities" not in adata.obsp:
         raise ValueError(
@@ -4738,7 +4730,6 @@ def sweep_leiden_and_annotate(
             use_raw=use_raw,
             normalize_scores=False,  # Already normalized if requested
             min_markers=min_markers,
-            beta=beta,
             write_to_obs=True,
             obs_prefix=key,
             scores=S,  # <- reuse

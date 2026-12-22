@@ -32,7 +32,7 @@ from scipy.interpolate import RegularGridInterpolator
 from skimage.filters import median
 from skimage.morphology import disk
 
-from ._conventions import check_zyx_input, warn_deprecated
+from ._conventions import check_zyx_input
 
 #: Default lateral patch size of `best_focus_image`, in pixels
 DEFAULT_PATCH_SIZE = 32
@@ -151,7 +151,7 @@ def _get_fractional_peak(score_matrix):
     return idx.astype(np.float32) + delta
 
 
-def best_focus_image(image_or_path, patch_size=None, return_heightmap=False, test=None):
+def best_focus_image(image_or_path, patch_size=None, return_heightmap=False):
     """
     Extended depth of focus via local focus scoring and weighted subpixel patch blending.
     Dimension order expected: ZYX
@@ -165,23 +165,19 @@ def best_focus_image(image_or_path, patch_size=None, return_heightmap=False, tes
 
     Returns the fused (Y, X) image as float32 whatever the input dtype (cast it back
     if needed; Catmull-Rom interpolation between slices can exceed the input
-    range), and the float32 height map when requested. `test` is deprecated and
-    unused.
+    range), and the float32 height map when requested.
 
     Changed (D24, R7-08, 2026-11): the default patch size is a fixed 32 px capped at
     min(Y, X); it was min(Y, X) // 10 (at least 3), which tied the focus resolution
     to the field of view, so a crop and the full image disagreed on the same pixels.
 
-    Changed (D08, R7-15, 2026-11): passing `test` emits a FutureWarning; it will be
-    removed in eigenp_utils 0.1.0.
+    Changed (0.1.0, 2026-12): removed deprecated unused `test` parameter.
 
     Changed (D31, 2026-11): an xarray.DataArray with more than 3 dims (e.g. the
     STCZYX output of load_image) raises TypeError; select one image with
     ``eigenp_utils.image_io.to_zyx`` first. 2-D / 3-D DataArrays work as before.
     """
     check_zyx_input(image_or_path, "best_focus_image")
-    if test is not None:
-        warn_deprecated("best_focus_image(test=...)")
 
     # 1. Load the image
     if isinstance(image_or_path, (str, os.PathLike)):

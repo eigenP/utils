@@ -171,15 +171,15 @@ def _blob_scene(shape, n, seed):
 
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_estimate_drift_zyx_chains_into_apply_subpixel_drift_correction(ndim):
-    """``estimate_drift(order='zyx')`` output is the shift ``apply_subpixel_drift_correction`` takes.
+    """Default ``estimate_drift`` output chains directly into ``apply_subpixel_drift_correction``.
 
     Strategy: move a spot scene by 6 random subpixel motions (|d| <= 4 px; 2D
-    and 3D), estimate the correction with ``order='zyx'``, apply it, and
-    re-estimate the drift between the reference and the corrected frame.
+    and 3D), estimate the correction with default array-axis order (``'zyx'``),
+    apply it, and re-estimate the residual drift.
     Expected outcome: the correction is the negative of the motion (no axis
-    swap, no sign flip) and the RMS residual drift after applying it is
-    <= 0.1 px. Negative control (2D): the legacy 'xy' order fed into the same
-    chain swaps the axes and leaves a residual > 0.5 px.
+    swap, no sign flip) and the RMS residual drift is <= 0.1 px. Negative
+    control (2D): swapping the axes breaks alignment (residual > 0.5 px), and
+    the removed legacy ``order='xy'`` raises ValueError.
     """
     from scipy.ndimage import shift as nd_shift
 
@@ -192,13 +192,15 @@ def test_estimate_drift_zyx_chains_into_apply_subpixel_drift_correction(ndim):
         motion = rng.uniform(-4, 4, ndim)
         ref = _blob_scene(shape, 12, k)
         moved = nd_shift(ref, motion, order=3, mode="nearest")
-        corr = np.asarray(estimate_drift(ref, moved, order="zyx"))
+        corr = np.asarray(estimate_drift(ref, moved))
         np.testing.assert_allclose(corr, -motion, atol=0.1)
         fixed = apply_subpixel_drift_correction(moved, corr)
-        residuals.append(estimate_drift(ref, fixed, order="zyx"))
+        residuals.append(estimate_drift(ref, fixed))
         if ndim == 2:
-            swapped = apply_subpixel_drift_correction(moved, estimate_drift(ref, moved, order="xy"))
-            wrong.append(estimate_drift(ref, swapped, order="zyx"))
+            swapped = apply_subpixel_drift_correction(moved, corr[::-1])
+            wrong.append(estimate_drift(ref, swapped))
+            with pytest.raises(ValueError, match="order"):
+                estimate_drift(ref, moved, order="xy")
     assert float(np.sqrt(np.mean(np.square(residuals)))) <= 0.1
     if ndim == 2:
         assert float(np.sqrt(np.mean(np.square(wrong)))) > 0.5

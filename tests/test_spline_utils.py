@@ -692,18 +692,18 @@ def test_calculate_spline_length_warns_on_ambiguous_square_arrays():
         calculate_spline_length(list(P))
 
 
-def test_calculate_spline_length_resolution_is_deprecated():
-    """R8-18 / D08: resolution= is a deprecated alias of pixel_sizes= (FutureWarning, 0.1.0)."""
+def test_calculate_spline_length_resolution_removed():
+    """Verify deprecated `resolution=` alias was removed in 0.1.0 and positional `pixel_sizes` works.
+
+    Strategy: pass `pixel_sizes` positionally and attempt the removed `resolution=` keyword.
+    Expected outcome: positional call returns 20.0 without warnings; `resolution=` raises TypeError.
+    """
     line = [np.linspace(0, 10, 11), np.zeros(11), np.zeros(11)]
-    with pytest.warns(FutureWarning, match=r"resolution.*0\.1\.0.*pixel_sizes"):
-        length = calculate_spline_length(line, resolution=[2.0, 1.0, 1.0])
-    assert length == pytest.approx(20.0)
-    # Positional use of the second argument is pixel_sizes and does not warn
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert calculate_spline_length(line, [2.0, 1.0, 1.0]) == pytest.approx(20.0)
-    with pytest.raises(TypeError, match="both"):
-        calculate_spline_length(line, pixel_sizes=[1, 1, 1], resolution=[1, 1, 1])
+    with pytest.raises(TypeError, match="resolution"):
+        calculate_spline_length(line, resolution=[2.0, 1.0, 1.0])
 
 
 def test_calculate_vector_difference_resamples_equal_length_inputs():

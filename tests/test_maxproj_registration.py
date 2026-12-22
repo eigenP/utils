@@ -383,25 +383,19 @@ def test_drift_edge_object():
     frame1 = _create_square_frame_noisy(shape, (10, 64), (10, 10), intensity=1.0, noise_level=0.2)
     frame2 = _create_square_frame_noisy(shape, (10, 84), (10, 10), intensity=1.0, noise_level=0.2)
 
-    est = estimate_drift(frame1, frame2, order="xy")
-    np.testing.assert_allclose(est, np.array([-20.0, 0.0]), atol=1.0)
+    est = estimate_drift(frame1, frame2)
+    np.testing.assert_allclose(est, np.array([0.0, -20.0]), atol=1.0)
 
 
-def test_estimate_drift_return_ccm():
-    """estimate_drift(return_ccm=True) warns (deprecated, D08) and returns the same shift plus a finite map."""
+def test_estimate_drift_return_ccm_removed():
+    """Verify deprecated return_ccm parameter was removed from estimate_drift in 0.1.0.
+
+    Strategy: call estimate_drift with return_ccm=True.
+    Expected outcome: raises TypeError for unexpected keyword argument.
+    """
     base = _blob_scene(H=64, W=64, sigma=3.0)
-    f1 = base * 200.0
-    f2 = shift(base, (3.0, -2.0), order=3, mode="nearest") * 200.0
-
-    shift_only = estimate_drift(f1, f2, order="xy")
-    with pytest.warns(FutureWarning, match=r"return_ccm.*0\.1\.0"):
-        shift_with_ccm, ccm = estimate_drift(f1, f2, return_ccm=True, order="xy")
-
-    np.testing.assert_array_equal(shift_with_ccm, shift_only)
-    assert ccm.shape == (2, f1.shape[0])
-    assert np.isrealobj(ccm)
-    assert np.all(np.isfinite(ccm))
-    assert float(ccm.max()) > float(ccm.mean())
+    with pytest.raises(TypeError, match="return_ccm"):
+        estimate_drift(base, base, return_ccm=True)
 
 
 def test_apply_drift_correction_edge():
@@ -499,7 +493,7 @@ def test_estimate_drift_with_camera_offset():
     f1 = base * 300
     f2 = shift(base, (4.0, -3.0), order=3, mode="nearest") * 300
     for offset in (0, 1000):
-        np.testing.assert_allclose(estimate_drift(f1 + offset, f2 + offset, order="xy"), [3.0, -4.0], atol=0.1)
+        np.testing.assert_allclose(estimate_drift(f1 + offset, f2 + offset), [-4.0, 3.0], atol=0.1)
 
 
 def test_compute_drift_trajectory_defaults_and_short_axes():
@@ -619,32 +613,31 @@ def test_estimate_drift_zyx_chains_into_apply_subpixel_drift_correction():
 
 
 def test_estimate_drift_zero_drift():
-    """D22 (-): identical frames give |d| < 1e-3 on both axes, in both orders."""
+    """Verify identical 2D frames yield |d| < 1e-3 in both 'zyx' (default) and 'yx' orders."""
     f1, _ = _drift_pair(0.0, 0.0)
-    assert np.all(np.abs(estimate_drift(f1, f1.copy(), order="zyx")) < 1e-3)
-    assert np.all(np.abs(estimate_drift(f1, f1.copy(), order="xy")) < 1e-3)
+    assert np.all(np.abs(estimate_drift(f1, f1.copy())) < 1e-3)
+    assert np.all(np.abs(estimate_drift(f1, f1.copy(), order="yx")) < 1e-3)
 
 
-def test_estimate_drift_order_default_warns_and_xy_is_reversed_zyx():
-    """D22: without order= the result is (x, y) with a FutureWarning; 'xy' is 'zyx' reversed.
+def test_estimate_drift_order_default_is_zyx_and_yx_matches():
+    """Verify 0.1.0 default order is 'zyx' (no warning), matches 'yx' on 2D, and rejects 'xy'.
 
-    Expected outcome: the default warns (naming 'zyx' and 0.1.0) and equals order='xy';
-    explicit orders do not warn; an unknown order raises ValueError.
+    Strategy: estimate a known (2.3, -4.6) 2D motion with default, 'zyx', and 'yx' orders.
+    Expected outcome: all three return [-2.3, 4.6] without warnings; legacy 'xy' raises ValueError.
     """
-    f1, f2 = _drift_pair(2.3, -4.6)
-    with pytest.warns(FutureWarning, match=r"zyx.*0\.1\.0"):
-        d_default = estimate_drift(f1, f2)
     import warnings as _w
 
+    f1, f2 = _drift_pair(2.3, -4.6)
     with _w.catch_warnings():
         _w.simplefilter("error")
-        d_xy = estimate_drift(f1, f2, order="xy")
+        d_default = estimate_drift(f1, f2)
         d_zyx = estimate_drift(f1, f2, order="zyx")
-    np.testing.assert_array_equal(d_default, d_xy)
-    np.testing.assert_array_equal(d_xy, d_zyx[::-1])
-    np.testing.assert_allclose(d_zyx, [-2.3, 4.6], atol=0.1)
+        d_yx = estimate_drift(f1, f2, order="yx")
+    np.testing.assert_array_equal(d_default, d_zyx)
+    np.testing.assert_array_equal(d_default, d_yx)
+    np.testing.assert_allclose(d_default, [-2.3, 4.6], atol=0.1)
     with pytest.raises(ValueError, match="order"):
-        estimate_drift(f1, f2, order="yx")
+        estimate_drift(f1, f2, order="xy")
 
 
 def test_estimate_drift_uses_iterative_estimator():
@@ -654,7 +647,7 @@ def test_estimate_drift_uses_iterative_estimator():
     Tukey(alpha=0.1) window, as apply_drift_correction uses.
     """
     f1, f2 = _drift_pair(1.37, -2.81)
-    d = estimate_drift(f1, f2, order="zyx")
+    d = estimate_drift(f1, f2)
     wy = windows.tukey(f1.shape[0], alpha=0.1).astype(np.float32)
     wx = windows.tukey(f1.shape[1], alpha=0.1).astype(np.float32)
     ey = estimate_shift_1d_iterative(f1.max(axis=1), f2.max(axis=1), wy)
@@ -663,14 +656,14 @@ def test_estimate_drift_uses_iterative_estimator():
 
 
 def test_estimate_drift_3d_frames_zyx():
-    """D22: order='zyx' accepts 3D frames and returns (dz, dy, dx); order='xy' rejects them."""
+    """Verify default/'zyx' accepts 3D frames returning (dz, dy, dx), while 'yx' rejects 3D."""
     zz, yy, xx = np.mgrid[:24, :40, :40]
     vol = np.exp(-((zz - 12) ** 2 + (yy - 20) ** 2 + (xx - 18) ** 2) / (2 * 2.5**2)).astype(np.float32)
     moved = shift(vol, (1.5, -2.0, 0.75), order=3, mode="nearest")
-    d = estimate_drift(vol, moved, order="zyx")
+    d = estimate_drift(vol, moved)
     np.testing.assert_allclose(d, [-1.5, 2.0, -0.75], atol=0.1)
     with pytest.raises(ValueError, match="2D"):
-        estimate_drift(vol, moved, order="xy")
+        estimate_drift(vol, moved, order="yx")
 
 
 def _jump_projections():
@@ -757,21 +750,166 @@ def test_max_step_is_validated():
         compute_drift_trajectory([projs], shape_limit=(100,), max_step=ok, progress=False)
 
 
-def test_apply_subpixel_drift_correction_shift_keyword_and_drift_alias():
-    """R7-03: the parameter is `shift`; `drift=` is a deprecated keyword alias.
+def test_apply_subpixel_drift_correction_shift_and_int_clamping():
+    """Verify `shift` works positionally/by keyword, `drift=` is removed, and uint8 output clamps.
 
-    Expected outcome: positional, shift= and drift= give identical output; drift=
-    emits a FutureWarning naming 'shift=' that points at this file; passing both
-    or neither raises TypeError.
+    Strategy: apply fractional shifts to float and sharp-edge uint8 images, plus exact zero shift.
+    Expected outcome: positional and keyword match; `drift=` raises TypeError; exact zero shift
+    returns an equal copy; uint8 ringing is clamped without wrap-around.
     """
     img = gaussian_filter(np.random.default_rng(0).random((32, 32)), 2)
     ref = apply_subpixel_drift_correction(img, (1.5, -0.5))
     np.testing.assert_array_equal(apply_subpixel_drift_correction(img, shift=(1.5, -0.5)), ref)
-    with pytest.warns(FutureWarning, match="shift=") as rec:
-        out = apply_subpixel_drift_correction(img, drift=(1.5, -0.5))
-    assert rec[0].filename == __file__
-    np.testing.assert_array_equal(out, ref)
-    with pytest.raises(TypeError):
-        apply_subpixel_drift_correction(img, (1, 1), drift=(1, 1))
+    with pytest.raises(TypeError, match="drift"):
+        apply_subpixel_drift_correction(img, drift=(1.5, -0.5))
     with pytest.raises(TypeError):
         apply_subpixel_drift_correction(img)
+
+    zero_out = apply_subpixel_drift_correction(img, (0.0, 0.0))
+    np.testing.assert_array_equal(zero_out, img)
+    assert zero_out is not img
+
+    edge = np.zeros((64, 64), dtype=np.uint8)
+    edge[20:44, 20:44] = 255
+    shifted = apply_subpixel_drift_correction(edge, (-0.5, -0.5))
+    assert shifted.dtype == np.uint8
+    assert int(shifted[:15, :].max()) < 5
+    assert int(shifted[22:42, 22:42].min()) > 235
+
+
+# --- Global / median-reference registration (O(1) bounded error) ---
+
+
+def test_median_reference_bounds_oscillation_error():
+    """Global median-reference registration bounds periodic-motion drift error to O(1).
+
+    Strategy: synthesize 5 cycles (50 frames, A=3.0 px) of circular motion on the
+    camera image and register with reference='median' (reverse_time='both').
+    Expected outcome: max cycle-endpoint error < 0.15 px across all cycles, and
+    the final cycle error is not worse than the first cycle by > 0.05 px (no O(T) walk).
+    """
+    import warnings as _w
+
+    n_cycles, period, amplitude, size = 5, 10, 3.0, 256
+    try:
+        scene = data.camera()
+    except Exception:
+        scene = transform.resize(data.checkerboard(), (512, 512), preserve_range=True).astype(np.uint8)
+    scene = scene.astype(np.float32)
+
+    H, W = scene.shape
+    cy, cx = H // 2, W // 2
+    half_sz = size // 2
+    n_frames = n_cycles * period
+    video = np.zeros((n_frames, size, size), dtype=np.uint8)
+    gt_corr = np.zeros((n_frames, 2), dtype=np.float64)
+
+    for t in range(n_frames):
+        angle = 2 * np.pi * t / period
+        dx = amplitude * np.sin(angle)
+        dy = amplitude * np.cos(angle)
+        shifted = shift(scene, shift=(dy, dx), order=3, mode="reflect")
+        video[t] = shifted[cy - half_sz : cy + half_sz, cx - half_sz : cx + half_sz].astype(np.uint8)
+        gt_corr[t] = (-dy, -dx)
+    gt_corr -= gt_corr[0]
+
+    with _w.catch_warnings():
+        _w.simplefilter("error", RuntimeWarning)
+        _, table = apply_drift_correction(
+            video, method="subpixel", reverse_time="both", reference="median", progress=False
+        )
+
+    cycle_errs = [
+        max(
+            abs(float(table.loc[i * period, "cum_dy"]) - gt_corr[i * period, 0]),
+            abs(float(table.loc[i * period, "cum_dx"]) - gt_corr[i * period, 1]),
+        )
+        for i in range(1, n_cycles)
+    ]
+    assert max(cycle_errs) < 0.15, f"Median reference oscillation endpoint errors: {cycle_errs}"
+    assert cycle_errs[-1] <= cycle_errs[0] + 0.05, f"Error grew with T: {cycle_errs}"
+
+
+def test_median_reference_large_linear_drift():
+    """Stage-1 coarse init prevents median-template collapse under large linear drift.
+
+    Strategy: drift a Gaussian blob scene by (1.0, 1.0) px/frame over 25 frames (24 px total),
+    exceeding the blob width, and run reference='median' with RuntimeWarning as error.
+    Expected outcome: no RuntimeWarning from all-NaN columns; max cumulative error < 0.15 px;
+    step increments d* match np.diff(cum_d*).
+    """
+    import warnings as _w
+
+    n_frames = 25
+    video, _ = _make_drifting_gaussian(n_frames=n_frames, shape=(128, 128), drift_per_frame=(1.0, 1.0), sigma=2.5)
+    t_idx = np.arange(n_frames, dtype=np.float64)
+
+    with _w.catch_warnings():
+        _w.simplefilter("error", RuntimeWarning)
+        corrected, table = apply_drift_correction(
+            video, method="subpixel", reference="median", progress=False
+        )
+
+    assert np.max(np.abs(table["cum_dy"].to_numpy() - (-t_idx))) < 0.15
+    assert np.max(np.abs(table["cum_dx"].to_numpy() - (-t_idx))) < 0.15
+    assert table["cum_dx"].iloc[0] == 0.0 and table["cum_dy"].iloc[0] == 0.0
+    np.testing.assert_allclose(
+        table["dx"].to_numpy()[1:], np.diff(table["cum_dx"].to_numpy()), atol=1e-5
+    )
+    assert _measure_centroid_rmse(corrected) < 0.1
+
+
+def test_integer_reference_and_reverse_median_anchor():
+    """Integer reference anchors at the chosen frame; reverse median mode anchors at T-1.
+
+    Strategy: drift a Gaussian blob by (0.5, -0.75) px/frame over 10 frames; register with
+    reference=4 (forward) and reference='median', reverse_time=True.
+    Expected outcome: exact zero cumulative shift at frame 4 and frame 9 respectively,
+    and accurate recovery of all relative shifts (< 0.15 px error).
+    """
+    n_frames = 10
+    dy, dx = 0.5, -0.75
+    video, _ = _make_drifting_gaussian(n_frames=n_frames, shape=(96, 96), drift_per_frame=(dy, dx), sigma=2.5)
+    t_idx = np.arange(n_frames, dtype=np.float64)
+
+    _, tbl_k = apply_drift_correction(video, method="subpixel", reference=4, progress=False)
+    assert tbl_k.loc[4, "cum_dx"] == 0.0 and tbl_k.loc[4, "cum_dy"] == 0.0
+    np.testing.assert_allclose(tbl_k["cum_dy"].to_numpy(), -dy * (t_idx - 4), atol=0.15)
+    np.testing.assert_allclose(tbl_k["cum_dx"].to_numpy(), -dx * (t_idx - 4), atol=0.15)
+
+    _, tbl_rev = apply_drift_correction(
+        video, method="subpixel", reverse_time=True, reference="median", progress=False
+    )
+    assert tbl_rev["cum_dx"].iloc[-1] == 0.0 and tbl_rev["cum_dy"].iloc[-1] == 0.0
+    np.testing.assert_allclose(tbl_rev["cum_dy"].to_numpy(), -dy * (t_idx - (n_frames - 1)), atol=0.15)
+    np.testing.assert_allclose(tbl_rev["cum_dx"].to_numpy(), -dx * (t_idx - (n_frames - 1)), atol=0.15)
+
+
+def test_trajectory_validation_and_stczyx_dataarray_guards():
+    """Verify invalid reference/mode/n_refine raise ValueError and high-dim DataArrays raise TypeError.
+
+    Strategy: pass out-of-range/bool/unknown reference values, invalid mode, invalid n_refine,
+    and synthetic 4D/5D xarray DataArrays to the registration entry points.
+    Expected outcome: ValueError for invalid trajectory args; TypeError for STCZYX DataArrays.
+    """
+    prof = _two_peak_profile(64)
+    projs = [np.stack([prof] * 4)]
+
+    for bad_ref in (-1, 4, True, "mean", 1.5):
+        with pytest.raises(ValueError, match="reference"):
+            compute_drift_trajectory(projs, reference=bad_ref, progress=False)
+    with pytest.raises(ValueError, match="mode"):
+        compute_drift_trajectory(projs, mode="sideways", progress=False)
+    for bad_n in (0, -2, True, 1.5):
+        with pytest.raises(ValueError, match="n_refine"):
+            compute_drift_trajectory(projs, n_refine=bad_n, progress=False)
+
+    xr = pytest.importorskip("xarray")
+    da4 = xr.DataArray(np.zeros((1, 2, 8, 8), dtype=np.float32), dims=("C", "Z", "Y", "X"))
+    da5 = xr.DataArray(np.zeros((1, 2, 2, 8, 8), dtype=np.float32), dims=("S", "T", "Z", "Y", "X"))
+    with pytest.raises(TypeError):
+        estimate_drift(da4, da4)
+    with pytest.raises(TypeError):
+        apply_subpixel_drift_correction(da4, (0, 0, 0))
+    with pytest.raises(TypeError, match="DataArray"):
+        apply_drift_correction(da5, progress=False)

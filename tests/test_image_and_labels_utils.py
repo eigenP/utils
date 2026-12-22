@@ -123,20 +123,15 @@ def test_voronoi_otsu_intensity_scale_invariance():
     assert np.array_equal(labels_base > 0, labels_scaled > 0)
 
 
-def test_voronoi_otsu_deprecated_spacing_matches_pixel_sizes():
-    """Verify deprecated `spacing` tuple parameter emits `FutureWarning` and matches `pixel_sizes`.
+def test_voronoi_otsu_spacing_alias_removed():
+    """Verify deprecated `spacing=` alias was removed from voronoi_otsu_labeling in 0.1.0.
 
-    Strategy: segment a 3D blob volume with `spacing=(2.0, 0.5, 0.5)` and with
-    `pixel_sizes={'Z': 2.0, 'Y': 0.5, 'X': 0.5}`.
-    Expected outcome: `spacing` emits a `FutureWarning` naming 0.1.0 (D08; it was a
-    `DeprecationWarning`, hidden when attributed to library code) and yields the
-    exact same label array as `pixel_sizes`.
+    Strategy: call `voronoi_otsu_labeling` with `spacing=(2.0, 0.5, 0.5)`.
+    Expected outcome: raises TypeError for unexpected keyword argument `spacing`.
     """
     vol = _blob_volume((10, 30, 30), [(5, 15, 15)], sigma=(1.0, 3.0, 3.0))
-    with pytest.warns(FutureWarning, match=r"spacing.*0\.1\.0.*pixel_sizes"):
-        a = voronoi_otsu_labeling(vol, 1, 1, spacing=(2.0, 0.5, 0.5))
-    b = voronoi_otsu_labeling(vol, 1, 1, pixel_sizes={"Z": 2.0, "Y": 0.5, "X": 0.5})
-    np.testing.assert_array_equal(a, b)
+    with pytest.raises(TypeError, match="spacing"):
+        voronoi_otsu_labeling(vol, 1, 1, spacing=(2.0, 0.5, 0.5))
 
 
 def test_voronoi_keeps_nuclei_in_thin_stacks_and_at_borders():
@@ -2026,12 +2021,11 @@ def _ramp_and_grid():
 
 
 def test_surface_normal_sampling_interpolation_vocabulary():
-    """R7-10: interpolation takes 'nearest' | 'linear' | 'cubic'; 'bicubic' is deprecated; others raise.
+    """Verify interpolation accepts 'nearest' | 'linear' | 'cubic' and rejects 'bicubic' and unknown names.
 
     Strategy: sample a Z ramp 0.3 voxel either side of a flat surface.
-    Expected outcome: 'linear' and 'cubic' give [97, 100, 103] (they silently fell
-    back to 'nearest' = 100 before); 'bicubic' warns (FutureWarning) and equals
-    'cubic'; an unknown name raises ValueError.
+    Expected outcome: 'nearest' returns 100; 'linear' and 'cubic' return [97, 100, 103];
+    removed 'bicubic' and unknown names raise ValueError.
     """
     ramp, grid = _ramp_and_grid()
     kw = dict(thickness=0.6, num_steps=3, pixel_sizes=ISO_3D)
@@ -2040,13 +2034,9 @@ def test_surface_normal_sampling_interpolation_vocabulary():
     for method in ("linear", "cubic"):
         out = sample_intensity_along_surface_normals(ramp, grid, interpolation=method, **kw)
         np.testing.assert_allclose(out[1, 1, :], [97.0, 100.0, 103.0], atol=1e-2)
-    with pytest.warns(FutureWarning, match=r"bicubic.*0\.1\.0.*cubic"):
-        legacy = sample_intensity_along_surface_normals(ramp, grid, interpolation="bicubic", **kw)
-    np.testing.assert_array_equal(
-        legacy, sample_intensity_along_surface_normals(ramp, grid, interpolation="cubic", **kw)
-    )
-    with pytest.raises(ValueError, match="interpolation"):
-        sample_intensity_along_surface_normals(ramp, grid, interpolation="spline", **kw)
+    for bad in ("bicubic", "spline"):
+        with pytest.raises(ValueError, match="interpolation"):
+            sample_intensity_along_surface_normals(ramp, grid, interpolation=bad, **kw)
 
 
 def test_surface_normal_sampling_cval_and_thin_grid():
@@ -2160,22 +2150,33 @@ def test_optimized_entire_labels_touching_mask_without_isin_matches_reference():
     np.testing.assert_array_equal(out, labels * np.isin(labels, touching))
 
 
-@pytest.mark.parametrize(
-    "call",
-    [
-        lambda: create_ellipsoid_struct(2.0, spacing=(1.0, 1.0, 1.0)),
-        lambda: create_ellipsoid_struct(2.0, (1.0, 1.0, 1.0)),
-        lambda: generate_morphological_surface_mask(np.ones((6, 6, 6), bool), spacing=(1.0, 1.0, 1.0)),
-        lambda: estimate_inter_label_distance(np.ones((4, 4, 4), int), spacing=(1.0, 1.0, 1.0)),
-    ],
-    ids=["ellipsoid_kw", "ellipsoid_positional", "surface_mask", "inter_label"],
-)
-def test_spacing_alias_is_deprecated(call):
-    """R8-18 / D08: `spacing=` (keyword or positional) is a deprecated alias of `pixel_sizes=`.
+def test_spacing_alias_removed_and_pixel_sizes_positional():
+    """Verify deprecated `spacing=` was removed in 0.1.0 and `pixel_sizes` is the 2nd positional arg.
 
-    Expected outcome: a FutureWarning naming spacing, 0.1.0 and pixel_sizes,
-    attributed to this test file (the caller), not to the library.
+    Strategy: call create_ellipsoid_struct, generate_morphological_surface_mask,
+    and estimate_inter_label_distance with `spacing=` (expect TypeError) and with
+    positional `pixel_sizes` (expect no warnings and equality with keyword form).
     """
-    with pytest.warns(FutureWarning, match=r"spacing.*0\.1\.0.*pixel_sizes") as rec:
-        call()
-    assert any(r.filename == __file__ for r in rec if issubclass(r.category, FutureWarning))
+    import warnings as _w
+
+    mask = np.ones((6, 6, 6), dtype=bool)
+    labels = np.ones((4, 4, 4), dtype=int)
+    ps = (1.0, 1.0, 1.0)
+    for fn, arg in (
+        (create_ellipsoid_struct, 2.0),
+        (generate_morphological_surface_mask, mask),
+        (estimate_inter_label_distance, labels),
+    ):
+        with pytest.raises(TypeError, match="spacing"):
+            fn(arg, spacing=ps)
+        with _w.catch_warnings():
+            _w.simplefilter("error")
+            pos = fn(arg, ps)
+            kw = fn(arg, pixel_sizes=ps)
+        if isinstance(pos, tuple):
+            for a, b in zip(pos, kw):
+                np.testing.assert_array_equal(a, b)
+        elif isinstance(pos, dict):
+            assert pos == kw
+        else:
+            np.testing.assert_array_equal(pos, kw)
