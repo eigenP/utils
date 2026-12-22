@@ -5378,9 +5378,12 @@ def test_iso_scatter_many_distinct_integers_stay_continuous():
     with pytest.warns(UserWarning, match="more than 64"):
         w = show_iso_scatter(X, Y, Z, color=rng.integers(0, 1000, 3000), figsize=(4, 4))
     assert w.is_continuous and not w.is_categorical
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    # Only the category-limit warning is checked: layout warnings (tight_layout
+    # with a 10-entry legend) depend on the fonts installed on the machine.
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
         w = show_iso_scatter(X, Y, Z, color=rng.integers(0, 10, 3000), figsize=(4, 4))
+    assert not [r for r in rec if "more than 64" in str(r.message)]
     assert w.is_categorical and len(w.unique_cats) == 10
 
 
