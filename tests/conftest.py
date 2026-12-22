@@ -1,4 +1,5 @@
 import os
+import shutil
 
 import pytest
 import matplotlib.pyplot as plt
@@ -18,6 +19,22 @@ except ImportError:
         if _SKIP_BROWSER_TESTS:
             pytest.skip(f"pytest-playwright is not installed ({_BROWSER_HINT})")
         raise RuntimeError(f"pytest-playwright is not installed ({_BROWSER_HINT})")
+else:
+    @pytest.fixture(scope="session")
+    def browser_type_launch_args(browser_type_launch_args, browser_type):
+        """Outside CI, fall back to an installed Google Chrome when Playwright's own
+        Chromium build is missing (sandboxes with Chrome preinstalled but no download
+        access). An explicit --browser-channel always wins; CI never falls back."""
+        args = dict(browser_type_launch_args)
+        if (
+            _SKIP_BROWSER_TESTS
+            and browser_type.name == "chromium"
+            and not {"channel", "executable_path"} & args.keys()
+            and not os.path.exists(browser_type.executable_path)
+            and (shutil.which("google-chrome") or shutil.which("google-chrome-stable"))
+        ):
+            args["channel"] = "chrome"
+        return args
 
 
 @pytest.hookimpl(hookwrapper=True)
