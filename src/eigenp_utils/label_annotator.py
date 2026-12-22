@@ -114,7 +114,7 @@ Design
 
 Requires numpy, anywidget, traitlets and matplotlib (colour names; all core
 dependencies; also works in marimo WASM). ``tifffile`` is imported lazily by
-``save``; DataArray input is unpacked by ``tnia_plotting_anywidgets``
+``save``; DataArray input is unpacked by ``_ortho_render``
 (imported only then).
 """
 
@@ -460,7 +460,7 @@ def _unpack(image, axes, colors, names, pixel_sizes):
     """
     if _is_dataarray(image):
         # imported lazily: only DataArray input needs it (xarray is then installed)
-        from .tnia_plotting_anywidgets import _viewer_input_from_xarray
+        from ._ortho_render import _viewer_input_from_xarray
 
         out, colors, names, pixel_sizes = _viewer_input_from_xarray(image, colors, names, pixel_sizes)
         spatial = "".join(d for d in "ZYX" if d in image.dims)

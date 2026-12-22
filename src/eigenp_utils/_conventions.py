@@ -657,11 +657,14 @@ def resolve_blending(colors, blending=None, *, stacklevel=2):
     """The blending mode for channels coloured by ``colors``; the single rule for ``blending=None``.
 
     An explicit ``blending`` is validated and returned (aliases 'add', 'max',
-    'min' accepted). For None: 'additive' when every channel is a plain
-    colour; 'maximum' when any channel is a colormap name (pixel-identical to
-    the historical default); 'minimum' when every colormap channel starts at
-    white (e.g. the I-series), whose maximum would be white everywhere. A mix
-    of white-start and dark-start colormaps keeps 'maximum' and warns.
+    'min' accepted). For None: 'additive' for plain colours and dark-start
+    colormaps; 'minimum' when every colormap channel starts at white (e.g. the
+    I-series), whose sum would wash out to white everywhere. A mix of
+    white-start and dark-start colormaps warns and returns 'additive'.
+
+    Changed (2026-12): ``blending=None`` defaults to 'additive' for dark-start
+    colormaps too (it previously selected 'maximum' whenever any channel was a
+    colormap name).
     """
     b = _check_blending(blending)
     if b is not None:
@@ -683,11 +686,11 @@ def resolve_blending(colors, blending=None, *, stacklevel=2):
         warnings.warn(
             f"Colormaps {[c for c, w in zip(cmaps, white) if w]} start at white and "
             f"{[c for c, w in zip(cmaps, white) if not w]} at a dark colour; with the default "
-            "'maximum' blending the white-start channels hide the others. Pass blending='minimum' "
+            "'additive' blending the white-start channels wash out the others. Pass blending='minimum' "
             "(white background) or use dark-start colormaps.",
             UserWarning, stacklevel=stacklevel + 1,
         )
-    return "maximum"
+    return "additive"
 
 
 def _is_single_colour(given):

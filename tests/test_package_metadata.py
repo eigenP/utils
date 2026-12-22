@@ -253,64 +253,125 @@ def _vol():
     return (rng.random((6, 24, 24)) * 1000).astype(np.uint16)
 
 
-def _tnia_plotting_3d():
-    sys.modules.pop("eigenp_utils.tnia_plotting_3d", None)
-    importlib.import_module("eigenp_utils.tnia_plotting_3d")
+def _hist_imshow():
+    import matplotlib.pyplot as plt
+    from eigenp_utils.plotting_utils import hist_imshow
 
-
-def _widget(**kw):
-    def run(tmp_path):
-        import matplotlib.pyplot as plt
-        from eigenp_utils.tnia_plotting_anywidgets import show_zyx_max_slice_interactive
-
-        try:
-            show_zyx_max_slice_interactive(_vol(), **kw)
-        finally:
-            plt.close("all")
-    return run
-
-
-def _iso_scatter(tmp_path):
     import numpy as np
-    from eigenp_utils.tnia_plotting_anywidgets import show_iso_scatter
-
-    x = np.arange(5.0)
-    show_iso_scatter(x, x, x, sxy=1.0, sz=2.0)
-
-
-def _slice_widget_colors(tmp_path):
-    from eigenp_utils.tnia_plotting_anywidgets import TNIASliceWidget
-
-    TNIASliceWidget(_vol(), colors=["lime"])
+    try:
+        hist_imshow(np.arange(16.0).reshape(4, 4))
+    finally:
+        plt.close("all")
 
 
-def _scatter(**kw):
+def _savefig_without_fig(tmp_path):
+    import matplotlib.pyplot as plt
+    from eigenp_utils.plotting_utils import savefig_svg
+
+    fig, ax = plt.subplots()
+    try:
+        savefig_svg(str(tmp_path / "x.svg"))
+    finally:
+        plt.close(fig)
+
+
+def _annotate_beta():
+    pytest.importorskip("scanpy")
+    import numpy as np
+    import pandas as pd
+    from anndata import AnnData
+    from eigenp_utils.single_cell import annotate_clusters_by_markers
+
+    X = np.array([[10.0, 0, 1], [0, 10.0, 1], [9.0, 0, 2], [8.0, 0, 1]])
+    adata = AnnData(X=X, obs=pd.DataFrame({"leiden": ["0", "1", "0", "0"]}, index=list("abcd")),
+                    var=pd.DataFrame(index=["CD3E", "CD19", "GAPDH"]))
+    adata.raw = adata
+    annotate_clusters_by_markers(adata, cluster_key="leiden", beta=2.0, score_method="binned",
+                                 cell_type_markers_dict={"T": ["CD3E"], "B": ["CD19"]})
+
+
+def _call(module, func, *args, **kwargs):
     def run(tmp_path):
-        import numpy as np
-        from eigenp_utils.tnia_plotting_anywidgets import TNIAScatterWidget
-
-        x = np.linspace(0.0, 10.0, 20)
-        TNIAScatterWidget(x, x, x, **kw)
+        f = getattr(importlib.import_module(f"eigenp_utils.{module}"), func)
+        a = [x() if callable(x) else x for x in args]
+        return f(*a, **kwargs)
     return run
+
+
+def _drift():
+    import numpy as np
+    from eigenp_utils.maxproj_registration import estimate_drift
+
+    a = _vol()[0].astype(float)
+    estimate_drift(a, np.roll(a, 1, axis=0), return_ccm=True, order="xy")
+
+
+def _spline_resolution():
+    import numpy as np
+    from eigenp_utils.spline_utils import calculate_spline_length
+
+    calculate_spline_length(np.array([[0.0, 1.0, 2.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+                            resolution=(1.0, 1.0, 1.0))
+
+
+def _bicubic():
+    import numpy as np
+    from eigenp_utils.image_and_labels_utils import sample_volume_plane
+
+    sample_volume_plane(_vol().astype(float), pixel_sizes=(1, 1, 1),
+                        p0_phys=np.array([3.0, 12.0, 12.0]), normal_phys=np.array([1.0, 0, 0]),
+                        u_range_um=(-2, 2), v_range_um=(-2, 2), u_res=4, v_res=4, method="bicubic")
+
+
+def _drift_default_order():
+    import numpy as np
+    from eigenp_utils.maxproj_registration import estimate_drift
+
+    a = _vol()[0].astype(float)
+    estimate_drift(a, np.roll(a, 1, axis=0))
 
 
 LEGACY = {
-    # Viewers (kept until the separate anywidgets 0.1.0 sweep lands)
-    "colors=": _widget(colors=["lime"]),
-    "sxy/sz": _widget(sxy=0.5, sz=1.0),
-    "x_s..z_s": _widget(x_s=3),
-    "x_t..z_t": _widget(x_t=3),
-    "IsoScatter sxy/sz": _iso_scatter,
-    "TNIASliceWidget(colors=)": _slice_widget_colors,
-    "TNIAScatterWidget x_s..z_s": _scatter(x_s=3.0),
-    "TNIAScatterWidget x_t..z_t": _scatter(x_t=2.0),
-    "tnia_plotting_3d": lambda tmp_path: _tnia_plotting_3d(),
+    # Plotting / I/O
+    "hist_imshow": lambda tmp_path: _hist_imshow(),
+    "numpy_to_stczyx_xarray": _call("image_io", "numpy_to_stczyx_xarray", _vol, "ZYX"),
+    "savefig_svg without fig": _savefig_without_fig,
+    # Intensity
+    "_my_clahe_": _call("clahe_equalize_adapthist", "_my_clahe_", lambda: _vol()[0]),
+    "adjust_gamma_per_slice": _call("intensity_rescaling", "adjust_gamma_per_slice", _vol),
+    "adjust_brightness_per_slice": _call("intensity_rescaling", "adjust_brightness_per_slice", _vol),
+    "test_z_axis_orientation": _call("intensity_rescaling", "test_z_axis_orientation", _vol),
+    "contrast_stretching(p_max=)": _call("intensity_rescaling", "contrast_stretching", _vol, p_max=99.0),
+    "normalize_image(upper_percentile=)": _call("intensity_rescaling", "normalize_image", _vol,
+                                                upper_percentile=99.0),
+    "contrast_stretching(p_min=)": _call("intensity_rescaling", "contrast_stretching", _vol, p_min=1.0),
+    "normalize_image(lower_percentile=)": _call("intensity_rescaling", "normalize_image", _vol,
+                                                lower_percentile=1.0),
+    "normalize_image(dtype=)": _call("intensity_rescaling", "normalize_image", _vol, dtype="float32"),
+    "contrast_stretch_per_slice(p_min_array=)": _call(
+        "intensity_rescaling", "contrast_stretch_per_slice", _vol,
+        p_min_array=[0] * 6, p_max_array=[1000] * 6),
+    "contrast_stretch_per_slice(FLIP_Z_AXIS=)": _call(
+        "intensity_rescaling", "contrast_stretch_per_slice", _vol,
+        in_min=[0] * 6, in_max=[1000] * 6, FLIP_Z_AXIS=True),
+    # Geometry
+    "dask_extract_surface": _call("surface_extraction", "dask_extract_surface"),
+    "best_focus_image(test=)": _call("extended_depth_of_focus", "best_focus_image", _vol, test=True),
+    "estimate_drift(return_ccm=)": lambda tmp_path: _drift(),
+    "estimate_drift default order ('xy')": lambda tmp_path: _drift_default_order(),
+    "apply_subpixel_drift_correction(drift=)": _call(
+        "maxproj_registration", "apply_subpixel_drift_correction", _vol, drift=(0.0, 0.0, 0.0)),
+    "spacing=": _call("image_and_labels_utils", "voronoi_otsu_labeling", _vol, spacing=(1, 1, 1)),
+    "calculate_spline_length(resolution=)": lambda tmp_path: _spline_resolution(),
+    "interpolation='bicubic'": lambda tmp_path: _bicubic(),
+    # Single cell
+    "annotate_clusters_by_markers(beta=)": lambda tmp_path: _annotate_beta(),
 }
 
 
 # deprecated on import: the warning points at the importing line (here importlib,
 # because the test imports through importlib.import_module)
-IMPORT_LEGACY = {"tnia_plotting_3d"}
+IMPORT_LEGACY = set()
 
 
 @pytest.mark.parametrize("name", list(LEGACY))

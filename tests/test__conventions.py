@@ -408,11 +408,11 @@ def test_channel_colormap_ramps_plain_colours_and_returns_named_colormaps():
 
 
 def test_resolve_blending_rule():
-    """Verify the ``blending=None`` rule (D04): additive for colours, maximum with a colormap, minimum when all start white.
+    """Verify the ``blending=None`` rule: additive for colours and dark colormaps, minimum when all start white.
 
     Strategy: colour-only, colour + dark colormap, all I-series, I-series +
     plain colour, I-series + viridis (mix), and an explicit alias.
-    Expected outcome: 'additive', 'maximum', 'minimum', 'minimum', 'maximum'
+    Expected outcome: 'additive', 'additive', 'minimum', 'minimum', 'additive'
     with a warning, and the canonical name of the alias.
     """
     import eigenp_utils.plotting_utils  # noqa: F401  (registers the I-series)
@@ -420,12 +420,13 @@ def test_resolve_blending_rule():
     assert starts_at_white("I Blue") and starts_at_white("Blues") and not starts_at_white("viridis")
     assert not starts_at_white("white")
     assert resolve_blending(["red", "lime"]) == "additive"
-    assert resolve_blending(["viridis", "lime"]) == "maximum"
+    assert resolve_blending(["viridis", "lime"]) == "additive"
     assert resolve_blending(["I Blue", "I Bordeaux"]) == "minimum"
     assert resolve_blending(["I Blue", "red"]) == "minimum"
     with pytest.warns(UserWarning, match="start at white"):
-        assert resolve_blending(["I Blue", "viridis"]) == "maximum"
+        assert resolve_blending(["I Blue", "viridis"]) == "additive"
     assert resolve_blending(["I Blue"], "max") == "maximum"
+    assert resolve_blending(["I Blue"], "additive") == "additive"
     with pytest.raises(ValueError, match="blending"):
         resolve_blending(["red"], "multiply")
 
@@ -494,7 +495,7 @@ def test_resolve_blending_mixed_warning_names_white_and_dark_colormaps(start_col
     """Verify the mixed white/dark warning lists each colormap on the correct side.
 
     Strategy: one white-start and one dark-start colormap plus a plain colour
-    (plain colours never count as colormaps). Expected outcome: 'maximum'; the
+    (plain colours never count as colormaps). Expected outcome: 'additive'; the
     message names the white-start map in the "start at white" list and the
     dark-start map in the "at a dark colour" list, and neither list contains
     the plain colour, so the user can tell which channel hides the others.
@@ -502,7 +503,7 @@ def test_resolve_blending_mixed_warning_names_white_and_dark_colormaps(start_col
     white = start_colour_cmaps((1.0, 1.0, 1.0))
     dark = start_colour_cmaps((0.0, 0.0, 0.0))
     with pytest.warns(UserWarning, match="start at white") as rec:
-        assert resolve_blending([white, dark, "red"]) == "maximum"
+        assert resolve_blending([white, dark, "red"]) == "additive"
     msg = str(rec[0].message)
     assert f"[{white!r}] start at white" in msg
     assert f"[{dark!r}] at a dark colour" in msg
