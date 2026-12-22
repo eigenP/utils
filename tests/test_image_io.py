@@ -15,7 +15,6 @@ from eigenp_utils.image_io import (  # noqa: E402
     get_stczyx_pixel_sizes,
     get_tiff_voxel_size,
     load_image,
-    numpy_to_stczyx_xarray,
     set_channel_info,
 )
 
@@ -254,19 +253,17 @@ def test_array_to_stczyx_xarray_validation_errors(image, kwargs, match):
         array_to_stczyx_xarray(image, **kwargs)
 
 
-def test_numpy_to_stczyx_xarray_is_deprecated_alias():
-    """Verify ``numpy_to_stczyx_xarray`` emits a ``FutureWarning`` naming 0.1.0 and matches the new API.
+def test_numpy_to_stczyx_xarray_removed():
+    """Verify deprecated ``numpy_to_stczyx_xarray`` alias was removed in 0.1.0.
 
-    Changed deliberately (D08): the warning was a ``DeprecationWarning``, hidden by default
-    when attributed to library code; it is now a visible ``FutureWarning``.
-    Expected outcome: the warning names ``array_to_stczyx_xarray`` and the removal version,
-    and the alias returns an identical ``DataArray``.
+    Strategy: inspect ``eigenp_utils.image_io`` and top-level ``eigenp_utils``.
+    Expected outcome: neither exposes ``numpy_to_stczyx_xarray``.
     """
-    arr = np.arange(3 * 10 * 20).reshape(3, 10, 20)
-    with pytest.warns(FutureWarning, match=r"will be removed in eigenp_utils 0\.1\.0; use array_to_stczyx_xarray"):
-        old = numpy_to_stczyx_xarray(arr, "CYX", channel_names=["a", "b", "c"])
-    new = array_to_stczyx_xarray(arr, "CYX", channel_names=["a", "b", "c"])
-    xr.testing.assert_identical(old, new)
+    import eigenp_utils
+    import eigenp_utils.image_io as image_io
+
+    assert not hasattr(image_io, "numpy_to_stczyx_xarray")
+    assert not hasattr(eigenp_utils, "numpy_to_stczyx_xarray")
 
 
 def test_array_to_stczyx_xarray_pixel_sizes_become_coords_and_attrs():

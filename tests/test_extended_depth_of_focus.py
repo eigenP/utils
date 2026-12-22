@@ -441,12 +441,15 @@ def test_best_focus_crop_and_full_image_agree():
     assert np.mean(np.abs(h_full[:160, :160][inner] - z_map[:160, :160][inner])) < 0.35
 
 
-def test_best_focus_test_parameter_is_deprecated():
-    """R7-15 / D08: the unused `test=` parameter warns (FutureWarning, removed in 0.1.0)."""
+def test_best_focus_test_parameter_removed():
+    """Verify the deprecated unused `test=` parameter was removed in 0.1.0.
+
+    Strategy: call `best_focus_image(stack, test=True)`.
+    Expected outcome: raises TypeError for unexpected keyword argument `test`.
+    """
     stack = _textured_stack((4, 32, 32), seed=7)
-    with pytest.warns(FutureWarning, match=r"test.*0\.1\.0"):
-        out = best_focus_image(stack, test=True)
-    np.testing.assert_array_equal(out, best_focus_image(stack))
+    with pytest.raises(TypeError, match="test"):
+        best_focus_image(stack, test=True)
 
 
 def test_best_focus_output_is_float32():

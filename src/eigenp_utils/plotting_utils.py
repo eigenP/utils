@@ -60,7 +60,7 @@ import math
 import datetime
 import warnings
 import logging
-from ._conventions import channel_color_hex, warn_deprecated
+from ._conventions import channel_color_hex
 
 logger = logging.getLogger(__name__)
 
@@ -925,16 +925,6 @@ def describe_image(image, bins=64, gamma=1, return_image_only=False, info_width=
             "info_html": _info_html(rows, channels, shown_channel)}
 
 
-def hist_imshow(*args, **kwargs):
-    """Deprecated alias of :func:`describe_image` (same arguments and return value).
-
-    Changed (D08, 2026-11): emits a FutureWarning (was a DeprecationWarning); it
-    will be removed in eigenp_utils 0.1.0.
-    """
-    warn_deprecated("hist_imshow", "describe_image")
-    return describe_image(*args, **kwargs)
-
-
 def color_coded_projection(image: np.ndarray, color_map='plasma', *, normalize='global',
                            vmin=None, vmax=None, percentiles=(0.1, 99.99), combine='max') -> np.ndarray:
     """
@@ -1722,7 +1712,7 @@ def get_nice_number(value):
 
 
 def savefig_svg(filename, bgnd_color='white', bbox_inches='tight', dpi=300, pad_inches=0.1,
-                scatter_raster_threshold=1e3, editable_text=True, *, fig=None, **kwargs):
+                scatter_raster_threshold=1e3, editable_text=True, *, fig, **kwargs):
     """
     Saves a Matplotlib figure as an SVG file.
 
@@ -1749,29 +1739,18 @@ def savefig_svg(filename, bgnd_color='white', bbox_inches='tight', dpi=300, pad_
         `svg.fonttype` to 'none' and `axes.unicode_minus` to False. If False,
         glyphs are outlined as paths (`svg.fonttype` 'path'), whatever the
         global setting (e.g. after `set_plotting_style()`).
-    fig : matplotlib.figure.Figure, optional
-        The figure to save (any Figure, pyplot-managed or not). Omitting it
-        saves pyplot's current figure with a FutureWarning; ``fig`` becomes
-        required in eigenp_utils 0.1.0.
+    fig : matplotlib.figure.Figure
+        The figure to save (required keyword-only argument; any Figure,
+        pyplot-managed or not).
     **kwargs :
         Additional keyword arguments passed directly to `Figure.savefig`.
 
-    Raises
-    ------
-    ValueError
-        If ``fig`` is omitted and pyplot has no open figure (nothing is created).
-
-    Changed (D05, 2026-11): added ``fig``; without it a FutureWarning is
-    emitted, and a ValueError when no figure is open (it used to save a new,
-    empty figure). The rasterization flags it sets are restored after saving
-    (they stayed on). The default background is opaque white (was 80%-opaque
-    white). Nothing is printed (it printed 'Saved figure to ...').
+    Changed (D05, 2026-11): added ``fig``; rasterization flags are restored after
+    saving; default background is opaque white; nothing is printed.
+    Changed (0.1.0, 2026-12): ``fig`` is now required (removed ``plt.gcf()`` fallback).
     """
     if fig is None:
-        if not plt.get_fignums():
-            raise ValueError("savefig_svg: no open figure; pass fig=")
-        warn_deprecated("savefig_svg without fig=", "savefig_svg(filename, fig=fig)")
-        fig = plt.gcf()
+        raise TypeError("savefig_svg() requires a Matplotlib Figure passed as fig=...")
 
     # Extract figure title for metadata
     suptitle = fig.get_suptitle() if hasattr(fig, "get_suptitle") else (

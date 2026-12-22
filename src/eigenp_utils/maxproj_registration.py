@@ -19,177 +19,113 @@ Design & Invariants
   ``float32`` projections. Removing the background pedestal prevents zero-pulling
   and spurious Poisson peaks; keeping projections ``float32`` avoids rounding
   sensitivity on noise-free synthetic profiles under whitening.
-- ``estimate_drift(..., order='zyx')`` returns the correction in array-axis
-  order (``(dy, dx)`` or ``(dz, dy, dx)``) accepted directly by
-  ``apply_subpixel_drift_correction(image, shift)``; the legacy default
-  ``order='xy'`` swaps axes and warns until 0.1.0.
+- ``estimate_drift`` follows array-axis (STCZYX) ordering: default
+  ``order='zyx'`` returns ``(dy, dx)`` for 2D or ``(dz, dy, dx)`` for 3D;
+  ``order='yx'`` accepts 2D ``(Y, X)`` frames only and returns ``(dy, dx)``.
+  The output passes directly into ``apply_subpixel_drift_correction(image, shift)``.
+- ``compute_drift_trajectory`` and ``apply_drift_correction`` support:
+  - ``reference='pairwise'`` (default): integrates consecutive pairwise steps
+    (compatible with stacks whose content evolves substantially over time, e.g.
+    Z slices treated as T), accumulating O(T) linear bias on periodic motion.
+  - ``reference='median'``: two-stage global registration — Stage 1 computes a
+    coarse pairwise trajectory to align large drifts onto a common frame;
+    Stage 2 builds a NaN-safe temporal median 1D template (exposed edges are
+    masked with NaN, never zero-padded) and refines each frame directly against
+    that template for ``n_refine`` passes, bounding drift error to O(1).
+  - ``reference=<int>``: Stage-1 coarse initialization followed by direct
+    registration of every frame to frame index ``reference``.
+  In all modes, ``cum_d*`` is anchored to 0 at ``anchor`` (``0`` for forward/both,
+  ``T - 1`` for reverse, or ``int(reference)`` for integer reference), and step
+  deltas ``d*`` stay consistent with ``cum_d*``.
 - ``max_step=0.2`` is validated (``None`` or finite > 0) and rejected steps
   warn; progress and diagnostics go through the module logger and ``progress=``.
+- Subpixel shifting shares ``_shift_frame_subpixel``: exact zero-shift frames
+  are copied verbatim without interpolation, and integer dtypes are rounded
+  (``np.rint``) and clipped to dtype bounds to prevent truncation bias and
+  wrap-around from bicubic overshoot/undershoot.
 """
 
 ### Imports
 import logging
 import warnings
+from typing import Literal, Optional, Union
 
 import numpy as np
 import pandas as pd
-from typing import Literal, Optional
-from skimage.registration import phase_cross_correlation
-from scipy.ndimage import shift
-from scipy.ndimage import shift as _ndi_shift
+from scipy.ndimage import shift as ndi_shift
 from scipy.signal import windows
-# from scipy.ndimage import gaussian_filter1d
+from skimage.registration import phase_cross_correlation
 from tqdm import tqdm
 
-from ._conventions import warn_deprecated
+from ._conventions import _is_dataarray, check_zyx_input
 
 logger = logging.getLogger(__name__)
 
+_ZERO_SHIFT_EPS = 1e-6
 
-def zero_shift_multi_dimensional(arr, shifts = 0, fill_value=0, out=None):
+
+def zero_shift_multi_dimensional(arr, shifts=0, fill_value=0, out=None):
     """
-    Shift the elements of a multi-dimensional NumPy array along each axis by specified amounts, filling the vacant positions with a specified fill value.
+    Shift the elements of a multi-dimensional NumPy array along each axis by integer amounts,
+    filling the vacant positions with ``fill_value``.
 
     :param arr: A multi-dimensional NumPy array
-    :param shifts: A single integer or a list/tuple of integers specifying the shift amounts for each axis
+    :param shifts: A single integer or a list/tuple/ndarray of integers specifying the shift amounts for each axis
     :param fill_value: An optional value to fill the vacant positions after the shift (default is 0)
-    :param out: A location into which the result is stored. If provided, it must have a shape that the inputs broadcast to.
-                If not provided or None, a freshly-allocated array is returned.
-    :return: A new NumPy array with the elements shifted and the specified fill value in the vacant positions
+    :param out: Optional output buffer with shape matching ``arr``. If None, a new array is allocated.
+    :return: Shifted NumPy array (``out`` when provided).
     """
-    # Ensure shifts is a list or tuple of integers, or a single integer
+    # Ensure shifts is a list of Python ints with length matching arr.ndim
     if isinstance(shifts, (int, np.integer)):
         shifts = [int(shifts)] * arr.ndim
     elif isinstance(shifts, (list, tuple, np.ndarray)):
         if len(shifts) != arr.ndim:
             raise ValueError("Length of shifts must be equal to the number of dimensions in the array.")
-        if not all(isinstance(shift, (int, np.integer)) for shift in shifts):
+        if not all(isinstance(s, (int, np.integer)) for s in shifts):
             raise TypeError("All shift values must be integers.")
-        shifts = [int(shift) for shift in shifts]
+        shifts = [int(s) for s in shifts]
     else:
         raise TypeError("Shifts must be a single integer or a list/tuple of integers.")
 
-    # Initialize the result array
-    # If out is None, we need to create a new array. We use empty_like to avoid
-    # unnecessary initialization since we will overwrite most/all of it.
     if out is None:
         result = np.empty_like(arr)
     else:
         result = out
 
-    # Initialize slices for input and output arrays
+    # Fast path when no axis moves
+    if all(s == 0 for s in shifts):
+        if result is not arr:
+            np.copyto(result, arr)
+        return result
+
+    # If any shift covers the whole axis, no input elements remain inside bounds
+    if any(abs(s) >= size for s, size in zip(shifts, arr.shape)):
+        result[...] = fill_value
+        return result
+
+    # Build source/destination slices for the overlapping interior region
     slices_input = [slice(None)] * arr.ndim
     slices_output = [slice(None)] * arr.ndim
+    for axis, s in enumerate(shifts):
+        if s > 0:
+            slices_input[axis] = slice(None, -s)
+            slices_output[axis] = slice(s, None)
+        elif s < 0:
+            slices_input[axis] = slice(-s, None)
+            slices_output[axis] = slice(None, s)
 
-    # Apply the shifts calculation
-    for axis, shift in enumerate(shifts):
-        if shift > 0:
-            slices_input[axis] = slice(None, -shift)
-            slices_output[axis] = slice(shift, None)
-        elif shift < 0:
-            slices_input[axis] = slice(-shift, None)
-            slices_output[axis] = slice(None, shift)
-
-    # Perform the shift (copy data from input to output location)
-    # This overwrites the central part of the array
     result[tuple(slices_output)] = arr[tuple(slices_input)]
 
-    # Fill the exposed gaps with fill_value
-    # We iterate over axes and fill the strip that was "exposed" by the shift.
-    # The union of these strips and the copied central part covers the entire array.
-    for axis, shift in enumerate(shifts):
-        if shift == 0:
+    # Fill each exposed boundary strip with fill_value
+    for axis, s in enumerate(shifts):
+        if s == 0:
             continue
-
-        # Construct slice for the gap along this axis
-        # If shift > 0, the gap is at the beginning (0 to shift)
-        # If shift < 0, the gap is at the end (shift to end)
         gap_slices = [slice(None)] * arr.ndim
-        if shift > 0:
-            gap_slices[axis] = slice(None, shift)
-        else:
-            gap_slices[axis] = slice(shift, None)
-
+        gap_slices[axis] = slice(None, s) if s > 0 else slice(s, None)
         result[tuple(gap_slices)] = fill_value
 
     return result
 
-def estimate_drift(frame1, frame2, return_ccm=False, order=None):
-    """
-    Estimate the correction that registers `frame2` onto `frame1`.
-
-    Each axis is estimated from the frames' max projections onto that axis (the
-    baseline removed, a Tukey(alpha=0.1) window applied) with
-    `estimate_shift_1d_iterative`, the estimator `apply_drift_correction` uses.
-    The result is the shift to *apply* to `frame2` (the negative of its motion
-    relative to `frame1`).
-
-    :param frame1: reference frame, 2D (Y, X) (or 3D (Z, Y, X) with order='zyx')
-    :param frame2: frame to register, same shape
-    :param return_ccm: deprecated; also return the Y-profile cross-correlation map
-    :param order: 'zyx' returns the correction in array-axis order ((dy, dx), or
-        (dz, dy, dx) for 3D), which `apply_subpixel_drift_correction` takes directly;
-        'xy' returns (dx, dy) (2D only). The default (None) is 'xy' with a
-        FutureWarning: it becomes 'zyx' in eigenp_utils 0.1.0.
-    :return: ndarray of the correction, in the order above
-
-    Changed (D22, R7-03, R7-13, 2026-11): uses the iterative estimator (the single
-    windowed correlation erred by up to ~0.9 px); new `order=` keyword (the old
-    (x, y) order is the default for one release, with a FutureWarning; chaining it
-    into `apply_subpixel_drift_correction` swapped the axes); `return_ccm` is
-    deprecated (FutureWarning, removed in 0.1.0).
-    """
-    if order is None:
-        warnings.warn(
-            "estimate_drift returns (dx, dy) by default; the default will become "
-            "order='zyx' (array-axis order, as apply_subpixel_drift_correction takes) "
-            "in eigenp_utils 0.1.0. Pass order='zyx' (or order='xy' for the old order).",
-            FutureWarning, stacklevel=2
-        )
-        order = 'xy'
-    if order not in ('xy', 'zyx'):
-        raise ValueError(f"order must be 'xy' or 'zyx', got {order!r}.")
-
-    frame1 = np.asarray(frame1)
-    frame2 = np.asarray(frame2)
-    if frame1.shape != frame2.shape:
-        raise ValueError(f"frame1 and frame2 must have the same shape, got {frame1.shape} and {frame2.shape}.")
-    if order == 'xy' and frame1.ndim != 2:
-        raise ValueError(f"order='xy' needs 2D frames, got {frame1.ndim}D; use order='zyx'.")
-    if frame1.ndim not in (2, 3):
-        raise ValueError(f"Expected 2D (Y, X) or 3D (Z, Y, X) frames, got {frame1.ndim}D.")
-
-    # matth: Decoupled 1D Windowing
-    # Instead of windowing the image (which couples the axes' attenuation and causes
-    # information loss at the boundaries), the raw max projections onto each axis
-    # are windowed in 1D; the window is stationary, so the iterative estimator
-    # re-aligns the moving profile before each refinement.
-    correction = []
-    profiles = []
-    for axis in range(frame1.ndim):
-        other = tuple(a for a in range(frame1.ndim) if a != axis)
-        p1 = np.max(frame1, axis=other)
-        p2 = np.max(frame2, axis=other)
-        win = windows.tukey(p1.shape[0], alpha=0.1).astype(np.float32)
-        correction.append(float(estimate_shift_1d_iterative(p1, p2, win)))
-        profiles.append((p1, p2, win))
-    correction = np.array(correction)
-    if order == 'xy':
-        correction = correction[::-1]
-
-    if return_ccm:
-        warn_deprecated("estimate_drift(return_ccm=True)", stacklevel=3)
-        # The cross-correlation of the (baseline-removed, windowed) Y profiles,
-        # stacked twice: shape (2, H)
-        p1, p2, win = profiles[-2]
-        prof1 = _remove_baseline(p1) * win
-        prof2 = _remove_baseline(p2) * win
-        f1 = np.vstack((prof1, prof1))
-        f2 = np.vstack((prof2, prof2))
-        image_product = np.fft.fft2(f1) * np.fft.fft2(f2).conj()
-        cc_image = np.fft.fftshift(np.fft.ifft2(image_product))
-        return correction, cc_image.real
-    return correction
 
 def _remove_baseline(profile):
     """
@@ -207,17 +143,166 @@ def _remove_baseline(profile):
     return profile - profile.min()
 
 
-def estimate_shift_1d_iterative(ref_proj, moving_proj, window=None, max_iter=3, tol=0.01):
+def _extract_max_projections(video_data: np.ndarray) -> list[np.ndarray]:
+    """Extract vectorized 1D max projections for each spatial axis of ``(T, [Z,] Y, X)`` data."""
+    num_spatial_dims = video_data.ndim - 1
+    projections = []
+    for spatial_axis in range(num_spatial_dims):
+        reduce_axes = tuple(1 + a for a in range(num_spatial_dims) if a != spatial_axis)
+        projections.append(np.max(video_data, axis=reduce_axes).astype(np.float32, copy=False))
+    return projections
+
+
+def _build_tukey_windows(spatial_shape: tuple[int, ...], alpha: float = 0.1) -> tuple[np.ndarray, ...]:
+    """Build float32 1D Tukey windows matching each spatial axis length."""
+    return tuple(windows.tukey(n, alpha=alpha).astype(np.float32) for n in spatial_shape)
+
+
+def _check_max_step(max_step):
+    """Raise ValueError unless ``max_step`` is None or a finite number > 0."""
+    if max_step is None:
+        return
+    if (
+        isinstance(max_step, (bool, np.bool_))
+        or not np.isscalar(max_step)
+        or not np.isreal(max_step)
+        or not np.isfinite(max_step)
+        or max_step <= 0
+    ):
+        raise ValueError(
+            f"max_step must be None or a finite number > 0 (a fraction of the axis "
+            f"below 1, pixels from 1), got {max_step!r}."
+        )
+
+
+def _resolve_step_limits(
+    max_step: Optional[float],
+    shape_limit: Optional[tuple],
+    num_dims: int,
+) -> list[Optional[float]]:
+    """Compute per-axis outlier rejection thresholds in pixels (or None when disabled)."""
+    _check_max_step(max_step)
+    if max_step is None:
+        return [None] * num_dims
+    if max_step < 1:
+        if not shape_limit:
+            return [None] * num_dims
+        # Floor fractional limits to whole pixels with a 1 px minimum so short axes
+        # (e.g. Z < 5) are still corrected.
+        return [max(int(np.floor(n * max_step + 1e-9)), 1) for n in shape_limit]
+    return [float(max_step)] * num_dims
+
+
+def _validate_reference(reference: Union[Literal['pairwise', 'median'], int], n_frames: int):
+    """Validate ``reference`` and return normalized ``'pairwise'``, ``'median'``, or ``int``."""
+    if isinstance(reference, (bool, np.bool_)):
+        raise ValueError(f"reference must be 'pairwise', 'median', or a frame index int, got {reference!r}.")
+    if isinstance(reference, (int, np.integer)):
+        idx = int(reference)
+        if n_frames > 0 and not (0 <= idx < n_frames):
+            raise ValueError(f"reference frame index {idx} out of range [0, {n_frames - 1}].")
+        return idx
+    if reference in ('pairwise', 'median'):
+        return reference
+    raise ValueError(f"reference must be 'pairwise', 'median', or a frame index int, got {reference!r}.")
+
+
+def _shift_frame_subpixel(frame: np.ndarray, shift_zyx, fill_value: float) -> np.ndarray:
+    """Shift a 2D/3D frame using bicubic interpolation with zero-shift fast path and int clamping."""
+    if all(abs(float(s)) < _ZERO_SHIFT_EPS for s in shift_zyx):
+        return frame.copy()
+
+    if np.issubdtype(frame.dtype, np.integer):
+        info = np.iinfo(frame.dtype)
+        shifted = ndi_shift(
+            frame.astype(np.float32),
+            shift=shift_zyx,
+            order=3,
+            mode='constant',
+            cval=float(fill_value),
+        )
+        # Round instead of truncating (~0.5 DN downward bias) and clamp bicubic ringing
+        # to dtype bounds to prevent unsigned wrap-around.
+        np.rint(shifted, out=shifted)
+        np.clip(shifted, info.min, info.max, out=shifted)
+        return shifted.astype(frame.dtype, copy=False)
+
+    return ndi_shift(
+        frame,
+        shift=shift_zyx,
+        order=3,
+        mode='constant',
+        cval=float(fill_value),
+    )
+
+
+def estimate_drift(frame1, frame2, order: Literal['zyx', 'yx'] = 'zyx'):
     """
-    Estimates 1D shift using iterative windowed cross-correlation to eliminate stationary window bias.
+    Estimate the correction that registers ``frame2`` onto ``frame1``.
+
+    Each axis is estimated from the frames' max projections onto that axis (with
+    baseline removed and a Tukey(alpha=0.1) window applied) using
+    :func:`estimate_shift_1d_iterative`. The result is the shift to *apply* to
+    ``frame2`` (the negative of its motion relative to ``frame1``), in
+    array-axis (STCZYX) order suitable for :func:`apply_subpixel_drift_correction`.
+
+    :param frame1: Reference frame, 2D ``(Y, X)`` or 3D ``(Z, Y, X)``.
+    :param frame2: Moving frame to register, same shape as ``frame1``.
+    :param order: ``'zyx'`` (default) accepts 2D ``(Y, X)`` or 3D ``(Z, Y, X)``
+        and returns ``(dy, dx)`` or ``(dz, dy, dx)``; ``'yx'`` enforces 2D
+        ``(Y, X)`` frames and returns ``(dy, dx)``.
+    :return: 1D numpy ndarray containing the correction in array-axis order.
+
+    Changed (0.1.0, 2026-12): default flipped to ``order='zyx'``; removed
+    deprecated ``order='xy'`` and ``return_ccm``; added explicit ``order='yx'``
+    for 2D frames and ``check_zyx_input`` validation for STCZYX DataArrays.
+    """
+    check_zyx_input(frame1, "estimate_drift")
+    check_zyx_input(frame2, "estimate_drift")
+
+    if order not in ('zyx', 'yx'):
+        raise ValueError(f"order must be 'zyx' or 'yx', got {order!r}.")
+
+    frame1 = np.asarray(frame1)
+    frame2 = np.asarray(frame2)
+    if frame1.shape != frame2.shape:
+        raise ValueError(f"frame1 and frame2 must have the same shape, got {frame1.shape} and {frame2.shape}.")
+    if order == 'yx' and frame1.ndim != 2:
+        raise ValueError(f"order='yx' requires 2D (Y, X) frames, got {frame1.ndim}D; use order='zyx'.")
+    if frame1.ndim not in (2, 3):
+        raise ValueError(f"Expected 2D (Y, X) or 3D (Z, Y, X) frames, got {frame1.ndim}D.")
+
+    # Decoupled 1D windowing: project along orthogonal axes before applying the
+    # Tukey window so objects near image boundaries retain full signal along the
+    # orthogonal axis.
+    correction = []
+    for axis in range(frame1.ndim):
+        other = tuple(a for a in range(frame1.ndim) if a != axis)
+        p1 = np.max(frame1, axis=other)
+        p2 = np.max(frame2, axis=other)
+        win = windows.tukey(p1.shape[0], alpha=0.1).astype(np.float32)
+        correction.append(float(estimate_shift_1d_iterative(p1, p2, win)))
+    return np.array(correction)
+
+
+def estimate_shift_1d_iterative(
+    ref_proj,
+    moving_proj,
+    window=None,
+    max_iter: int = 3,
+    tol: float = 0.01,
+    initial_shift: float = 0.0,
+):
+    """
+    Estimate 1D shift using iterative windowed cross-correlation to eliminate stationary window bias.
 
     0. Remove each profile's baseline (minimum), so a background offset does not bias the shift.
-    1. Estimate shift d.
-    2. Shift moving signal by -d (aligning with ref).
-    3. Re-estimate residual shift.
-    4. Repeat until convergence.
+    1. Start at ``initial_shift`` (default 0.0).
+    2. Shift moving signal by current shift (aligning with ref).
+    3. Re-estimate residual shift with unwhitened cross-correlation.
+    4. Repeat until ``|residual| < tol`` or ``max_iter`` iterations complete.
 
-    `window=None` uses no window (all ones).
+    ``window=None`` uses no window (all ones).
     """
     ref_proj = _remove_baseline(ref_proj)
     moving_proj = _remove_baseline(moving_proj)
@@ -228,51 +313,120 @@ def estimate_shift_1d_iterative(ref_proj, moving_proj, window=None, max_iter=3, 
     if not np.any(ref_win) or not np.any(moving_proj):
         return 0.0
 
-    current_shift = 0.0
+    current_shift = float(initial_shift)
 
     for _ in range(max_iter):
-        shift_val = current_shift
-
-        # Apply shift to align moving with ref
-        # Using cubic interpolation (order=3) for accuracy; cval=0 is the baseline
-        # level after _remove_baseline, so no artificial step is shifted in
-        if abs(shift_val) > 0.001:
-            aligned_mov = shift(moving_proj, shift_val, order=3, mode='constant', cval=0)
+        # cval=0 matches the baseline level after _remove_baseline so no artificial
+        # step edge is shifted into the profile.
+        if abs(current_shift) > 0.001:
+            aligned_mov = ndi_shift(moving_proj, current_shift, order=3, mode='constant', cval=0)
         else:
             aligned_mov = moving_proj
 
-        # Estimate residual shift
-        # We multiply by window here. The window is stationary (matched to ref).
-        # Since aligned_mov is aligned to ref, the window is correctly placed for both.
         # Plain cross-correlation (normalization=None), not phase correlation: whitening
-        # the spectrum gives the noise-dominated high frequencies of a max projection as
-        # much weight as the signal, so Poisson noise produced spurious peaks once the
-        # background pedestal (which had anchored the peak at zero) is removed.
+        # amplifies high-frequency noise in max projections and creates spurious peaks
+        # once the constant background pedestal is removed.
         mov_win = aligned_mov * window
         if not np.any(mov_win):
             break
-        res, _, _ = phase_cross_correlation(ref_win, mov_win, upsample_factor=100,
-                                            normalization=None)
-        res = res[0]
+        res, _, _ = phase_cross_correlation(
+            ref_win,
+            mov_win,
+            upsample_factor=100,
+            normalization=None,
+        )
+        step_res = float(res[0])
+        current_shift += step_res
 
-        current_shift += res
-
-        # Convergence check
-        if abs(res) < tol:
+        if abs(step_res) < tol:
             break
 
     return current_shift
 
-def _check_max_step(max_step):
-    """Raise ValueError unless `max_step` is None or a finite number > 0."""
-    if max_step is None:
-        return
-    if isinstance(max_step, (bool, np.bool_)) or not np.isscalar(max_step) \
-            or not np.isreal(max_step) or not np.isfinite(max_step) or max_step <= 0:
-        raise ValueError(
-            f"max_step must be None or a finite number > 0 (a fraction of the axis "
-            f"below 1, pixels from 1), got {max_step!r}."
-        )
+
+def _compute_pairwise_trajectory(
+    projections: list,
+    mode: Literal['forward', 'reverse', 'both'],
+    step_limits: list[Optional[float]],
+    wins: tuple,
+    axis_names: tuple[str, ...],
+    progress: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stage 1: compute consecutive pairwise drift steps ``d`` and cumulative ``cum_d``."""
+    num_dims = len(projections)
+    n_frames = projections[0].shape[0]
+    cum_d = np.zeros((3, n_frames), dtype=np.float32)
+    d = np.zeros((3, n_frames), dtype=np.float32)
+
+    def clamp(val, d_idx, t):
+        limit = step_limits[d_idx]
+        if limit is not None and abs(val) > limit:
+            warnings.warn(
+                f"Drift step at time point {t}, axis {axis_names[d_idx]}: {val:.2f} px "
+                f"exceeds max_step ({limit:g} px) and was rejected (set to 0); every later "
+                f"frame keeps this offset. Raise max_step or pass max_step=None to keep it.",
+                UserWarning,
+                stacklevel=4,
+            )
+            return 0.0
+        return val
+
+    def align_pair(ref_idx, mov_idx):
+        return [
+            estimate_shift_1d_iterative(
+                projections[d_idx][ref_idx],
+                projections[d_idx][mov_idx],
+                wins[d_idx],
+            )
+            for d_idx in range(num_dims)
+        ]
+
+    if mode == 'reverse':
+        for t in tqdm(range(n_frames - 1, 0, -1), desc='Computing Drift Trajectory (Reverse)',
+                      disable=not progress):
+            shifts = align_pair(t, t - 1)
+            for d_idx in range(num_dims):
+                c = clamp(shifts[d_idx], d_idx, t - 1)
+                out_idx = d_idx + (3 - num_dims)
+                d[out_idx, t - 1] = c
+                cum_d[out_idx, t - 1] = cum_d[out_idx, t] + c
+    else:
+        for t in tqdm(range(1, n_frames), desc=f'Computing Drift Trajectory ({mode})',
+                      disable=not progress):
+            if mode == 'both':
+                shifts_bwd = align_pair(t - 1, t)
+                shifts_fwd = align_pair(t, t - 1)
+                shifts = [(b - f) / 2 for b, f in zip(shifts_bwd, shifts_fwd)]
+            else:
+                shifts = align_pair(t - 1, t)
+            for d_idx in range(num_dims):
+                c = clamp(shifts[d_idx], d_idx, t)
+                out_idx = d_idx + (3 - num_dims)
+                d[out_idx, t] = c
+                cum_d[out_idx, t] = cum_d[out_idx, t - 1] + c
+
+    return d, cum_d
+
+
+def _build_nan_safe_median_template(base_projs: list[np.ndarray], shifts: np.ndarray) -> np.ndarray:
+    """Shift 1D projections using ``cval=np.nan`` and return their column-wise median template."""
+    n_frames = len(base_projs)
+    length = base_projs[0].shape[0]
+    aligned = np.empty((n_frames, length), dtype=np.float32)
+
+    for t in range(n_frames):
+        s = float(shifts[t])
+        if abs(s) > 0.001:
+            aligned[t] = ndi_shift(base_projs[t], s, order=3, mode='constant', cval=np.nan)
+        else:
+            aligned[t] = base_projs[t]
+
+    # Mask all-NaN columns explicitly so np.nanmedian never emits a RuntimeWarning.
+    template = np.zeros(length, dtype=np.float32)
+    valid = np.any(np.isfinite(aligned), axis=0)
+    if np.any(valid):
+        template[valid] = np.nanmedian(aligned[:, valid], axis=0).astype(np.float32)
+    return template
 
 
 def compute_drift_trajectory(
@@ -282,344 +436,265 @@ def compute_drift_trajectory(
     windows: tuple = None,
     max_step: Optional[float] = 0.2,
     progress: bool = True,
+    reference: Union[Literal['pairwise', 'median'], int] = 'pairwise',
+    n_refine: int = 2,
 ) -> pd.DataFrame:
     """
-    Computes the drift trajectory (cumulative corrections) for the video.
+    Compute the drift trajectory (cumulative corrections) for a video from its 1D max projections.
 
-    :param projections: List of numpy arrays, one for each spatial dimension (e.g., [proj_z, proj_y, proj_x]).
-    :param mode: 'forward', 'reverse', or 'both'
-    :param shape_limit: Tuple of the axis lengths (e.g., (z_shape, y_shape, x_shape)) that
-        `max_step` fractions refer to; None disables fractional limits.
-    :param windows: Tuple of 1D windows to apply to each projection (e.g., (win_z, win_y, win_x))
-    :param max_step: Largest plausible step between consecutive frames. A value below 1
-        is a fraction of the axis length (default 0.2: max(axis // 5, 1) px); 1 or more is
-        in pixels; None disables the check. A larger step is treated as an outlier and
-        set to 0, with a UserWarning naming the time point, axis and value. The
-        trajectory is cumulative, so every later frame then stays offset by that step.
-        Anything else (0, negative, NaN, inf, a string) raises ValueError.
-    :param progress: show a tqdm progress bar.
-    Returns a DataFrame with columns: ['Time Point', 'dx', 'dy', 'dz', 'cum_dx', 'cum_dy', 'cum_dz']
-    where cum_d* are the shifts needed to align the frame to the reference.
-    If 2 spatial dimensions are provided, dz and cum_dz will be 0.
-
-    Changed (D22, R7-04, R7-09, 2026-11): a rejected step warns (it used to be set
-    to 0 silently); new `max_step` (the old fixed rule is the default 0.2) and
-    `progress` parameters.
+    :param projections: List of ``(T, L_d)`` arrays, one per spatial dimension (e.g. ``[proj_y, proj_x]``
+        or ``[proj_z, proj_y, proj_x]``).
+    :param mode: ``'forward'``, ``'reverse'``, or ``'both'``.
+    :param shape_limit: Tuple of axis lengths that fractional ``max_step`` refers to; None disables fractional limits.
+    :param windows: Tuple of 1D windows for each projection axis (None uses unweighted projections).
+    :param max_step: Largest plausible step between consecutive frames (or divergence from the
+        Stage-1 coarse trajectory during global refinement). Values ``< 1`` are fractions of axis length
+        (default ``0.2``: ``max(axis // 5, 1)`` px); values ``>= 1`` are in pixels; ``None`` disables.
+    :param progress: Show tqdm progress bars.
+    :param reference: Reference strategy:
+        - ``'pairwise'`` (default): consecutive pairwise registration (Stage 1 only).
+        - ``'median'``: two-stage global registration — Stage-1 coarse pairwise init followed by
+          ``n_refine`` passes aligning every frame directly to a NaN-safe temporal median template,
+          bounding periodic-motion drift error to O(1).
+        - ``int``: Stage-1 coarse init followed by direct registration of every frame to frame index
+          ``reference``.
+    :param n_refine: Number of median-template refinement passes when ``reference='median'`` (>= 1).
+    :return: DataFrame with columns ``['Time Point', 'dx', 'dy', 'dz', 'cum_dx', 'cum_dy', 'cum_dz']``
+        where ``cum_d*`` are the shifts needed to align each frame to the anchor.
     """
+    if mode not in ('forward', 'reverse', 'both'):
+        raise ValueError(f"mode must be 'forward', 'reverse', or 'both', got {mode!r}.")
+    if isinstance(n_refine, (bool, np.bool_)) or not isinstance(n_refine, (int, np.integer)) or n_refine < 1:
+        raise ValueError(f"n_refine must be an integer >= 1, got {n_refine!r}.")
+
     num_dims = len(projections)
-    T = projections[0].shape[0]
+    n_frames = projections[0].shape[0]
+    ref = _validate_reference(reference, n_frames)
     axis_names = ('Z', 'Y', 'X')[-num_dims:]
+    wins = windows if windows else (None,) * num_dims
+    step_limits = _resolve_step_limits(max_step, shape_limit, num_dims)
 
-    # Initialize steps and cumulative drift for 3 axes (z, y, x)
-    # If 2D (num_dims == 2), we will just map index 0 -> y, index 1 -> x
-    # If 3D (num_dims == 3), index 0 -> z, index 1 -> y, index 2 -> x
-    cum_d = np.zeros((3, T), dtype=np.float32)
-    d = np.zeros((3, T), dtype=np.float32)
+    # Stage 1: pairwise trajectory (also serves as coarse initialization for global modes)
+    d, cum_d = _compute_pairwise_trajectory(
+        projections=projections,
+        mode=mode,
+        step_limits=step_limits,
+        wins=wins,
+        axis_names=axis_names,
+        progress=progress,
+    )
 
-    wins = windows if windows else [None] * num_dims
-
-    # Largest accepted step per axis (None: no limit). A fraction of the axis is
-    # floored to whole pixels and is at least 1 px, so short axes (e.g. Z < 5) are
-    # still corrected; without shape_limit a fraction has nothing to refer to.
-    _check_max_step(max_step)
-    if max_step is None:
-        step_limits = [None] * num_dims
-    elif max_step < 1:
-        if shape_limit:
-            step_limits = [max(int(np.floor(n * max_step + 1e-9)), 1) for n in shape_limit]
+    # Stage 2: global reference refinement ('median' or fixed frame index)
+    if ref != 'pairwise' and n_frames > 1:
+        if ref == 'median':
+            anchor = n_frames - 1 if mode == 'reverse' else 0
         else:
-            step_limits = [None] * num_dims
-    else:
-        step_limits = [float(max_step)] * num_dims
+            anchor = ref
 
-    # Helper to reject implausible drift steps as outliers
-    def clamp(val, d_idx, t):
-        limit = step_limits[d_idx]
-        if limit is not None and abs(val) > limit:
-            warnings.warn(
-                f"Drift step at time point {t}, axis {axis_names[d_idx]}: {val:.2f} px "
-                f"exceeds max_step ({limit:g} px) and was rejected (set to 0); every later "
-                f"frame keeps this offset. Raise max_step or pass max_step=None to keep it.",
-                UserWarning, stacklevel=3
-            )
-            return 0.0
-        return val
+        # Re-anchor the coarse trajectory so the chosen anchor starts at 0
+        cum_d = cum_d - cum_d[:, anchor:anchor + 1]
+        base_projs = [
+            [_remove_baseline(projections[d_idx][t]) for t in range(n_frames)]
+            for d_idx in range(num_dims)
+        ]
 
-    # Helper to process a single time step align `mov_idx` to `ref_idx`
-    def align_step(ref_idx, mov_idx, is_bwd=False):
-        shifts = []
-        for d_idx in range(num_dims):
-            shift_val = estimate_shift_1d_iterative(
-                projections[d_idx][ref_idx],
-                projections[d_idx][mov_idx],
-                wins[d_idx]
-            )
-            shifts.append(shift_val)
-        return shifts
-
-    if mode == 'reverse':
-        # Iterate backwards: T-1 -> 1
-        for t in tqdm(range(T - 1, 0, -1), desc='Computing Drift Trajectory (Reverse)',
-                      disable=not progress):
-            shifts = align_step(t, t-1)
+        if ref == 'median':
+            for pass_idx in range(int(n_refine)):
+                for d_idx in range(num_dims):
+                    out_idx = d_idx + (3 - num_dims)
+                    template = _build_nan_safe_median_template(base_projs[d_idx], cum_d[out_idx])
+                    new_cum = np.empty(n_frames, dtype=np.float32)
+                    limit = step_limits[d_idx]
+                    for t in tqdm(
+                        range(n_frames),
+                        desc=f'Refining ({axis_names[d_idx]}, pass {pass_idx + 1}/{n_refine})',
+                        disable=not progress,
+                    ):
+                        prev = float(cum_d[out_idx, t])
+                        est = float(estimate_shift_1d_iterative(
+                            template,
+                            base_projs[d_idx][t],
+                            wins[d_idx],
+                            initial_shift=prev,
+                        ))
+                        if limit is not None and abs(est - prev) > limit:
+                            warnings.warn(
+                                f"Global refinement shift at time point {t}, axis {axis_names[d_idx]}: "
+                                f"delta {est - prev:.2f} px exceeds max_step ({limit:g} px); keeping "
+                                f"previous estimate ({prev:.2f} px).",
+                                UserWarning,
+                                stacklevel=2,
+                            )
+                            new_cum[t] = prev
+                        else:
+                            new_cum[t] = est
+                    cum_d[out_idx, :] = new_cum - new_cum[anchor]
+        else:
             for d_idx in range(num_dims):
-                c = clamp(shifts[d_idx], d_idx, t - 1)
-                # target axis in output arrays:
-                # If 2D (y, x), d_idx=0 -> y (axis 1), d_idx=1 -> x (axis 2)
-                # If 3D (z, y, x), d_idx=0 -> z (axis 0), d_idx=1 -> y (axis 1), d_idx=2 -> x (axis 2)
                 out_idx = d_idx + (3 - num_dims)
-                d[out_idx, t-1] = c
-                cum_d[out_idx, t-1] = cum_d[out_idx, t] + c
+                ref_proj = base_projs[d_idx][anchor]
+                new_cum = np.empty(n_frames, dtype=np.float32)
+                limit = step_limits[d_idx]
+                for t in tqdm(
+                    range(n_frames),
+                    desc=f'Registering to frame {anchor} ({axis_names[d_idx]})',
+                    disable=not progress,
+                ):
+                    if t == anchor:
+                        new_cum[t] = 0.0
+                        continue
+                    prev = float(cum_d[out_idx, t])
+                    est = float(estimate_shift_1d_iterative(
+                        ref_proj,
+                        base_projs[d_idx][t],
+                        wins[d_idx],
+                        initial_shift=prev,
+                    ))
+                    if limit is not None and abs(est - prev) > limit:
+                        warnings.warn(
+                            f"Reference shift at time point {t}, axis {axis_names[d_idx]}: "
+                            f"delta {est - prev:.2f} px exceeds max_step ({limit:g} px); keeping "
+                            f"previous estimate ({prev:.2f} px).",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                        new_cum[t] = prev
+                    else:
+                        new_cum[t] = est
+                cum_d[out_idx, :] = new_cum
 
-    else:
-        # Forward or Both
-        for t in tqdm(range(1, T), desc=f'Computing Drift Trajectory ({mode})',
-                      disable=not progress):
-            if mode == 'both':
-                shifts_bwd = align_step(t-1, t)
-                shifts_fwd = align_step(t, t-1)
-                shifts = [(b - f) / 2 for b, f in zip(shifts_bwd, shifts_fwd)]
-            else:
-                shifts = align_step(t-1, t)
+        # Keep step increments consistent with the refined cumulative trajectory
+        d.fill(0.0)
+        if mode == 'reverse':
+            d[:, :-1] = cum_d[:, :-1] - cum_d[:, 1:]
+        else:
+            d[:, 1:] = cum_d[:, 1:] - cum_d[:, :-1]
 
-            for d_idx in range(num_dims):
-                c = clamp(shifts[d_idx], d_idx, t)
-                out_idx = d_idx + (3 - num_dims)
-                d[out_idx, t] = c
-                cum_d[out_idx, t] = cum_d[out_idx, t-1] + c
-
-    # Create DataFrame
-    df = pd.DataFrame({
-        'Time Point': np.arange(T),
+    return pd.DataFrame({
+        'Time Point': np.arange(n_frames),
         'dx': d[2],
         'dy': d[1],
         'dz': d[0],
         'cum_dx': cum_d[2],
         'cum_dy': cum_d[1],
-        'cum_dz': cum_d[0]
+        'cum_dz': cum_d[0],
     })
-
-    return df
 
 
 def apply_drift_correction(
     video_data,
-    reverse_time = False,
+    reverse_time=False,
     save_drift_table=False,
     csv_filename='drift_table.csv',
     method: Literal['integer', 'subpixel'] = 'integer',
     max_step: Optional[float] = 0.2,
     progress: bool = True,
+    reference: Union[Literal['pairwise', 'median'], int] = 'pairwise',
 ):
     """
-    Apply drift correction to video data (2D+t or 3D+t).
+    Apply drift correction to video data (2D+t ``(T, Y, X)`` or 3D+t ``(T, Z, Y, X)``).
 
-    This function corrects for drift in video data frame by frame. It projects the data
-    along spatial dimensions to estimate 1D shifts, and applies corrections to align the frames.
-
-    :param video_data: A 3D (T, Y, X) or 4D (T, Z, Y, X) numpy array representing the video data.
-    :param reverse_time: Process frames in reverse order (or 'both').
-    :param save_drift_table: A boolean indicating whether to save the drift values to a CSV file. Default is False.
-    :param csv_filename: The name of the CSV file to save the drift table to. Default is 'drift_table.csv'.
-    :param method: 'integer' (default) for fast integer shifting, or 'subpixel' for precise bicubic interpolation.
-    :param max_step: largest plausible step between frames, see `compute_drift_trajectory`
-        (default 0.2 of each axis; None disables the outlier rejection).
-    :param progress: show tqdm progress bars.
-    :return: A tuple containing two elements:
-        - corrected_data: A numpy array of the same shape as video_data.
-        - drift_table: A pandas DataFrame containing the drift values.
-
-    Changed (D22, R7-04, R7-09, R7-10, 2026-11): messages go to the module logger
-    (``logging.getLogger(__name__)``; the root logger is no longer configured);
-    new `max_step` and `progress` parameters; a rejected step warns; an unknown
-    `method` raises ValueError (it silently used 'integer').
+    :param video_data: A 3D ``(T, Y, X)`` or 4D ``(T, Z, Y, X)`` array (or DataArray).
+    :param reverse_time: ``False`` for forward, ``True`` for reverse (anchors at ``T - 1``),
+        or ``'both'`` for bidirectional averaging.
+    :param save_drift_table: Write the drift table to ``csv_filename`` when True.
+    :param csv_filename: Output CSV path when ``save_drift_table=True``.
+    :param method: ``'integer'`` (default) for fast integer shifting, or ``'subpixel'``
+        for bicubic interpolation (with rounding and dtype-range clamping for integers).
+    :param max_step: Largest plausible step between frames; see :func:`compute_drift_trajectory`.
+    :param progress: Show tqdm progress bars.
+    :param reference: ``'pairwise'`` (default), ``'median'`` (two-stage global median template),
+        or an integer frame index. See :func:`compute_drift_trajectory`.
+    :return: ``(corrected_data, drift_table)`` tuple.
     """
     if method not in ('integer', 'subpixel'):
         raise ValueError(f"method must be 'integer' or 'subpixel', got {method!r}.")
     _check_max_step(max_step)
-    ndim = video_data.ndim
+
+    if _is_dataarray(video_data) and video_data.ndim > 4:
+        raise TypeError(
+            f"apply_drift_correction expects a 3D (T, Y, X) or 4D (T, Z, Y, X) array, "
+            f"got a {video_data.ndim}-D DataArray with dims {getattr(video_data, 'dims', None)}. "
+            f"Select a single S/C slice first."
+        )
+
+    video_arr = np.asarray(video_data)
+    ndim = video_arr.ndim
     if ndim == 3:
         logger.info("Input is 3D (T, Y, X). Proceeding with 2D+t max-projection registration.")
-        t_shape, y_shape, x_shape = video_data.shape
+        t_shape = video_arr.shape[0]
+        spatial_shape = video_arr.shape[1:]
         num_spatial_dims = 2
     elif ndim == 4:
         logger.info("Input is 4D (T, Z, Y, X). Proceeding with 3D+t max-projection registration.")
-        t_shape, z_shape, y_shape, x_shape = video_data.shape
+        t_shape = video_arr.shape[0]
+        spatial_shape = video_arr.shape[1:]
         num_spatial_dims = 3
     else:
         raise ValueError(f"Expected 3D (T, Y, X) or 4D (T, Z, Y, X) data, got {ndim}D data.")
 
-    # Initialize an array to store the corrected video data
-    corrected_data = np.zeros_like(video_data)
-
-    # Initialize variables to store cumulative drift
-    cum_dx, cum_dy = 0.0, 0.0
-
-    # Initialize a list to store drift records for each time point
-    drift_records = []
-
-
-    min_value = video_data.min()
-
-    # Pre-calculate data range limits for clipping (to prevent interpolation ringing)
-    if np.issubdtype(video_data.dtype, np.integer):
-        dtype_min = np.iinfo(video_data.dtype).min
-        dtype_max = np.iinfo(video_data.dtype).max
-    else:
-        # For float data, we might not want to clip arbitrarily, or use the min/max of the data?
-        # Usually float images are 0-1 or normalized.
-        # Let's use the min/max of the data range if float, or just let it float.
-        # However, to be consistent with 'zero_shift_multi_dimensional' which fills with fill_value,
-        # we might want to respect bounds.
-        # For now, we only clip integer types to prevent overflow.
-        dtype_min, dtype_max = None, None
-
-    # Pre-calculate weighted projections for all frames to avoid re-computation inside the loop
-    # matth: Switched to decoupled windowing. No 2D weighting here.
-
-    projections = []
-    shape_limit = []
-    windows_tuple = []
-
-    if num_spatial_dims == 2:
-        # 2D+t -> Y, X
-        proj_y = []
-        proj_x = []
-        for t in range(t_shape):
-            # Axis 0 in video_data[t] is Y, Axis 1 is X
-            proj_y.append(np.max(video_data[t], axis=1)) # project X, gives Y profile
-            proj_x.append(np.max(video_data[t], axis=0)) # project Y, gives X profile
-
-        proj_y = np.array(proj_y, dtype=np.float32)
-        proj_x = np.array(proj_x, dtype=np.float32)
-
-        projections = [proj_y, proj_x]
-        shape_limit = (y_shape, x_shape)
-        windows_tuple = (
-            windows.tukey(y_shape, alpha=0.1).astype(np.float32),
-            windows.tukey(x_shape, alpha=0.1).astype(np.float32)
-        )
-    else:
-        # 3D+t -> Z, Y, X
-        proj_z = []
-        proj_y = []
-        proj_x = []
-        for t in range(t_shape):
-            # Axis 0 is Z, Axis 1 is Y, Axis 2 is X in video_data[t]
-            proj_z.append(np.max(video_data[t], axis=(1, 2))) # project Y,X -> Z profile
-            proj_y.append(np.max(video_data[t], axis=(0, 2))) # project Z,X -> Y profile
-            proj_x.append(np.max(video_data[t], axis=(0, 1))) # project Z,Y -> X profile
-
-        proj_z = np.array(proj_z, dtype=np.float32)
-        proj_y = np.array(proj_y, dtype=np.float32)
-        proj_x = np.array(proj_x, dtype=np.float32)
-
-        projections = [proj_z, proj_y, proj_x]
-        shape_limit = (z_shape, y_shape, x_shape)
-        windows_tuple = (
-            windows.tukey(z_shape, alpha=0.1).astype(np.float32),
-            windows.tukey(y_shape, alpha=0.1).astype(np.float32),
-            windows.tukey(x_shape, alpha=0.1).astype(np.float32)
-        )
-
-    mode = 'forward'
     if reverse_time == 'both':
         mode = 'both'
     elif reverse_time:
         mode = 'reverse'
+    else:
+        mode = 'forward'
 
-    # Compute trajectory first
+    projections = _extract_max_projections(video_arr)
+    windows_tuple = _build_tukey_windows(spatial_shape, alpha=0.1)
+
     drift_table = compute_drift_trajectory(
         projections,
         mode=mode,
-        shape_limit=shape_limit,
+        shape_limit=spatial_shape,
         windows=windows_tuple,
         max_step=max_step,
         progress=progress,
+        reference=reference,
     )
 
-    # Iterate all frames to apply correction
+    corrected_data = np.empty_like(video_arr)
+    min_value = video_arr.min()
+    cum_dx = drift_table['cum_dx'].to_numpy()
+    cum_dy = drift_table['cum_dy'].to_numpy()
+    cum_dz = drift_table['cum_dz'].to_numpy()
+
     for t in tqdm(range(t_shape), desc='Applying Drift Correction', disable=not progress):
-        # Lookup drift
-        # drift_table is indexed 0..T-1 and guaranteed to be sorted by Time Point by compute_drift_trajectory
-        cum_dx = drift_table.loc[t, 'cum_dx']
-        cum_dy = drift_table.loc[t, 'cum_dy']
-        cum_dz = drift_table.loc[t, 'cum_dz']
-
-        # NOTE: We cast to integer for the shift operation, but keep cumulative drift as float
-        # to prevent integrator windup/loss of precision for slow drifts.
-
         if num_spatial_dims == 2:
-            shift_tuple = (cum_dy, cum_dx)
-            int_shift_tuple = (int(round(cum_dy)), int(round(cum_dx)))
+            shift_tuple = (float(cum_dy[t]), float(cum_dx[t]))
         else:
-            shift_tuple = (cum_dz, cum_dy, cum_dx)
-            int_shift_tuple = (int(round(cum_dz)), int(round(cum_dy)), int(round(cum_dx)))
+            shift_tuple = (float(cum_dz[t]), float(cum_dy[t]), float(cum_dx[t]))
 
         if method == 'subpixel':
-            input_frame = video_data[t].astype(np.float32)
-
-            shifted_slice = shift(
-                input_frame,
-                shift=shift_tuple,
-                order=3,
-                mode='constant',
-                cval=min_value
-            )
-
-            if dtype_min is not None and dtype_max is not None:
-                # Round, don't truncate, when storing integers (truncation biased values ~0.5 DN low)
-                np.rint(shifted_slice, out=shifted_slice)
-                np.clip(shifted_slice, dtype_min, dtype_max, out=shifted_slice)
-
-            corrected_data[t] = shifted_slice
-
+            corrected_data[t] = _shift_frame_subpixel(video_arr[t], shift_tuple, fill_value=float(min_value))
         else:
+            int_shift_tuple = tuple(int(round(s)) for s in shift_tuple)
             zero_shift_multi_dimensional(
-                video_data[t],
+                video_arr[t],
                 shifts=int_shift_tuple,
                 fill_value=min_value,
-                out=corrected_data[t]
+                out=corrected_data[t],
             )
 
-    # Optionally, save the drift table to a CSV file
     if save_drift_table:
         drift_table.to_csv(csv_filename, index=False)
 
-    # Return the corrected video data and the drift table
     return corrected_data, drift_table
 
-def apply_subpixel_drift_correction(image, shift=None, *, drift=None):
+
+def apply_subpixel_drift_correction(image, shift):
     """
-    Applies subpixel drift correction to an image using bicubic interpolation.
+    Apply subpixel drift correction to a 2D ``(Y, X)`` or 3D ``(Z, Y, X)`` image using bicubic interpolation.
 
-    Parameters:
-    image (np.array): The input image.
-    shift (tuple): The shift (correction) to apply, in pixels, in array-axis order
-        ((dy, dx) for 2D, (dz, dy, dx) for 3D): e.g.
-        ``estimate_drift(frame1, frame2, order='zyx')``.
-    drift: deprecated keyword alias of `shift`.
+    :param image: Input 2D/3D image array (or DataArray).
+    :param shift: Correction to apply in pixels, in array-axis order (``(dy, dx)`` for 2D,
+        ``(dz, dy, dx)`` for 3D), e.g. the output of :func:`estimate_drift`.
+    :return: Shifted image of the same shape and dtype as ``image`` (integer inputs are
+        rounded and clipped to dtype bounds; exact zero shifts return a copy).
 
-    Returns:
-    np.array: The corrected image.
-
-    Changed (D22, R7-03, 2026-11): the parameter is named `shift` (it is the
-    correction to apply, not the measured drift); ``drift=`` still works and
-    emits a FutureWarning. Positional calls are unchanged.
+    Changed (0.1.0, 2026-12): removed deprecated ``drift=`` alias; added
+    ``check_zyx_input`` validation and shared integer rounding/clamping.
     """
-    if drift is not None:
-        if shift is not None:
-            raise TypeError("Pass either shift or the deprecated drift, not both.")
-        warn_deprecated("apply_subpixel_drift_correction(drift=...)", "shift=", stacklevel=3)
-        shift = drift
-    if shift is None:
-        raise TypeError("apply_subpixel_drift_correction() missing required argument: 'shift'")
-    # Ensure image is a numpy array
-    image = np.asarray(image)
-    min_value = image.min()
-
-    # Efficiently apply subpixel shift using scipy.ndimage.shift
-    # This avoids creating a full coordinate grid (O(N) memory savings)
-    corrected_image = _ndi_shift(image, shift=shift, order=3, mode='constant', cval=min_value)
-
-    return corrected_image
+    check_zyx_input(image, "apply_subpixel_drift_correction")
+    img = np.asarray(image)
+    return _shift_frame_subpixel(img, shift, fill_value=float(img.min()))

@@ -190,14 +190,14 @@ def _(CELLS3D_PIXEL_SIZES, drifted_stack, show_zyx_max_slice_interactive):
 @app.cell
 def _(drifted_stack, estimate_drift, mo, original_stack, true_drifts):
     # One pair of frames: the shift that registers the drifted last frame onto its
-    # undrifted original, in array-axis order (dy, dx) -- the order
+    # undrifted original, in array-axis order (dy, dx) -- the default and the order
     # apply_subpixel_drift_correction takes. (Consecutive frames here are different
     # Z planes, so their content differs; the pair below differs only by the drift.)
     _t = drifted_stack.shape[0] - 1
-    last_shift = estimate_drift(original_stack[_t], drifted_stack[_t], order='zyx')
+    last_shift = estimate_drift(original_stack[_t], drifted_stack[_t])
     _true = tuple(-v for v in true_drifts[_t])
     mo.md(
-        f"`estimate_drift(original[{_t}], drifted[{_t}], order='zyx')` = "
+        f"`estimate_drift(original[{_t}], drifted[{_t}])` = "
         f"({last_shift[0]:.2f}, {last_shift[1]:.2f}); true correction: {_true}"
     )
     return
@@ -205,7 +205,7 @@ def _(drifted_stack, estimate_drift, mo, original_stack, true_drifts):
 
 @app.cell
 def _(apply_drift_correction, drifted_stack):
-    corrected_stack, drift_table = apply_drift_correction(drifted_stack)
+    corrected_stack, drift_table = apply_drift_correction(drifted_stack, reference="pairwise")
     return corrected_stack, drift_table
 
 
@@ -237,6 +237,110 @@ def _(corrected_stack, drifted_stack, plt):
 
     fig.tight_layout()
     fig
+    return
+
+
+@app.cell
+def _(mo):
+    mo.md("""
+    ## Comparing `reference='pairwise'` vs `reference='median'`
+
+    On stacks where morphology stays stable across time (e.g. a real time-lapse),
+    consecutive **`pairwise`** registration can accumulate an *O(T)* linear bias on
+    periodic motion. Opt-in **`reference='median'`** runs a coarse pairwise pass first
+    (so large drifts do not collapse the median template) and then refines every frame
+    directly against a NaN-safe temporal median 1D template, bounding error to *O(1)*.
+
+    On stacks where each "time point" is actually a different Z plane (like `cells3d`
+    above), morphology changes from frame to frame so pairwise registration is typically
+    preferred. Compare both modes below!
+    """)
+    return
+
+
+@app.cell
+def _(apply_drift_correction, drifted_stack, np, plt, true_drifts):
+    # Compare pairwise vs median on the cells3d stack (where content evolves across Z)
+    _, _tbl_pw_z = apply_drift_correction(drifted_stack, reference="pairwise", method="subpixel", progress=False)
+    _, _tbl_med_z = apply_drift_correction(drifted_stack, reference="median", method="subpixel", progress=False)
+    _true_arr = np.asarray(true_drifts, dtype=np.float64)
+    _true_corr_y, _true_corr_x = -_true_arr[:, 0], -_true_arr[:, 1]
+    _t = np.arange(len(_true_corr_x))
+
+    _err_pw_z = np.hypot(_tbl_pw_z["cum_dy"].to_numpy() - _true_corr_y, _tbl_pw_z["cum_dx"].to_numpy() - _true_corr_x)
+    _err_med_z = np.hypot(_tbl_med_z["cum_dy"].to_numpy() - _true_corr_y, _tbl_med_z["cum_dx"].to_numpy() - _true_corr_x)
+
+    fig_cells_cmp, _ax = plt.subplot_mosaic([["err"]], figsize=(8, 3.6))
+    _ax["err"].plot(_t, _err_pw_z, marker="o", ms=3.5, label=f"pairwise (max={_err_pw_z.max():.2f} px)")
+    _ax["err"].plot(_t, _err_med_z, marker="s", ms=3.5, label=f"median (max={_err_med_z.max():.2f} px)")
+    _ax["err"].set_xlabel("Frame (Z plane treated as T)")
+    _ax["err"].set_ylabel("Euclidean error (px)")
+    _ax["err"].set_title("cells3d stack: evolving content across frames")
+    _ax["err"].legend()
+    fig_cells_cmp.tight_layout()
+    fig_cells_cmp
+    return
+
+
+@app.cell
+def _(apply_drift_correction, mo, np, original_stack, plt, shift):
+    # Synthetic multi-cycle periodic oscillation on a fixed scene (same 2D image shifted over time)
+    _scene = original_stack[original_stack.shape[0] // 2].astype(np.float32)
+    _n_cycles, _period, _amp = 5, 10, 3.0
+    _n_frames = _n_cycles * _period
+    _osc_video = np.zeros((_n_frames, *_scene.shape), dtype=np.float32)
+    _gt_corr = np.zeros((_n_frames, 2), dtype=np.float64)
+    for _i in range(_n_frames):
+        _angle = 2 * np.pi * _i / _period
+        _dy = _amp * np.cos(_angle)
+        _dx = _amp * np.sin(_angle)
+        _osc_video[_i] = shift(_scene, shift=(_dy, _dx), order=3, mode="constant", cval=float(_scene.min()))
+        _gt_corr[_i] = (-_dy, -_dx)
+    # Anchor ground truth at t=0 to match forward/both registration tables
+    _gt_corr -= _gt_corr[0]
+
+    _, _tbl_pw = apply_drift_correction(_osc_video, method="subpixel", reverse_time="both", reference="pairwise", progress=False)
+    _, _tbl_med = apply_drift_correction(_osc_video, method="subpixel", reverse_time="both", reference="median", progress=False)
+
+    _t = np.arange(_n_frames)
+    _err_pw_x = _tbl_pw["cum_dx"].to_numpy() - _gt_corr[:, 1]
+    _err_pw_y = _tbl_pw["cum_dy"].to_numpy() - _gt_corr[:, 0]
+    _err_med_x = _tbl_med["cum_dx"].to_numpy() - _gt_corr[:, 1]
+    _err_med_y = _tbl_med["cum_dy"].to_numpy() - _gt_corr[:, 0]
+
+    _pw_max_end = float(max(
+        np.max(np.abs(_err_pw_x[_period::_period])),
+        np.max(np.abs(_err_pw_y[_period::_period])),
+    ))
+    _med_max_end = float(max(
+        np.max(np.abs(_err_med_x[_period::_period])),
+        np.max(np.abs(_err_med_y[_period::_period])),
+    ))
+
+    fig_osc, _axes = plt.subplot_mosaic([["dx_err", "dy_err"]], figsize=(10, 3.8))
+    _axes["dx_err"].plot(_t, _err_pw_x, label="pairwise (both)")
+    _axes["dx_err"].plot(_t, _err_med_x, label="median (global)")
+    _axes["dx_err"].axhline(0, color="k", lw=0.7, ls="--")
+    _axes["dx_err"].set_title("X cumulative error (px)")
+    _axes["dx_err"].set_xlabel("Frame")
+    _axes["dx_err"].legend()
+
+    _axes["dy_err"].plot(_t, _err_pw_y, label="pairwise (both)")
+    _axes["dy_err"].plot(_t, _err_med_y, label="median (global)")
+    _axes["dy_err"].axhline(0, color="k", lw=0.7, ls="--")
+    _axes["dy_err"].set_title("Y cumulative error (px)")
+    _axes["dy_err"].set_xlabel("Frame")
+    _axes["dy_err"].legend()
+
+    fig_osc.tight_layout()
+    mo.vstack([
+        mo.md(
+            f"**Periodic motion ({_n_cycles} cycles, A={_amp} px):** "
+            f"max cycle-endpoint error — `pairwise`: **{_pw_max_end:.3f} px**, "
+            f"`median`: **{_med_max_end:.3f} px**."
+        ),
+        fig_osc,
+    ])
     return
 
 

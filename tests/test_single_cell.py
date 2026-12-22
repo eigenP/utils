@@ -1517,14 +1517,17 @@ def test_outlier_robustness():
     assert np.isclose(row["softmax_p"], 0.9, atol=0.01)
 
 
-def test_annotate_clusters_validation_and_deprecation():
-    """annotate_clusters_by_markers warns on deprecated beta and raises ValueError when both scores and markers are None."""
+def test_annotate_clusters_validation_and_beta_removed():
+    """Verify annotate_clusters_by_markers rejects missing markers and removed beta= parameter.
+
+    Strategy: call without scores/markers (ValueError) and with removed `beta=` kwarg (TypeError).
+    Expected outcome: ValueError when both scores and markers are None; TypeError for `beta=`.
+    """
     adata = _mock_marker_adata()
     with pytest.raises(ValueError, match="Provide `cell_type_markers_dict`"):
         annotate_clusters_by_markers(adata, cluster_key="leiden", scores=None)
 
-    # Changed (D08): FutureWarning naming the removal version (was DeprecationWarning).
-    with pytest.warns(FutureWarning, match="beta.*deprecated.*0.1.0"):
+    with pytest.raises(TypeError, match="beta"):
         annotate_clusters_by_markers(
             adata,
             cluster_key="leiden",

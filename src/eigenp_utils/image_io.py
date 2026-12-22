@@ -17,7 +17,7 @@ Design & Invariants
   ``nd2``) to ``eigenp_utils``. Per-axis ``pixel_sizes`` overrides merge in µm.
   ``lazy=True`` (TIFF only) memmaps uncompressed contiguous series or wraps
   tifffile's zarr store in dask (full-resolution level 0 for pyramidal TIFFs).
-- **``array_to_stczyx_xarray`` (deprecated alias ``numpy_to_stczyx_xarray``)**:
+- **``array_to_stczyx_xarray``**:
   Accepts NumPy/dask arrays and ``xr.DataArray`` without materialising lazy
   data; preserves existing coords, name, and attrs; defaults ``input_axes`` to
   dims (``P`` -> ``S`` when no ``S``; nd2 names RGB-component axis ``S``, so
@@ -55,7 +55,7 @@ import tifffile
 import xml.etree.ElementTree as ET
 
 from ._conventions import (
-    UM, is_inch_unit, is_length_unit, is_pixel_unit, resolve_pixel_sizes, to_um, warn_deprecated,
+    UM, is_inch_unit, is_length_unit, is_pixel_unit, resolve_pixel_sizes, to_um,
     _is_dataarray, check_zyx_input,  # noqa: F401  (re-exported; WASM-safe guard, D31)
 )
 
@@ -761,23 +761,6 @@ def array_to_stczyx_xarray(
         da = da.assign_coords({name: ('S', values, coord_attrs) for name, values in stage.items()})
 
     return da
-
-
-def numpy_to_stczyx_xarray(
-    image_array: np.ndarray,
-    input_axes: str,
-    channel_names: list = None,
-    attrs: dict = None
-) -> xr.DataArray:
-    """Deprecated alias of :func:`array_to_stczyx_xarray`.
-
-    Changed (D08, 2026-11): emits a FutureWarning (was a DeprecationWarning);
-    it will be removed in eigenp_utils 0.1.0.
-    """
-    warn_deprecated("numpy_to_stczyx_xarray", "array_to_stczyx_xarray")
-    return array_to_stczyx_xarray(
-        image_array, input_axes, channel_names=channel_names, attrs=attrs
-    )
 
 
 def _um_factor(unit):

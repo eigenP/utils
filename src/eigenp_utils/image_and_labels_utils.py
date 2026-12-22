@@ -36,7 +36,7 @@ Design & Invariants
   and bottom caps; note that thick-slab max projections still stack outlines
   into filled nuclei.
 - **Sampling & morphology**: Samplers share ``method='nearest'|'linear'|'cubic'``
-  and ``cval`` (``'bicubic'`` is deprecated; unknown names raise).
+  and ``cval`` (unknown names raise).
   ``sample_volume_plane`` returns ``{'Z': offset, 'Y': u, 'X': v}`` and
   prefilters for ``'cubic'``. ``fit_plane_ransac`` accepts ``seed=``;
   ``generate_morphological_surface_mask`` accepts 2D or 3D masks;
@@ -62,7 +62,7 @@ from scipy.interpolate import RegularGridInterpolator
 from skimage import filters, feature, segmentation
 from skimage.segmentation import expand_labels
 
-from ._conventions import UM, check_zyx_input, resolve_pixel_sizes, warn_deprecated
+from ._conventions import UM, check_zyx_input, resolve_pixel_sizes
 
 logger = logging.getLogger(__name__)
 
@@ -70,21 +70,13 @@ logger = logging.getLogger(__name__)
 _INTERPOLATION_ORDERS = {'nearest': 0, 'linear': 1, 'cubic': 3}
 
 
-def _interpolation_order(name, param, stacklevel=4):
-    """Spline order for 'nearest' | 'linear' | 'cubic' ('bicubic': deprecated alias of 'cubic')."""
-    if name == 'bicubic':
-        warn_deprecated(f"{param}='bicubic'", f"{param}='cubic'", stacklevel=stacklevel)
-        name = 'cubic'
+def _interpolation_order(name, param):
+    """Spline order for 'nearest' | 'linear' | 'cubic'."""
     if name not in _INTERPOLATION_ORDERS:
         raise ValueError(
             f"{param} must be one of 'nearest', 'linear' or 'cubic', got {name!r}."
         )
     return _INTERPOLATION_ORDERS[name]
-
-
-def _warn_spacing_alias(stacklevel):
-    """FutureWarning for the legacy `spacing=` parameter; `stacklevel` counts from warn_deprecated."""
-    warn_deprecated("spacing=", "pixel_sizes=", stacklevel=stacklevel)
 
 
 def _pixel_sizes_to_spacing(pixel_sizes, ndim: int, stacklevel: int = 2) -> tuple[float, ...]:
@@ -580,7 +572,6 @@ def voronoi_otsu_labeling(
     image,
     spot_sigma=2,
     outline_sigma=2,
-    spacing=None,
     pixel_sizes=None,
     *,
     min_distance=None,
@@ -602,7 +593,6 @@ def voronoi_otsu_labeling(
     - outline_sigma: Sigma for the Gaussian smoothing used to build the foreground
             mask and intensity relief. Scalar or per-axis sequence (in µm when
             `pixel_sizes` is provided).
-    - spacing: Deprecated alias of `pixel_sizes` (FutureWarning; removed in 0.1.0).
     - pixel_sizes: Optional dict mapping dimension to pixel size, e.g.,
             {'Z': 1.0, 'Y': 0.5, 'X': 0.5}, or a per-axis sequence in (Z)YX order.
     - min_distance: Minimum Euclidean separation between seeds (in µm when
@@ -640,8 +630,7 @@ def voronoi_otsu_labeling(
     count as unknown, strings / booleans raise ValueError, and a scalar means
     isotropic voxels.
 
-    Changed (D08, 2026-11): `spacing=` emits a FutureWarning (it was a
-    DeprecationWarning, which Python hides when attributed to library code).
+    Changed (0.1.0, 2026-12): removed deprecated `spacing=` alias.
 
     Changed (D31, 2026-11): an xarray.DataArray with more than 3 dims (e.g. the
     STCZYX output of load_image) raises TypeError; select one image with
@@ -659,10 +648,6 @@ def voronoi_otsu_labeling(
     ``split_method``, ``keep_unseeded``, and ``backend`` keyword options.
     """
     check_zyx_input(image, "voronoi_otsu_labeling")
-    if spacing is not None:
-        _warn_spacing_alias(stacklevel=4)
-        if pixel_sizes is None:
-            pixel_sizes = spacing
 
     arr = np.asarray(image)
     if arr.ndim not in (2, 3):
@@ -1113,8 +1098,7 @@ def sample_intensity_along_surface_normals(
         If `num_steps` is greater than `thickness`, this results in subpixel sampling. Default is 5.
     interpolation : str, optional
         'nearest' (order 0, default), 'linear' (order 1) or 'cubic' (order 3), the
-        names `sample_volume_plane` uses. 'bicubic' is a deprecated alias of 'cubic'.
-        Other names raise ValueError.
+        names `sample_volume_plane` uses. Other names raise ValueError.
     pixel_sizes : dict, list or ndarray, optional
         Dictionary specifying physical pixel dimensions, e.g., {'Z': 0.79, 'Y': 0.468, 'X': 0.468}.
         If provided, normals and offsets are computed in physical space. Assumes Z, Y, X order.
@@ -1128,10 +1112,10 @@ def sample_intensity_along_surface_normals(
         A 3D array of shape (U, V, num_steps) containing the sampled intensities
         (the image dtype; scipy rounds and clamps integer output).
 
-    Changed (R7-10, 2026-11): 'linear' and 'cubic' are accepted ('linear', 'cubic'
-    and any other name silently used 'nearest'); unknown names raise ValueError;
-    'bicubic' warns (FutureWarning, removed in 0.1.0); new `cval`. A grid with a
-    single row or column raises ValueError (np.gradient crashed).
+    Changed (R7-10, 2026-11): 'linear' and 'cubic' are accepted; unknown names
+    raise ValueError; new `cval`. A grid with a single row or column raises
+    ValueError (np.gradient crashed).
+    Changed (0.1.0, 2026-12): removed deprecated `'bicubic'` alias (use `'cubic'`).
 
     Changed (D01, 2026-11): `pixel_sizes` go through the package's shared parser
     (`_conventions.resolve_pixel_sizes`): a dict's 'unit' (nm, mm, cm, ...) is
@@ -1140,7 +1124,7 @@ def sample_intensity_along_surface_normals(
     count as unknown, strings / booleans raise ValueError, and a scalar means
     isotropic voxels.
     """
-    order = _interpolation_order(interpolation, 'interpolation', stacklevel=4)
+    order = _interpolation_order(interpolation, 'interpolation')
     surface_points_grid = np.asarray(surface_points_grid, dtype=np.float64)
     if surface_points_grid.ndim != 3 or surface_points_grid.shape[-1] != 3 \
             or min(surface_points_grid.shape[:2]) < 2:
@@ -1187,25 +1171,16 @@ from scipy.interpolate import RegularGridInterpolator
 from itertools import product
 from scipy.ndimage import map_coordinates
 
-def _resolve_spacing(
-    spacing: Optional[Union[Iterable[float], Dict[str, float]]] = None,
+def _resolve_pixel_sizes_or_default(
     pixel_sizes: Optional[Union[Dict[str, float], Iterable[float]]] = None,
-    ndim: int = 3
+    ndim: int = 3,
 ) -> tuple[float, ...]:
     """
-    Resolves physical pixel spacing from either `pixel_sizes` or legacy `spacing` argument.
-    Emits UserWarning if neither is provided, and a FutureWarning for `spacing`
-    (deprecated alias; `pixel_sizes` wins when both are given). Always called from
-    a public function, so warnings point at that function's caller.
+    Resolve physical pixel spacing from ``pixel_sizes``, defaulting to isotropic 1.0 with a UserWarning.
+    Always called from a public function so warnings point at that function's caller.
     """
-    if spacing is not None:
-        _warn_spacing_alias(stacklevel=5)
-
     if pixel_sizes is not None:
         return _pixel_sizes_to_spacing(pixel_sizes, ndim, stacklevel=3)
-
-    if spacing is not None:
-        return _pixel_sizes_to_spacing(spacing, ndim, stacklevel=3)
 
     warnings.warn("pixel_sizes not provided; defaulting to isotropic pixel size of 1.0.", UserWarning, stacklevel=3)
     return (1.0,) * ndim
@@ -1219,7 +1194,6 @@ def _ensure_pixel_size_array(pixel_sizes: Optional[Union[Dict[str, float], List[
 
 def create_ellipsoid_struct(
     radius_um: float,
-    spacing: Optional[Union[Iterable[float], Dict[str, float]]] = None,
     pixel_sizes: Optional[Union[Dict[str, float], Iterable[float]]] = None,
     *,
     ndim: int = 3,
@@ -1236,12 +1210,12 @@ def create_ellipsoid_struct(
     count as unknown, strings / booleans raise ValueError, and a scalar means
     isotropic voxels.
 
-    Changed (D08, R8-18, 2026-11): `spacing` (keyword or positional second argument)
-    is a deprecated alias of `pixel_sizes`: FutureWarning, removed in 0.1.0.
+    Changed (0.1.0, 2026-12): removed deprecated `spacing=` alias and promoted
+    `pixel_sizes` to the second parameter.
     """
     if ndim not in (2, 3):
         raise ValueError(f"ndim must be 2 (Y, X) or 3 (Z, Y, X), got {ndim}.")
-    sp = _resolve_spacing(spacing, pixel_sizes, ndim=ndim)
+    sp = _resolve_pixel_sizes_or_default(pixel_sizes, ndim=ndim)
     radius_um = max(float(radius_um), 1e-6)
 
     radii_vox = [radius_um / s for s in sp]
@@ -1258,12 +1232,11 @@ def create_ellipsoid_struct(
 
 def generate_morphological_surface_mask(
     binary_mask: np.ndarray,
-    spacing: Optional[Union[Iterable[float], Dict[str, float]]] = None,
+    pixel_sizes: Optional[Union[Dict[str, float], Iterable[float]]] = None,
     closing_radius_um: float = 10.0,
     surface_depth_um: float = 2.0,
     downscale_factor: int = 2,
     fill_holes: bool = True,
-    pixel_sizes: Optional[Union[Dict[str, float], Iterable[float]]] = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Computes a continuous morphological envelope and extracts the physical surface layer.
@@ -1277,12 +1250,12 @@ def generate_morphological_surface_mask(
     count as unknown, strings / booleans raise ValueError, and a scalar means
     isotropic voxels.
 
-    Changed (D08, R8-18, 2026-11): `spacing` (keyword or positional second argument)
-    is a deprecated alias of `pixel_sizes`: FutureWarning, removed in 0.1.0.
+    Changed (0.1.0, 2026-12): removed deprecated `spacing=` alias and promoted
+    `pixel_sizes` to the second parameter.
     """
     if binary_mask.ndim not in (2, 3):
         raise ValueError(f"binary_mask must be 2D (Y, X) or 3D (Z, Y, X), got {binary_mask.ndim}D.")
-    sp = _resolve_spacing(spacing, pixel_sizes, ndim=binary_mask.ndim)
+    sp = _resolve_pixel_sizes_or_default(pixel_sizes, ndim=binary_mask.ndim)
 
     coords = np.argwhere(binary_mask)
     if coords.size == 0:
@@ -1367,11 +1340,10 @@ def generate_morphological_surface_mask(
 
 def estimate_inter_label_distance(
     labels: np.ndarray,
-    spacing: Optional[Union[Iterable[float], Dict[str, float]]] = None,
+    pixel_sizes: Optional[Union[Dict[str, float], Iterable[float]]] = None,
     sample_size: int = 500,
     k_nearest: int = 2,
-    pixel_sizes: Optional[Union[Dict[str, float], Iterable[float]]] = None,
-    seed: Optional[int] = None
+    seed: Optional[int] = None,
 ) -> dict[str, float]:
     """
     Rapidly estimates characteristic inter-nucleus spacing in physical units (µm).
@@ -1386,10 +1358,10 @@ def estimate_inter_label_distance(
     count as unknown, strings / booleans raise ValueError, and a scalar means
     isotropic voxels.
 
-    Changed (D08, R8-18, 2026-11): `spacing` (keyword or positional second argument)
-    is a deprecated alias of `pixel_sizes`: FutureWarning, removed in 0.1.0.
+    Changed (0.1.0, 2026-12): removed deprecated `spacing=` alias and promoted
+    `pixel_sizes` to the second parameter.
     """
-    sp = _resolve_spacing(spacing, pixel_sizes, ndim=labels.ndim)
+    sp = _resolve_pixel_sizes_or_default(pixel_sizes, ndim=labels.ndim)
 
     unique_ids = np.unique(labels)
     unique_ids = unique_ids[unique_ids != 0]
@@ -1576,7 +1548,7 @@ def sample_volume_plane(
     """
     if p0_phys is None or normal_phys is None:
         raise ValueError("p0_phys and normal_phys must be provided.")
-    spline_order = _interpolation_order(method, 'method', stacklevel=4)
+    spline_order = _interpolation_order(method, 'method')
 
     normal_phys = np.asarray(normal_phys, dtype=np.float64)
     normal_norm = np.linalg.norm(normal_phys)

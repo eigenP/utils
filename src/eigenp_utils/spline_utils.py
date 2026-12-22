@@ -33,7 +33,7 @@ from scipy.interpolate import splprep, splev
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
 
-from ._conventions import resolve_pixel_sizes, warn_deprecated
+from ._conventions import resolve_pixel_sizes
 
 # Function to generate random 3D coordinates
 def generate_random_3d_coordinates(num_points=10, seed=None):
@@ -431,7 +431,7 @@ def spline_length(points, pixel_sizes=None):
     return float(np.sum(np.sqrt(np.sum(steps ** 2, axis=1))))
 
 
-def calculate_spline_length(coords, pixel_sizes=None, resolution=None):
+def calculate_spline_length(coords, pixel_sizes=None):
     """
     Calculates the arc length of a 2D or 3D spline given evaluated points.
 
@@ -445,25 +445,18 @@ def calculate_spline_length(coords, pixel_sizes=None, resolution=None):
       {'Z','Y','X'} (with an optional length 'unit', converted to µm), a scalar, or None.
       A missing Z with known Y and X takes the finest of them; other missing or None
       entries fall back to 1.0. Both warn. Non-finite or non-positive sizes raise.
-    - resolution: Deprecated alias of `pixel_sizes`.
 
     Returns:
     - Real-world length in µm (in pixels for axes without a size).
 
-    Changed (D01, 2026-11): resolution goes through the package's shared
+    Changed (D01, 2026-11): pixel sizes go through the package's shared
     parser: units are converted to µm, a missing Z takes the finest of Y/X
     (it used to be 1.0), and non-positive sizes raise ValueError.
 
-    Changed (D23, R7-06, R8-18, 2026-11): the parameter is `pixel_sizes`
-    (`resolution=` warns, FutureWarning, removed in 0.1.0). An ndarray with 2 or 3
-    rows and at most 3 columns, e.g. 3 points as (3, 3), is ambiguous (rows are read
-    as axes) and warns; use `spline_length` for (N, d) points.
+    Changed (0.1.0, 2026-12): removed deprecated `resolution=` alias.
+    An ndarray with 2 or 3 rows and at most 3 columns, e.g. 3 points as (3, 3),
+    is ambiguous (rows are read as axes) and warns; use `spline_length` for (N, d) points.
     """
-    if resolution is not None:
-        if pixel_sizes is not None:
-            raise TypeError("Pass pixel_sizes or the deprecated resolution, not both.")
-        warn_deprecated("calculate_spline_length(resolution=...)", "pixel_sizes=")
-        pixel_sizes = resolution
 
     ambiguous = (
         isinstance(coords, np.ndarray) and coords.ndim == 2

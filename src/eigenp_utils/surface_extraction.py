@@ -12,8 +12,7 @@ Design & Invariants
 -------------------
 - Split into ``_bin_volume`` / ``_reduced_surface`` / ``_upscale_surface``. For
   out-of-core volumes (dask, zarr, memmap), use ``extract_surface_tiled`` over
-  block-aligned tiles rather than mapping ``extract_surface`` over chunks
-  (``dask_extract_surface`` is a deprecated stub returning ``None``). The tiled
+  block-aligned tiles rather than mapping ``extract_surface`` over chunks. The tiled
   path bins tile-by-tile and runs smoothing, thresholding, and the 10%-of-largest
   debris filter once on the reduced volume so results match whole-volume calls.
 - ``_tile_bounds`` merges a trailing tile shorter than one block plus the
@@ -44,7 +43,7 @@ from scipy.interpolate import RegularGridInterpolator
 from skimage import filters
 
 from .clahe_equalize_adapthist import clahe_u8
-from ._conventions import UM, check_zyx_input, resolve_pixel_sizes, warn_deprecated
+from ._conventions import UM, check_zyx_input, resolve_pixel_sizes
 from typing import Optional, Sequence, Union, Tuple
 
 #: Default blur of `extract_surface`, in binned voxels (Z, Y, X)
@@ -829,44 +828,3 @@ def adjust_mask_location(mask, translation=(0, 0, 0), morph=None, iterations=1, 
         raise ValueError(f"Invalid morphological operation '{morph}'. Options are 'erode' or 'dilate'.")
 
     return mask_translated
-
-
-def dask_extract_surface():
-    """
-    Deprecated: a documentation stub that does nothing; use `extract_surface_tiled`.
-
-    Changed (D08, R7-15, 2026-11): calling it emits a FutureWarning; it will be
-    removed in eigenp_utils 0.1.0.
-
-    =====================================================================
-    Run surface extraction on a large (dask / zarr / memmap) volume
-    =====================================================================
-
-    Use `extract_surface_tiled`: it reads one (Z, tile, tile) block of the volume at a
-    time, block-averages it, and runs smoothing, the threshold and the debris filter
-    once on the whole reduced volume. The result equals `extract_surface` on the full
-    volume. Do not map `extract_surface` over chunks (e.g. `da.map_overlap`): each chunk
-    would be rescaled and Otsu-thresholded on its own (height steps at chunk seams,
-    spurious surfaces in chunks without tissue) and debris would be judged against the
-    chunk instead of the sample.
-
-    A single global threshold, like a single `extract_surface` call, assumes roughly
-    even illumination: correct strong intensity gradients first (e.g. flat-field
-    correction), or pass a fixed `threshold=` in the units of the binned, blurred data.
-
-    # da_image = img_raw.isel(S=0, T=0, C=0).data      # dask array (Z, Y, X)
-
-    surface_mask, height_map = extract_surface_tiled(
-        da_image,
-        downscale_factor=(2, 8, 8),
-        gaussian_sigma=(1, 4, 4),  # binned voxels; or gaussian_sigma_um= + pixel_sizes=
-        clahe_clip=0.00,
-        tile_size=1024,            # rounded up to multiples of the block size
-        return_heightmap=True,
-    )
-
-    # Height map only (avoids allocating the full-resolution boolean mask):
-    height_map = extract_surface_tiled(da_image, downscale_factor=(2, 8, 8), return_mask=False)
-    """
-    warn_deprecated("dask_extract_surface", "extract_surface_tiled")
-    return None

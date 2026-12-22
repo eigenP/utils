@@ -19,7 +19,6 @@ from eigenp_utils import (
     I_SERIES_COLORMAPS,
     color_coded_projection,
     describe_image,
-    hist_imshow,
     i_blue,
     i_bordeaux,
     i_forest,
@@ -311,20 +310,18 @@ def test_savefig_svg_saves_the_given_oo_figure(tmp_path):
     assert "oo figure" in text and "other pyplot figure" not in text
 
 
-def test_savefig_svg_without_fig_warns_or_raises(tmp_path, capsys):
-    """D05 (b): omitting fig gives a FutureWarning naming 0.1.0; with no open figure a ValueError,
-    and no figure is created. Nothing is printed."""
-    plt.close("all")
-    with pytest.raises(ValueError, match="no open figure; pass fig="):
-        savefig_svg(tmp_path / "none.svg")
-    assert plt.get_fignums() == []
+def test_savefig_svg_requires_fig(tmp_path):
+    """Verify savefig_svg requires a keyword-only fig argument in 0.1.0.
 
-    fig, ax = plt.subplots()
-    ax.set_title("current figure")
-    with pytest.warns(FutureWarning, match=r"will be removed in eigenp_utils 0\.1\.0"):
-        savefig_svg(tmp_path / "cur.svg")
-    assert "current figure" in (tmp_path / "cur.svg").read_text()
-    assert capsys.readouterr().out == ""
+    Strategy: call savefig_svg without fig and with fig=None when no pyplot figure is open.
+    Expected outcome: both raise TypeError and no pyplot figure is created.
+    """
+    plt.close("all")
+    with pytest.raises(TypeError, match="fig"):
+        savefig_svg(tmp_path / "none.svg")
+    with pytest.raises(TypeError, match="fig"):
+        savefig_svg(tmp_path / "none.svg", fig=None)
+    assert plt.get_fignums() == []
 
 
 def test_savefig_svg_default_background_is_opaque_white(tmp_path):
@@ -1847,24 +1844,17 @@ def test_describe_image_channel_table_swatches_and_shown_row():
     assert "".join(line.strip() for line in lines) == "/a/" + "dir/" * 20 + "f.tif"
 
 
-def test_hist_imshow_is_a_deprecated_alias_of_describe_image():
-    """Verify hist_imshow emits a FutureWarning naming 0.1.0 and delegates identically to describe_image.
+def test_hist_imshow_removed():
+    """Verify deprecated hist_imshow alias was removed in 0.1.0.
 
-    Changed deliberately (D08): the warning was a DeprecationWarning, hidden by default
-    when attributed to library code; it is now a visible FutureWarning.
+    Strategy: inspect ``eigenp_utils.plotting_utils`` and top-level ``eigenp_utils``.
+    Expected outcome: neither exposes ``hist_imshow``.
     """
-    img = np.random.default_rng(0).random((8, 9))
-    with pytest.warns(FutureWarning, match=r"hist_imshow is deprecated and will be removed in eigenp_utils 0\.1\.0; use describe_image"):
-        res = hist_imshow(img, bins=16)
-    ref = describe_image(img, bins=16)
-    try:
-        assert res["info"] == ref["info"] and res["info_html"] == ref["info_html"]
-        assert list(res["axes"]) == list(ref["axes"])
-        with pytest.warns(FutureWarning):
-            np.testing.assert_array_equal(hist_imshow(img, return_image_only=True), img)
-    finally:
-        plt.close(res["fig"])
-        plt.close(ref["fig"])
+    import eigenp_utils
+    import eigenp_utils.plotting_utils as pu
+
+    assert not hasattr(pu, "hist_imshow")
+    assert not hasattr(eigenp_utils, "hist_imshow")
 
 
 def test_describe_image_draws_row_zero_at_the_top():
