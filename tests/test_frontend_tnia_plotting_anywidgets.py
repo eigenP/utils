@@ -16,7 +16,7 @@ from eigenp_utils.tnia_plotting_anywidgets import show_iso_scatter, show_zyx_max
 
 # Traits the front end reads, copied from a Python widget into a mock model
 _GUI_TRAITS = (
-    "image_data", "x_s", "y_s", "z_s", "x_t", "y_t", "z_t",
+    "image_data", "render_seq", "blending", "projection", "attenuation",
     "x_start", "x_end", "x_max_pos", "sx", "y_start", "y_end", "y_max_pos", "sy",
     "z_start", "z_end", "z_max_pos", "sz",
     "channel_names", "channel_dtypes", "channel_colors", "vmin_list", "vmax_list",
@@ -36,6 +36,7 @@ def _gui_state(w, **extra):
 
 _MOCK_MODEL_JS = """
     const listeners = {};
+    window.saveCount = 0;
     window.mockModel = {
       state: STATE,
       get(key) { return this.state[key]; },
@@ -43,7 +44,7 @@ _MOCK_MODEL_JS = """
         this.state[key] = val;
         (listeners[`change:${key}`] || []).forEach(cb => cb());
       },
-      save_changes() { window.saveTriggered = true; },
+      save_changes() { window.saveTriggered = true; window.saveCount += 1; },
       on(evt, cb) { (listeners[evt] = listeners[evt] || []).push(cb); },
     };
     window.listenerCount = (evt) => (listeners[evt] || []).length;
@@ -104,7 +105,7 @@ def static_widget_server():
     rng = np.random.default_rng(0)
     iso = show_iso_scatter(rng.random(30), rng.random(30), rng.random(30), figsize=(4, 3))
     (base_path / "iso_scatter.js").write_text(iso._esm)
-    iso_state = {k: getattr(iso, k) for k in ("image_data", "elev", "azim", "save_filename", "status_msg")}
+    iso_state = {k: getattr(iso, k) for k in ("image_data", "render_seq", "elev", "azim", "save_filename", "status_msg")}
     iso_html = f"""<!DOCTYPE html>
 <html>
 <head><link rel="stylesheet" href="tnia_plotting_anywidgets.css"></head>
@@ -137,6 +138,7 @@ def static_widget_server():
     const listeners = {{}};
     const state = {json.dumps(full_state)};
 
+    window.saveCount = 0;
     window.mockModel = {{
       state,
       get(key) {{ return this.state[key]; }},
@@ -146,7 +148,7 @@ def static_widget_server():
           listeners[`change:${{key}}`].forEach(cb => cb());
         }}
       }},
-      save_changes() {{ window.saveTriggered = true; }},
+      save_changes() {{ window.saveTriggered = true; window.saveCount += 1; }},
       on(evt, cb) {{
         if (!listeners[evt]) listeners[evt] = [];
         listeners[evt].push(cb);
@@ -347,13 +349,14 @@ def test_frontend_click_registers_despite_proxies_and_race_conditions(page, stat
 
 
 def test_frontend_rangeslider_ui(page, static_widget_server):
-    """Dragging the middle range-slider thumb translates the slab while preserving its width.
+    """Dragging the middle range-slider thumb translates the slab with latest-wins backpressure.
 
     Strategy: locate the ``Translate Range`` thumb on the X range slider, drag it
-    30 px to the right, and read ``x_start`` and ``x_end`` back from the mock model.
-    Expected outcome: mid-drag only the thumb moves (model untouched, no
-    ``save_changes``, so Python does not re-render per pointer move); after
-    release both bounds shift upward by the exact same delta.
+    in two hops (+10 px then +30 px) without acknowledging ``render_seq``, then
+    release and acknowledge ``render_seq`` once.
+    Expected outcome: only the first move triggers ``save_changes`` (``saveCount == 1``)
+    while the thumb keeps tracking the pointer; after release and the ``render_seq``
+    ack, the latest resting bounds flush (``saveCount == 2``) with preserved width.
     """
     page.goto(static_widget_server)
 
@@ -371,23 +374,28 @@ def test_frontend_rangeslider_ui(page, static_widget_server):
     start_x = box["x"] + box["width"] / 2
     start_y = box["y"] + box["height"] / 2
 
-    page.evaluate("window.saveTriggered = false")
+    page.evaluate("window.saveTriggered = false; window.saveCount = 0")
     page.mouse.move(start_x, start_y)
     page.mouse.down()
+    page.mouse.move(start_x + 10, start_y)
     page.mouse.move(start_x + 30, start_y, steps=5)
-    # While dragging only the slider moves; the model (and the Python render)
-    # is updated once, on release.
-    assert page.evaluate("window.saveTriggered") is False
-    assert page.evaluate("window.mockModel.get('x_start')") == initial_x_start
+    # Only the first move goes in flight until Python echoes render_seq.
+    assert page.evaluate("window.saveTriggered") is True
+    assert page.evaluate("window.saveCount") == 1
+    in_flight_start = page.evaluate("window.mockModel.get('x_start')")
     moved = translate_thumb.bounding_box()
     assert moved["x"] > box["x"] + 15
     page.mouse.up()
-    assert page.evaluate("window.saveTriggered") is True
+    assert page.evaluate("window.saveCount") == 1
+
+    # Python finishes the in-flight render and bumps render_seq -> latest flushes.
+    page.evaluate("window.mockModel.set('render_seq', (window.mockModel.get('render_seq') || 0) + 1)")
+    assert page.evaluate("window.saveCount") == 2
 
     new_x_start = page.evaluate("window.mockModel.get('x_start')")
     new_x_end = page.evaluate("window.mockModel.get('x_end')")
 
-    assert new_x_start > initial_x_start
+    assert new_x_start > in_flight_start >= initial_x_start
     assert new_x_end > initial_x_end
     assert (new_x_end - new_x_start) == (initial_x_end - initial_x_start)
 
@@ -397,16 +405,18 @@ def test_frontend_rangeslider_integer_step_on_both_inputs(page, static_widget_se
 
     The fixture volume is built without `pixel_sizes`, so every scale trait is
     1.0 and the boxes hold raw voxel indices. Strategy: read the `step`
-    attribute the widget assigned to each number input. A start box stepping by
-    1 while its end box steps by 0.01 (or carries no step at all) lets the
-    spinner arrows produce fractional slab bounds on one side only, so every
-    box is expected to report a step of exactly "1".
+    attribute the widget assigned to each range-slider number input. A start box
+    stepping by 1 while its end box steps by 0.01 (or carries no step at all)
+    lets the spinner arrows produce fractional slab bounds on one side only, so
+    every box is expected to report a step of exactly "1".
     """
     page.goto(static_widget_server)
     page.get_by_text("X Range").wait_for(state="visible")
 
     steps = page.evaluate(
-        "() => [...document.querySelectorAll('input[type=number]')].map(i => i.step)"
+        "() => [...document.querySelectorAll('input[type=number]')]"
+        ".filter(i => i.getAttribute('aria-label') !== 'attenuation value')"
+        ".map(i => i.step)"
     )
 
     # Three sliders (X, Y, Z), each with a start and an end box.
@@ -504,30 +514,35 @@ def test_frontend_histogram_vrange_slider_and_width(page, static_widget_server):
     tbox = track.bounding_box()
     vmax_thumb = page.locator("div[title='vmax']").first
     b = vmax_thumb.bounding_box()
-    vmax_before = page.evaluate("window.mockModel.get('vmax_list')[0]")
-    page.evaluate("window.saveTriggered = false")
+    page.evaluate("window.saveTriggered = false; window.saveCount = 0")
     page.mouse.move(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2)
     page.mouse.down()
+    page.mouse.move(tbox["x"] + tbox["width"] * 0.75, b["y"] + b["height"] / 2)
     page.mouse.move(tbox["x"] + tbox["width"] / 2, b["y"] + b["height"] / 2, steps=5)
-    # While dragging only the slider moves; the model (and the Python render)
-    # is updated once, on release.
-    assert page.evaluate("window.mockModel.get('vmax_list')[0]") == vmax_before
-    assert page.evaluate("window.saveTriggered") is False
+    # Only the first move goes in flight until Python echoes render_seq.
+    assert page.evaluate("window.saveTriggered") is True
+    assert page.evaluate("window.saveCount") == 1
     moved = vmax_thumb.bounding_box()
     assert abs(moved["x"] + moved["width"] / 2 - (tbox["x"] + tbox["width"] / 2)) < 4
     page.mouse.up()
-    assert page.evaluate("window.saveTriggered") is True
+    assert page.evaluate("window.saveCount") == 1
+
+    page.evaluate("window.mockModel.set('render_seq', (window.mockModel.get('render_seq') || 0) + 1)")
+    assert page.evaluate("window.saveCount") == 2
 
     vmin0 = page.evaluate("window.mockModel.get('vmin_list')[0]")
     vmax0 = page.evaluate("window.mockModel.get('vmax_list')[0]")
     assert isinstance(vmax0, int) and abs(vmax0 - 128) <= 3
     assert vmin0 == 0
 
+    # Acknowledge the flushed render before dragging the middle thumb.
+    page.evaluate("window.mockModel.set('render_seq', (window.mockModel.get('render_seq') || 0) + 1)")
     mid = page.locator("div[title='Shift vmin and vmax']").first.bounding_box()
     page.mouse.move(mid["x"] + mid["width"] / 2, mid["y"] + mid["height"] / 2)
     page.mouse.down()
     page.mouse.move(mid["x"] + mid["width"] / 2 + tbox["width"] / 8, mid["y"] + mid["height"] / 2)
     page.mouse.up()
+    page.evaluate("window.mockModel.set('render_seq', (window.mockModel.get('render_seq') || 0) + 1)")
     vmin1 = page.evaluate("window.mockModel.get('vmin_list')[0]")
     vmax1 = page.evaluate("window.mockModel.get('vmax_list')[0]")
     assert vmin1 > 0 and vmax1 - vmin1 == vmax0 - vmin0
@@ -697,7 +712,7 @@ def test_frontend_range_slider_with_zero_max_is_hidden_and_stays_at_zero(page, s
     assert page.get_by_text("X Range").is_visible() and page.get_by_text("Y Range").is_visible()
 
     page.evaluate(
-        "() => { const z_end = [...document.querySelectorAll('input[type=number]')][5];"
+        "() => { const z_end = document.querySelector(\"input[aria-label='Z Range end']\");"
         " z_end.value = '1'; z_end.dispatchEvent(new Event('change')); }"
     )
     assert page.evaluate("window.mockModel.get('z_end')") == 0
@@ -960,15 +975,15 @@ def test_frontend_range_boxes_show_physical_values_with_units(page, static_widge
     page.wait_for_function("window.rendered === true")
     assert page.get_by_text("X Range (µm)").is_visible()
     xs, ye = page.evaluate("[window.mockModel.get('x_start'), window.mockModel.get('x_end')]")
-    boxes = page.locator("input[type=number]")
-    assert float(boxes.nth(0).input_value()) == pytest.approx(xs * 0.5)
-    assert boxes.nth(0).get_attribute("step") == "0.5"
-    boxes.nth(0).fill("10")
-    boxes.nth(0).dispatch_event("change")
+    x_start_box = page.locator("input[aria-label='X Range start']")
+    assert float(x_start_box.input_value()) == pytest.approx(xs * 0.5)
+    assert x_start_box.get_attribute("step") == "0.5"
+    x_start_box.fill("10")
+    x_start_box.dispatch_event("change")
     assert page.evaluate("window.mockModel.get('x_start')") == 20
     page.evaluate("""() => { const m = window.mockModel; const rd = structuredClone(m.get('range_display'));
         rd.x.offset = 100; m.set('range_display', rd); }""")
-    assert float(boxes.nth(0).input_value()) == pytest.approx((20 + 100) * 0.5)
+    assert float(x_start_box.input_value()) == pytest.approx((20 + 100) * 0.5)
 
     page.goto(static_widget_server)
     page.get_by_text("X Range (px)").wait_for(state="visible")
@@ -1014,10 +1029,12 @@ def test_frontend_sliders_work_from_the_keyboard_and_are_labelled(page, static_w
     page.keyboard.press("ArrowRight")
     assert page.evaluate("window.mockModel.get('x_end')") == xe + 1
     assert end.get_attribute("aria-valuenow") == str(xe + 1)
+    page.evaluate("window.mockModel.set('render_seq', (window.mockModel.get('render_seq') || 0) + 1)")
     page.locator("div[title='Translate Range']").first.focus()
     page.keyboard.press("ArrowLeft")
     assert page.evaluate("[window.mockModel.get('x_start'), window.mockModel.get('x_end')]") == [xs - 1, xe]
 
+    page.evaluate("window.mockModel.set('render_seq', (window.mockModel.get('render_seq') || 0) + 1)")
     vmax0 = page.evaluate("window.mockModel.get('vmax_list')[0]")
     page.locator("div[title='vmax']").first.focus()
     page.keyboard.press("ArrowLeft")
@@ -1151,3 +1168,55 @@ def test_frontend_iso_scatter_has_the_white_theme_and_an_export_status_line(page
     assert status.inner_text() == "saved /abs/iso_1.svg"
     page.evaluate("window.mockModel.set('status_msg', 'error: could not save')")
     assert "tnia-error" in status.get_attribute("class")
+
+
+def test_frontend_blending_and_projection_controls(page, static_widget_server):
+    """Blending/Projection dropdowns sync with the model and Attenuation shows only for attenuated_mip."""
+    page.goto(static_widget_server)
+    page.get_by_text("X Range").wait_for(state="visible")
+
+    blending = page.locator("select[aria-label='blending mode']")
+    projection = page.locator("select[aria-label='projection mode']")
+    att_slider = page.locator("input[aria-label='attenuation']")
+    att_input = page.locator("input[aria-label='attenuation value']")
+
+    assert blending.input_value() == "additive"
+    assert projection.input_value() == "mip"
+    assert not att_slider.is_visible()
+    assert not att_input.is_visible()
+
+    blending.select_option("screen")
+    assert page.evaluate("window.mockModel.get('blending')") == "screen"
+
+    projection.select_option("attenuated_mip")
+    assert page.evaluate("window.mockModel.get('projection')") == "attenuated_mip"
+    assert att_slider.is_visible() and att_input.is_visible()
+
+    att_input.fill("0.25")
+    att_input.dispatch_event("change")
+    assert page.evaluate("window.mockModel.get('attenuation')") == pytest.approx(0.25)
+
+    projection.select_option("average")
+    assert not att_slider.is_visible()
+    assert not att_input.is_visible()
+
+
+def test_frontend_iso_scatter_slider_backpressure(page, static_widget_server):
+    """Rapid elev slider input events coalesce behind render_seq with latest-wins delivery."""
+    page.goto(f"{static_widget_server}/iso.html")
+    page.wait_for_function("window.rendered === true")
+
+    page.evaluate("""() => {
+        window.saveCount = 0;
+        const slider = document.querySelector("input[type='range']");
+        for (const v of ['10', '25', '45']) {
+            slider.value = v;
+            slider.dispatchEvent(new Event('input'));
+        }
+    }""")
+    assert page.evaluate("window.saveCount") == 1
+    assert page.evaluate("window.mockModel.get('elev')") == 10
+
+    page.evaluate("window.mockModel.set('render_seq', (window.mockModel.get('render_seq') || 0) + 1)")
+    assert page.evaluate("window.saveCount") == 2
+    assert page.evaluate("window.mockModel.get('elev')") == 45

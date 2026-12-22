@@ -1,7 +1,8 @@
 // Front end of IsoScatterWidget: the isometric figure, elevation / azimuth
 // sliders and a save button. Same conventions as the ortho viewers (D14):
 // the light theme of tnia_plotting_anywidgets.css (colours there, geometry
-// inline), labelled controls and a status line for the export outcome (D15).
+// inline), labelled controls, latest-wins render_seq backpressure, and a
+// status line for the export outcome (D15).
 export default {
   render({ model, el }) {
     el.classList.add("tnia-viewer");
@@ -9,6 +10,75 @@ export default {
     el.style.display = "flex";
     el.style.flexDirection = "column";
     el.style.gap = "10px";
+
+    // Latest-wins in-flight gating: at most one Python render runs at a time,
+    // coalescing rapid slider moves into the newest pending trait values.
+    function createRenderGate(targetModel) {
+      let inFlight = false;
+      let pending = null;
+      let fallbackTimer = null;
+
+      const clearTimer = () => {
+        if (fallbackTimer !== null) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+      };
+
+      const applyPatch = (patch) => {
+        let changed = false;
+        for (const [key, value] of Object.entries(patch)) {
+          if (targetModel.get(key) !== value) {
+            targetModel.set(key, value);
+            changed = true;
+          }
+        }
+        return changed;
+      };
+
+      const flush = () => {
+        if (!pending || inFlight) return;
+        const patch = pending;
+        pending = null;
+        if (!applyPatch(patch)) return;
+        inFlight = true;
+        targetModel.save_changes();
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = null;
+          inFlight = false;
+          flush();
+        }, 5000);
+      };
+
+      targetModel.on("change:render_seq", () => {
+        clearTimer();
+        inFlight = false;
+        flush();
+      });
+
+      return {
+        schedule(patch) {
+          if (targetModel.get("render_seq") === undefined) {
+            if (applyPatch(patch)) targetModel.save_changes();
+            return;
+          }
+          pending = Object.assign(pending || {}, patch);
+          if (!inFlight) flush();
+        },
+        getPending(key) {
+          return pending && Object.prototype.hasOwnProperty.call(pending, key)
+            ? pending[key]
+            : undefined;
+        },
+        dispose() {
+          clearTimer();
+          pending = null;
+          inFlight = false;
+        },
+      };
+    }
+
+    const renderGate = createRenderGate(model);
 
     const imgContainer = document.createElement("div");
     imgContainer.style.minWidth = "0";
@@ -45,19 +115,33 @@ export default {
       valueDisplay.style.width = "60px";
       valueDisplay.style.textAlign = "right";
 
+      let dragging = false;
       function update() {
-        const val = model.get(traitName);
+        if (dragging) return;
+        const queued = renderGate.getPending(traitName);
+        const val = queued !== undefined ? queued : model.get(traitName);
         input.value = val;
         valueDisplay.textContent = `${val}°`;
       }
 
       update();
-
       model.on(`change:${traitName}`, update);
 
+      input.addEventListener("pointerdown", () => { dragging = true; });
+      const endDrag = () => { dragging = false; };
+      input.addEventListener("pointerup", endDrag);
+      input.addEventListener("pointercancel", endDrag);
+
       input.addEventListener("input", () => {
-        model.set(traitName, parseFloat(input.value));
-        model.save_changes();
+        const val = parseFloat(input.value);
+        valueDisplay.textContent = `${val}°`;
+        renderGate.schedule({ [traitName]: val });
+      });
+      input.addEventListener("change", () => {
+        dragging = false;
+        const val = parseFloat(input.value);
+        valueDisplay.textContent = `${val}°`;
+        renderGate.schedule({ [traitName]: val });
       });
 
       container.appendChild(labelEl);
@@ -67,8 +151,7 @@ export default {
       return container;
     }
 
-    // Camera controls
-    // Updated Azimuth range to -180 to 180 to support default -60
+    // Camera controls (azimuth -180..180 supports default -60)
     const elevSlider = createSlider("Elevation", "elev", -90, 90, 1);
     const azimSlider = createSlider("Azimuth", "azim", -180, 180, 1);
 
@@ -123,7 +206,6 @@ export default {
     saveContainer.appendChild(saveLabel);
     saveContainer.appendChild(saveBtn);
 
-    // Assemble UI
     el.appendChild(imgContainer);
 
     const controlsDiv = document.createElement("div");
@@ -143,5 +225,9 @@ export default {
 
     model.on("change:image_data", updateImage);
     updateImage();
+
+    return () => {
+      renderGate.dispose();
+    };
   }
 };

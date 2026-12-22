@@ -275,11 +275,6 @@ def _savefig_without_fig(tmp_path):
         plt.close(fig)
 
 
-def _tnia_plotting_3d():
-    sys.modules.pop("eigenp_utils.tnia_plotting_3d", None)
-    importlib.import_module("eigenp_utils.tnia_plotting_3d")
-
-
 def _annotate_beta():
     pytest.importorskip("scanpy")
     import numpy as np
@@ -328,26 +323,6 @@ def _bicubic():
                         u_range_um=(-2, 2), v_range_um=(-2, 2), u_res=4, v_res=4, method="bicubic")
 
 
-def _widget(**kw):
-    def run(tmp_path):
-        import matplotlib.pyplot as plt
-        from eigenp_utils.tnia_plotting_anywidgets import show_zyx_max_slice_interactive
-
-        try:
-            show_zyx_max_slice_interactive(_vol(), **kw)
-        finally:
-            plt.close("all")
-    return run
-
-
-def _iso_scatter(tmp_path):
-    import numpy as np
-    from eigenp_utils.tnia_plotting_anywidgets import show_iso_scatter
-
-    x = np.arange(5.0)
-    show_iso_scatter(x, x, x, sxy=1.0, sz=2.0)
-
-
 def _drift_default_order():
     import numpy as np
     from eigenp_utils.maxproj_registration import estimate_drift
@@ -356,33 +331,7 @@ def _drift_default_order():
     estimate_drift(a, np.roll(a, 1, axis=0))
 
 
-def _slice_widget_colors(tmp_path):
-    from eigenp_utils.tnia_plotting_anywidgets import TNIASliceWidget
-
-    TNIASliceWidget(_vol(), colors=["lime"])
-
-
-def _scatter(**kw):
-    def run(tmp_path):
-        import numpy as np
-        from eigenp_utils.tnia_plotting_anywidgets import TNIAScatterWidget
-
-        x = np.linspace(0.0, 10.0, 20)
-        TNIAScatterWidget(x, x, x, **kw)
-    return run
-
-
 LEGACY = {
-    # Viewers
-    "colors=": _widget(colors=["lime"]),
-    "sxy/sz": _widget(sxy=0.5, sz=1.0),
-    "x_s..z_s": _widget(x_s=3),
-    "x_t..z_t": _widget(x_t=3),
-    "IsoScatter sxy/sz": _iso_scatter,
-    "TNIASliceWidget(colors=)": _slice_widget_colors,
-    "TNIAScatterWidget x_s..z_s": _scatter(x_s=3.0),
-    "TNIAScatterWidget x_t..z_t": _scatter(x_t=2.0),
-    "tnia_plotting_3d": lambda tmp_path: _tnia_plotting_3d(),
     # Plotting / I/O
     "hist_imshow": lambda tmp_path: _hist_imshow(),
     "numpy_to_stczyx_xarray": _call("image_io", "numpy_to_stczyx_xarray", _vol, "ZYX"),
@@ -422,7 +371,7 @@ LEGACY = {
 
 # deprecated on import: the warning points at the importing line (here importlib,
 # because the test imports through importlib.import_module)
-IMPORT_LEGACY = {"tnia_plotting_3d"}
+IMPORT_LEGACY = set()
 
 
 @pytest.mark.parametrize("name", list(LEGACY))

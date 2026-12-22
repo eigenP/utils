@@ -214,14 +214,14 @@ def test_2d_interactive_input_promoted_to_single_z_slice():
     Strategy: pass a single 2D array, a list of two 2D arrays, and a 2D array
     for the point annotator to their public factory functions.
     Expected outcome: each widget promotes input to ``dims == (1, Y, X)`` with
-    ``z_s == z_start == z_end == 0`` and produces a rendered ``image_data`` PNG.
+    ``z_start == z_end == 0`` and produces a rendered ``image_data`` PNG.
     """
     rng = np.random.default_rng(0)
     im2d = rng.random((20, 30)).astype(np.float32)
 
     w1 = show_zyx_max_slice_interactive(im2d)
     assert w1.dims == (1, 20, 30)
-    assert (w1.z_s, w1.z_start, w1.z_end) == (0, 0, 0)
+    assert (w1.z_start, w1.z_end) == (0, 0)
     assert w1.num_channels == 1 and w1.image_data
 
     w2 = show_zyx_max_slice_interactive([im2d, im2d * 0.5])
@@ -397,29 +397,18 @@ def test_slice_widget_colormap_resolution_and_padding(n_channels, colormap, expe
     ],
 )
 def test_deprecated_colors_warns_once_at_caller(caller):
-    """Verify passing deprecated ``colors=`` emits exactly one ``FutureWarning`` pointing to the caller.
-
-    Strategy: invoke each static and interactive entry point with ``colors='red'``
-    while recording warnings.
-    Expected outcome: exactly one ``FutureWarning`` mentioning ``'colors'`` and
-    the removal version 0.1.0 is emitted, with ``filename == __file__``.
-    (Changed by D08: it was a DeprecationWarning, hidden by default.)
-    """
+    """Verify retired ``colors=`` raises ``TypeError`` on every static and interactive entry point."""
     rng = np.random.default_rng(0)
     im = rng.random((4, 8, 8)).astype(np.float32)
     pts = (rng.random(12) * 4, rng.random(12) * 8, rng.random(12) * 8)
 
-    with warnings.catch_warnings(record=True) as rec:
-        warnings.simplefilter("always")
+    with pytest.raises(TypeError, match="colors"):
         if caller == "show_zyx":
-            fig = show_zyx(im[0], im[:, 0, :], im[:, :, 0], colors="red")
-            plt.close(fig)
+            show_zyx(im[0], im[:, 0, :], im[:, :, 0], colors="red")
         elif caller == "show_zyx_max":
-            fig = show_zyx_max(im, colors="red")
-            plt.close(fig)
+            show_zyx_max(im, colors="red")
         elif caller == "show_zyx_max_slabs":
-            fig = show_zyx_max_slabs(im, colors="red")
-            plt.close(fig)
+            show_zyx_max_slabs(im, colors="red")
         elif caller == "show_zyx_max_slice_interactive":
             show_zyx_max_slice_interactive(im, colors="red")
         elif caller == "show_zyx_max_slice_interactive_point_annotator":
@@ -427,25 +416,13 @@ def test_deprecated_colors_warns_once_at_caller(caller):
         else:
             show_zyx_max_scatter_interactive(pts, colors="red", render="points")
 
-    dep = [r for r in rec if issubclass(r.category, FutureWarning) and "'colors'" in str(r.message)]
-    assert len(dep) == 1, dep
-    assert dep[0].filename == __file__
-    assert "eigenp_utils 0.1.0" in str(dep[0].message)
-
 
 @pytest.mark.parametrize(
     "kind",
     ["slice", "annotator", "scatter"],
 )
 def test_deprecation_warnings_interactive_legacy_kwargs(kind):
-    """Verify legacy ``sxy``/``sz``, ``x_s``/``y_s``/``z_s``, and ``x_t``/``y_t``/``z_t`` kwargs emit ``FutureWarning``.
-
-    Strategy: call each interactive factory function with each deprecated
-    parameter group.
-    Expected outcome: each call emits a ``FutureWarning`` pointing to the
-    replacement parameter (``pixel_sizes``, ``slabs_position``, ``slabs_thickness``).
-    (Changed by D08: it was a DeprecationWarning, hidden by default.)
-    """
+    """Verify retired ``sxy``/``sz``, ``x_s..z_s``, and ``x_t..z_t`` kwargs raise ``TypeError``."""
     rng = np.random.default_rng(2)
     im = np.zeros((10, 20, 30), dtype=np.float32)
     pts = (rng.random(10) * 10, rng.random(10) * 20, rng.random(10) * 30)
@@ -457,11 +434,11 @@ def test_deprecation_warnings_interactive_legacy_kwargs(kind):
             return show_zyx_max_slice_interactive_point_annotator(im, **kw)
         return show_zyx_max_scatter_interactive(pts, render="points", **kw)
 
-    with pytest.warns(FutureWarning, match=r"'sxy'/'sz' is deprecated .*0\.1\.0.*'pixel_sizes'"):
+    with pytest.raises(TypeError, match="sxy"):
         _call(sxy=0.5, sz=2.0)
-    with pytest.warns(FutureWarning, match=r"'x_s'/'y_s'/'z_s' is deprecated .*'slabs_position'"):
+    with pytest.raises(TypeError, match="x_s"):
         _call(x_s=5, y_s=10, z_s=5)
-    with pytest.warns(FutureWarning, match=r"'x_t'/'y_t'/'z_t' is deprecated .*'slabs_thickness'"):
+    with pytest.raises(TypeError, match="x_t"):
         _call(x_t=2, y_t=3, z_t=4)
 
 
@@ -548,32 +525,10 @@ def test_pixel_size_dict_with_missing_axis_falls_back_to_one():
 
 
 def test_deprecated_tnia_plotting_3d_warning():
-    """Verify importing ``tnia_plotting_3d`` emits a ``FutureWarning`` and re-exports every name in ``__all__``.
-
-    Strategy: evict ``eigenp_utils.tnia_plotting_3d`` from ``sys.modules``,
-    re-import under ``warnings.catch_warnings``, and compare every symbol in
-    ``__all__`` against ``eigenp_utils.tnia_plotting_anywidgets``.
-    Expected outcome: emits one ``FutureWarning`` naming the removal version
-    0.1.0, and every name in ``__all__`` resolves to the identical object on
-    ``tnia_plotting_anywidgets``. (Changed by D08: it was a DeprecationWarning
-    without a removal version.)
-    """
-    if "eigenp_utils.tnia_plotting_3d" in sys.modules:
-        del sys.modules["eigenp_utils.tnia_plotting_3d"]
-
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        import eigenp_utils.tnia_plotting_3d as tnia3d
-
-        assert len(w) == 1
-        assert issubclass(w[-1].category, FutureWarning)
-        assert "deprecated" in str(w[-1].message) and "eigenp_utils 0.1.0" in str(w[-1].message)
-
-    assert len(tnia3d.__all__) > 0
-    for name in tnia3d.__all__:
-        assert hasattr(tnia3d, name), f"tnia_plotting_3d missing {name!r}"
-        assert hasattr(tpa, name), f"tnia_plotting_anywidgets missing {name!r}"
-        assert getattr(tnia3d, name) is getattr(tpa, name)
+    """Verify the retired ``tnia_plotting_3d`` shim module has been removed."""
+    sys.modules.pop("eigenp_utils.tnia_plotting_3d", None)
+    with pytest.raises(ModuleNotFoundError, match="tnia_plotting_3d"):
+        import eigenp_utils.tnia_plotting_3d  # noqa: F401
 
 
 # ---------------------------------------------------------------------------
@@ -762,8 +717,9 @@ def test_interactive_kwargs_images(factory_fn):
     )
     assert w.show_crosshair is False
     assert w.sync_on_hover is True
-    assert w.z_t == 1 and w.y_t == 3 and w.x_t == 8
-    assert w.z_s == 2 and w.y_s == 10 and w.x_s == 29
+    assert (w.z_start, w.z_end) == (1, 3)
+    assert (w.y_start, w.y_end) == (7, 13)
+    assert (w.x_start, w.x_end) == (21, 29)
     assert w.sz == 2.0 and w.sy == 1.0 and w.sx == 0.5
 
 
@@ -790,8 +746,9 @@ def test_interactive_kwargs_scatter():
     )
     assert w.show_crosshair is False
     assert w.sync_on_hover is True
-    assert w.z_t == 1 and w.y_t == 3 and w.x_t == 8
-    assert w.z_s == 1 and w.y_s == 1 and w.x_s == 1
+    assert (w.z_start, w.z_end) == (0, 1)
+    assert (w.y_start, w.y_end) == (0, 1)
+    assert (w.x_start, w.x_end) == (0, 1)
     assert w.sz == 2.0 and w.sy == 1.0 and w.sx == 0.5
 
 
@@ -1018,25 +975,20 @@ def test_single_slider_start_end_sync_translate_and_clamp():
 
     w.x_start = 10
     w.x_end = 20
-    assert (w.x_s, w.x_t) == (15, 5)
+    assert (w.x_start, w.x_end) == (10, 20)
+    assert w._slab_center("x") == 15
 
-    # Range translation (+10)
-    w.x_start = 20
-    w.x_end = 30
-    assert (w.x_s, w.x_t) == (25, 5)
-
-    # Center/thickness -> start/end
-    w.x_s = 40
-    w.x_t = 10
-    assert (w.x_start, w.x_end) == (30, 50)
+    # Range translation (+10) via _translate_slab preserves width
+    w._translate_slab("x", 25)
+    assert (w.x_start, w.x_end) == (20, 30)
+    assert w._slab_center("x") == 25
 
     # Out-of-range write clamps cleanly to [0, X - 1]
     w.x_start = 0
     w.x_end = 10 ** 6
     assert w.x_start == 0
     assert w.x_end == 59
-    assert w.x_s == (w.x_start + w.x_end) // 2
-    assert w.x_t == (w.x_end - w.x_start) // 2
+    assert w._slab_center("x") == 29
     assert w.warning_msg == ""
 
 
@@ -1747,9 +1699,9 @@ def test_ground_truth_annotation_all_planes():
     ]
 
     for step, (plane, target_z, target_y, target_x) in enumerate(targets, start=1):
-        widget.z_s = target_z
-        widget.y_s = target_y
-        widget.x_s = target_x
+        widget._translate_slab("z", target_z)
+        widget._translate_slab("y", target_y)
+        widget._translate_slab("x", target_x)
 
         fig = widget._render()
         try:
@@ -1812,7 +1764,9 @@ def test_annotation_deletion():
             plt.close(fig)
 
     widget.annotation_action = "delete"
-    widget.z_s, widget.y_s, widget.x_s = 5, 10, 15
+    widget._translate_slab("z", 5)
+    widget._translate_slab("y", 10)
+    widget._translate_slab("x", 15)
 
     # Control 1: annotation_mode=False ignores clicks
     widget.annotation_mode = False
@@ -1826,8 +1780,8 @@ def test_annotation_deletion():
     widget.click_coords = {"plane": "xy", "x": far_x, "y": far_y, "t": 2}
     assert [5, 10, 15] in widget.points
 
-    # Control 3: wrong Z slab (z_s=0, z_t=1 -> slab [0, 1] excludes z=5) does not delete
-    widget.z_s = 0
+    # Control 3: wrong Z slab (slab [0, 1] excludes z=5) does not delete
+    widget._translate_slab("z", 0)
     cx, cy = _plane_click("xy", 5, 10, 15)
     widget.click_coords = {"plane": "xy", "x": cx, "y": cy, "t": 3}
     assert [5, 10, 15] in widget.points
@@ -1836,7 +1790,9 @@ def test_annotation_deletion():
     for step, (plane, tz, ty, tx) in enumerate(
         [("xy", 5, 10, 15), ("zy", 10, 40, 20), ("xz", 12, 25, 50)], start=4
     ):
-        widget.z_s, widget.y_s, widget.x_s = tz, ty, tx
+        widget._translate_slab("z", tz)
+        widget._translate_slab("y", ty)
+        widget._translate_slab("x", tx)
         cx, cy = _plane_click(plane, tz, ty, tx)
         widget.click_coords = {"plane": plane, "x": cx, "y": cy, "t": step}
         assert [tz, ty, tx] not in widget.points
@@ -1870,18 +1826,18 @@ def test_hover_sync_all_planes():
         plt.close(fig)
 
     widget.hover_coords = {"plane": "xy", "x": xy_fx, "y": xy_fy, "t": 1}
-    assert (widget.x_s, widget.y_s) == (80, 25)
+    assert (widget._slab_center("x"), widget._slab_center("y")) == (80, 25)
 
     widget.hover_coords = {"plane": "zy", "x": zy_fx, "y": zy_fy, "t": 2}
-    assert (widget.z_s, widget.y_s) == (12, 40)
+    assert (widget._slab_center("z"), widget._slab_center("y")) == (12, 40)
 
     widget.hover_coords = {"plane": "xz", "x": xz_fx, "y": xz_fy, "t": 3}
-    assert (widget.x_s, widget.z_s) == (30, 4)
+    assert (widget._slab_center("x"), widget._slab_center("z")) == (30, 4)
 
     # Negative control: sync_on_hover=False ignores hover_coords
     widget.sync_on_hover = False
     widget.hover_coords = {"plane": "xy", "x": xy_fx, "y": xy_fy, "t": 4}
-    assert (widget.x_s, widget.y_s, widget.z_s) == (30, 40, 4)
+    assert (widget._slab_center("x"), widget._slab_center("y"), widget._slab_center("z")) == (30, 40, 4)
 
 
 def test_hover_sync_with_rotate_view():
@@ -1917,16 +1873,23 @@ def test_hover_sync_with_rotate_view():
     finally:
         plt.close(fig)
 
+    # Narrow the slabs from full-volume so translation does not clamp at the borders.
+    with widget.hold_trait_notifications():
+        widget.x_start, widget.x_end = 0, 2
+        widget.y_start, widget.y_end = 0, 2
+        widget.z_start, widget.z_end = 0, 2
+
     widget.hover_coords = {"plane": "xy", "x": coords["xy"][0], "y": coords["xy"][1], "t": 1}
-    assert (widget.x_s, widget.y_s) == (tx, ty)
+    assert (widget._slab_center("x"), widget._slab_center("y")) == (tx, ty)
 
-    widget.x_s = 5
+    widget._translate_slab("x", 5)
     widget.hover_coords = {"plane": "xz", "x": coords["xz"][0], "y": coords["xz"][1], "t": 2}
-    assert (widget.x_s, widget.z_s) == (tx, tz)
+    assert (widget._slab_center("x"), widget._slab_center("z")) == (tx, tz)
 
-    widget.y_s, widget.z_s = 5, 5
+    widget._translate_slab("y", 5)
+    widget._translate_slab("z", 5)
     widget.hover_coords = {"plane": "zy", "x": coords["zy"][0], "y": coords["zy"][1], "t": 3}
-    assert (widget.z_s, widget.y_s) == (tz, ty)
+    assert (widget._slab_center("z"), widget._slab_center("y")) == (tz, ty)
 
 
 # ---------------------------------------------------------------------------
@@ -1962,8 +1925,8 @@ def test_widget_construction_renders_figure_once(monkeypatch):
 @pytest.mark.parametrize("trait, value", [
     ("x_start", 12),
     ("x_end", 40),
-    ("z_s", 5),
-    ("y_t", 4),
+    ("z_start", 5),
+    ("y_end", 20),
 ])
 def test_slab_trait_change_renders_figure_once(trait, value):
     """Moving one slab control must rasterize the figure exactly once.
@@ -2069,7 +2032,8 @@ def test_vmin_above_vmax_still_renders_with_vmax_vmin_plus_one():
         plt.close(fig)
 
     inverted = w.image_data
-    w.z_s = w.z_s + 2  # later renders still work (the crosshairs move)
+    with w.hold_trait_notifications():
+        w.z_start, w.z_end = w.z_start + 2, w.z_end + 2  # later renders still work (the crosshairs move)
     assert w.image_data != inverted
 
     w.vmax_list = [900.0]  # negative control: an ordered range is used as given
@@ -2472,8 +2436,9 @@ def test_copy_params_emits_reusable_physical_parameters():
     pixel_sizes = {"Z": 2.0, "Y": 0.5, "X": 0.5}
     w = show_zyx_max_slice_interactive(vol, pixel_sizes=pixel_sizes, figsize=(4, 4))
 
-    w.x_s, w.y_s, w.z_s = 20, 16, 6
-    w.x_t, w.y_t, w.z_t = 4, 3, 2
+    w.x_start, w.x_end = 16, 24
+    w.y_start, w.y_end = 13, 19
+    w.z_start, w.z_end = 4, 8
 
     w.copy_params_trigger += 1
     params = eval(f"dict({w.copy_params_string})", {"__builtins__": {"dict": dict}}, {})
@@ -2486,8 +2451,9 @@ def test_copy_params_emits_reusable_physical_parameters():
 
     rebuilt = show_zyx_max_slice_interactive(vol, pixel_sizes=pixel_sizes, figsize=(4, 4), **params)
 
-    assert (rebuilt.z_s, rebuilt.y_s, rebuilt.x_s) == (w.z_s, w.y_s, w.x_s)
-    assert (rebuilt.z_t, rebuilt.y_t, rebuilt.x_t) == (w.z_t, w.y_t, w.x_t)
+    assert (rebuilt.z_start, rebuilt.z_end) == (w.z_start, w.z_end)
+    assert (rebuilt.y_start, rebuilt.y_end) == (w.y_start, w.y_end)
+    assert (rebuilt.x_start, rebuilt.x_end) == (w.x_start, w.x_end)
 
 
 def test_scatter_copy_params_round_trip():
@@ -2649,6 +2615,10 @@ def test_widget_module_runs_without_installed_package(tmp_path):
     src = Path(tpa.__file__).parent
     for name in (
         "tnia_plotting_anywidgets.py",
+        "_ortho_render.py",
+        "_ortho_widgets.py",
+        "_ortho_scatter.py",
+        "_iso_scatter.py",
         "tnia_plotting_anywidgets.js",
         "tnia_plotting_anywidgets.css",
         "iso_scatter.js",
@@ -3017,8 +2987,11 @@ def test_rotation_sense_is_the_same_for_images_and_points():
         finally:
             plt.close(fig)
         if render == "points":
+            with w.hold_trait_notifications():
+                w.x_start, w.x_end = 0, 2
+                w.y_start, w.y_end = 0, 2
             w.hover_coords = {"plane": "xy", "x": hx, "y": hy}
-            assert (w.x_s, w.y_s) == (85, 50)
+            assert (w._slab_center("x"), w._slab_center("y")) == (85, 50)
 
 
 @pytest.mark.parametrize("plane, angle, pixel_sizes", [
@@ -3222,7 +3195,8 @@ def test_scatter_density_panels_scale_bar_and_hover_use_data_units():
     finally:
         plt.close(fig)
     w.hover_coords = {"plane": "xy", "x": hx, "y": hy}
-    assert abs(w.x_s - (750 - w.xmin)) <= 2 and abs(w.y_s - (250 - w.ymin)) <= 2, (w.x_s, w.y_s)
+    cx, cy = w._slab_center("x"), w._slab_center("y")
+    assert abs(cx - (750 - w.xmin)) <= 2 and abs(cy - (250 - w.ymin)) <= 2, (cx, cy)
 
 
 def test_scatter_density_bin_colour_encodes_value_not_sum():
@@ -3348,8 +3322,11 @@ def test_points_mode_scales_y_by_sy():
         hx, hy = _fig_frac(fig, fig.axXY, 30 * 1, 60 * 2)
     finally:
         plt.close(fig)
+    with w.hold_trait_notifications():
+        w.x_start, w.x_end = 0, 2
+        w.y_start, w.y_end = 0, 2
     w.hover_coords = {"plane": "xy", "x": hx, "y": hy}
-    assert (w.x_s, w.y_s) == (30, 60)
+    assert (w._slab_center("x"), w._slab_center("y")) == (30, 60)
 
 
 def test_points_mode_scale_bar_matches_rotated_panel():
@@ -3679,15 +3656,14 @@ def test_compositor_default_colours_follow_the_blend_mode():
 
 
 def test_default_blending_is_unchanged():
-    """Verify ``blending=None`` stays pixel-identical to additive (colors) and maximum (colormaps).
-
-    Strategy: compare ``show_zyx`` with ``blending=None`` against explicit
-    ``'additive'`` for color names and ``'maximum'`` for colormap names.
-    Expected outcome: rendered XY arrays are bit-for-bit equal.
-    """
+    """Verify ``blending=None`` defaults to additive for colours/dark colormaps and minimum for white-start ones."""
     rng = np.random.default_rng(0)
     planes = [rng.random((6, 7)).astype(np.float32) for _ in range(2)]
-    for cmap, mode in ((["magenta", "cyan"], "additive"), (["viridis", "magma"], "maximum")):
+    for cmap, mode in (
+        (["magenta", "cyan"], "additive"),
+        (["viridis", "magma"], "additive"),
+        (["I Blue", "I Bordeaux"], "minimum"),
+    ):
         f0 = show_zyx(planes, planes, planes, colormap=cmap)
         f1 = show_zyx(planes, planes, planes, colormap=cmap, blending=mode)
         try:
@@ -3695,6 +3671,9 @@ def test_default_blending_is_unchanged():
         finally:
             plt.close(f0)
             plt.close(f1)
+    xy0 = create_multichannel_rgb_cmap(planes, planes, planes, colormap=["viridis", "magma"])[0]
+    xy1 = create_multichannel_rgb_cmap(planes, planes, planes, colormap=["viridis", "magma"], blend="additive")[0]
+    np.testing.assert_array_equal(xy0, xy1)
 
 
 def test_minimum_blending_uses_a_white_theme():
@@ -3946,7 +3925,9 @@ def test_slice_widget_blending_and_projection_kwargs():
     w = show_zyx_max_slice_interactive(
         chans, blending="minimum", projection="attenuated_mip", attenuation=0.2
     )
-    assert not {"blending", "projection", "attenuation"} & set(w.trait_names())
+    assert {"blending", "projection", "attenuation"} <= set(w.trait_names())
+    for t in ("blending", "projection", "attenuation"):
+        assert w.trait_metadata(t, "sync") is True
     assert w.colors_resolved == ["black", "magenta"]
     assert w.channel_colors[0] == "#000000"  # dark ink kept on the white GUI
     fig = w._render()
@@ -4084,16 +4065,11 @@ def test_viewer_rejects_unselected_scene_or_time():
 
 
 def test_viewer_deprecated_colors_arg_applies_to_dataarray():
-    """Verify deprecated ``colors=`` still warns and overrides a DataArray's ``color`` coord.
-
-    Strategy: pass a DataArray with a ``color`` coordinate along ``C`` together
-    with deprecated ``colors=['red', 'blue']`` to ``show_zyx_max_slice_interactive``.
-    Expected outcome: emits ``FutureWarning`` and applies ``['red', 'blue']``.
-    (Changed by D08: it was a DeprecationWarning.)
-    """
+    """Verify retired ``colors=`` raises ``TypeError`` and ``colormap=`` overrides a DataArray's ``color`` coord."""
     da = _xarray_viewer_da().sel(C=["DAPI", "TBXT"])
-    with pytest.warns(FutureWarning):
-        w = show_zyx_max_slice_interactive(da, colors=["red", "blue"])
+    with pytest.raises(TypeError, match="colors"):
+        show_zyx_max_slice_interactive(da, colors=["red", "blue"])
+    w = show_zyx_max_slice_interactive(da, colormap=["red", "blue"])
     assert w.colors_resolved == ["red", "blue"]
 
 
@@ -4201,21 +4177,23 @@ def test_signed_data_are_not_clipped_at_zero():
     finally:
         plt.close(fig)
 
+    import eigenp_utils._ortho_widgets as _ow
+
     seen = {}
-    orig = tpa.show_zyx_max_slabs
+    orig = _ow.show_zyx_max_slabs
 
     def spy(*args, **kwargs):
         seen.update(vmin=kwargs["vmin"])
         return orig(*args, **kwargs)
 
-    tpa.show_zyx_max_slabs = spy
+    _ow.show_zyx_max_slabs = spy
     try:
         w.vmin_list = [""]
         assert seen["vmin"] == pytest.approx(lo)
         wm.vmin_list = ["", 1.0]
         assert seen["vmin"] == pytest.approx([lo, 1.0])
     finally:
-        tpa.show_zyx_max_slabs = orig
+        _ow.show_zyx_max_slabs = orig
 
 
 def test_outlier_free_data_keep_vmax_within_one_grey_level_of_the_max():
@@ -4243,18 +4221,20 @@ def test_attenuated_mip_uses_the_display_range():
     Expected outcome: the projector's (lo, hi) equals the XY panel's clim.
     """
     vol = _hot_pixel_volume().astype(np.float32)
+    import eigenp_utils._ortho_render as _or
+
     seen = []
-    orig = tpa._projector_for
+    orig = _or._projector_for
 
     def spy(projection, attenuation, lo=None, hi=None):
         seen.append((lo, hi))
         return orig(projection, attenuation, lo, hi)
 
-    tpa._projector_for = spy
+    _or._projector_for = spy
     try:
         fig = show_zyx_max(vol, projection="attenuated_mip")
     finally:
-        tpa._projector_for = orig
+        _or._projector_for = orig
     try:
         assert seen and seen[0] == pytest.approx(_xy_clim(fig))
     finally:
@@ -4511,7 +4491,7 @@ def test_scatter_follows_the_blending_rule():
     n = 300
     pts = (rng.uniform(0, 10, n), rng.uniform(0, 40, n), rng.uniform(0, 40, n))
     vals = rng.random((n, 2))
-    for cmap, mode in ((["viridis", "magma"], "maximum"), (["red", "lime"], "additive")):
+    for cmap, mode in ((["viridis", "magma"], "additive"), (["red", "lime"], "additive")):
         for render in ("points", "density"):
             w0 = show_zyx_max_scatter_interactive(pts, channels=vals, colormap=cmap, render=render)
             w1 = show_zyx_max_scatter_interactive(pts, channels=vals, colormap=cmap, render=render, blending=mode)
@@ -4749,27 +4729,17 @@ def test_dead_rotation_and_normalisation_helpers_are_gone():
 # ---------------------------------------------------------------------------
 
 def test_widget_classes_deprecate_legacy_kwargs_and_still_apply_them():
-    """D08 / R8-09 / R2-14: the widget classes warn on legacy names and keep honouring them.
-
-    Strategy: build ``TNIASliceWidget(colors=...)`` and
-    ``TNIAScatterWidget(..., x_s=..., x_t=...)`` directly.
-    Expected outcome: each emits a ``FutureWarning`` naming the replacement
-    and removal version 0.1.0; the colour is applied and the scatter slab is
-    placed (it used to be dropped silently).
-    """
+    """Verify retired legacy kwargs raise ``TypeError`` when passed directly to widget classes."""
     vol = _structured_volume()
-    with pytest.warns(FutureWarning, match=r"'colors'.*0\.1\.0.*'colormap'"):
-        w = TNIASliceWidget(vol, colors="red")
-    assert w.colors_resolved == ["red"]
+    with pytest.raises(TypeError, match="colors"):
+        TNIASliceWidget(vol, colors="red")
 
     rng = np.random.default_rng(0)
     pts = rng.uniform(0, 40, (200, 3))
-    with pytest.warns(FutureWarning, match="'x_s'/'y_s'/'z_s'.*'slabs_position'"):
-        ws = tpa.TNIAScatterWidget(pts[:, 2], pts[:, 1], pts[:, 0], x_s=10, y_s=20, z_s=20)
-    assert ws.x_s == 10 - int(ws.xmin)
-    with pytest.warns(FutureWarning, match="'x_t'/'y_t'/'z_t'.*'slabs_thickness'"):
-        ws = tpa.TNIAScatterWidget(pts[:, 2], pts[:, 1], pts[:, 0], x_t=3, y_t=3, z_t=3)
-    assert ws.x_t == 3
+    with pytest.raises(TypeError, match="x_s"):
+        tpa.TNIAScatterWidget(pts[:, 2], pts[:, 1], pts[:, 0], x_s=10, y_s=20, z_s=20)
+    with pytest.raises(TypeError, match="x_t"):
+        tpa.TNIAScatterWidget(pts[:, 2], pts[:, 1], pts[:, 0], x_t=3, y_t=3, z_t=3)
 
 
 # ---------------------------------------------------------------------------
@@ -4808,7 +4778,7 @@ def test_copy_kwargs_round_trip_even_and_odd_width_slabs(factory):
     rebuilt = factory(vol, pixel_sizes=ps, figsize=(4, 4),
                       slabs_position=params["slabs_position"], slabs_thickness=params["slabs_thickness"])
     assert [getattr(rebuilt, a) for a in _SLABS] == [10, 13, 20, 26, 4, 8]
-    assert (rebuilt.y_s, rebuilt.y_t, rebuilt.z_s, rebuilt.z_t) == (23, 3, 6, 2)
+    assert (rebuilt.y_start, rebuilt.y_end, rebuilt.z_start, rebuilt.z_end) == (20, 26, 4, 8)
 
 
 def test_scatter_slabs_are_physical_like_the_image_viewer_and_round_trip():
@@ -4854,8 +4824,8 @@ def test_hover_sync_keeps_an_even_slab_width():
     fig = w._render()
     fx, fy = _fig_frac(fig, fig.axXY, 30.5, 20.5)
     w.hover_coords = {"plane": "xy", "x": fx, "y": fy, "t": 1}
-    assert (w.x_start, w.x_end) == (29, 32) and w.x_s == 30
-    assert w.y_end - w.y_start == y_width and w.y_s == 20
+    assert (w.x_start, w.x_end) == (29, 32) and w._slab_center("x") == 30
+    assert w.y_end - w.y_start == y_width and w._slab_center("y") == 20
 
 
 def test_annotator_delete_uses_the_drawn_slab_and_a_screen_pixel_radius():
@@ -4956,7 +4926,8 @@ def test_annotation_on_a_projection_snaps_to_the_depth_of_the_clicked_object(pla
 
     w = show_zyx_max_slice_interactive_point_annotator(vol, annotate=True, snap_depth=False, **full)
     _click_voxel(w, plane, 5, 30, 40, 1)
-    centre = {"xy": [20, 30, 40], "zy": [5, 30, 32], "xz": [5, 32, 40]}[plane]
+    # Inclusive full-volume slabs [0, 39] and [0, 63] have integer centres 19 and 31.
+    centre = {"xy": [19, 30, 40], "zy": [5, 30, 31], "xz": [5, 31, 40]}[plane]
     assert w.points == [centre]
 
 
@@ -4970,12 +4941,12 @@ def test_snap_depth_falls_back_to_the_centre_for_flat_profiles_and_average():
     vol = np.zeros((40, 64, 64), np.float32)
     w = show_zyx_max_slice_interactive_point_annotator(vol, annotate=True, slabs_thickness=(1000, 1000, 1000))
     _click_voxel(w, "xy", 5, 30, 40, 1)
-    assert w.points == [[20, 30, 40]]
+    assert w.points == [[19, 30, 40]]
     vol[5, 30, 40] = 1.0
     w = show_zyx_max_slice_interactive_point_annotator(vol, annotate=True, projection="average",
                                                        slabs_thickness=(1000, 1000, 1000))
     _click_voxel(w, "xy", 5, 30, 40, 1)
-    assert w.points == [[20, 30, 40]]
+    assert w.points == [[19, 30, 40]]
 
 
 # ---------------------------------------------------------------------------
@@ -5015,7 +4986,7 @@ def test_show_zyx_max_slabs_defaults_to_the_full_range_and_clamps_with_a_warning
 _DISPLAY_KWARGS = {
     "pixel_sizes", "figsize", "colormap", "vmin", "vmax", "gamma", "opacity", "blending",
     "rotate_view", "channel_labels", "channel_label_fontsize_pt", "scale_bar_show",
-    "scale_bar_fontsize_pt", "subplot_bg", "use_plt", "channel_axis", "colors",
+    "scale_bar_fontsize_pt", "subplot_bg", "use_plt", "channel_axis",
 }
 
 
@@ -5283,21 +5254,12 @@ def test_iso_scatter_integer_colours_are_categories():
 
 
 def test_iso_scatter_sxy_sz_are_deprecated_and_still_apply():
-    """D16 / D08 / R2-15 / R8-17: IsoScatter's ``sxy``/``sz`` warn and still apply, also for empty input.
-
-    Strategy: pass ``sxy=0.2, sz=2`` to ``show_iso_scatter`` with points and
-    with empty arrays; then no ``sxy``/``sz`` (negative control).
-    Expected outcome: a FutureWarning naming 'pixel_sizes' and 0.1.0, and
-    the sizes applied (the empty path used 1.0 and nothing warned); no
-    warning without them; one figsize default for widget and factory.
-    """
+    """Verify retired ``sxy``/``sz`` kwargs raise ``TypeError`` on IsoScatter while default figsize matches."""
     X, Y, Z = _iso_points(n=30)
-    with pytest.warns(FutureWarning, match=r"'sxy'/'sz'.*0\.1\.0.*'pixel_sizes'"):
-        w = show_iso_scatter(X, Y, Z, sxy=0.2, sz=2.0, figsize=(4, 4))
-    assert (w.sx, w.sy, w.sz) == (0.2, 0.2, 2.0)
-    with pytest.warns(FutureWarning, match="'sxy'/'sz'"):
-        w = IsoScatterWidget(np.array([]), np.array([]), np.array([]), sxy=0.2, sz=2.0, figsize=(4, 4))
-    assert (w.sx, w.sz) == (0.2, 2.0)
+    with pytest.raises(TypeError, match="sxy"):
+        show_iso_scatter(X, Y, Z, sxy=0.2, sz=2.0, figsize=(4, 4))
+    with pytest.raises(TypeError, match="sxy"):
+        IsoScatterWidget(np.array([]), np.array([]), np.array([]), sxy=0.2, sz=2.0, figsize=(4, 4))
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         show_iso_scatter(X, Y, Z, figsize=(4, 4))
@@ -5357,7 +5319,7 @@ def test_snap_depth_ignores_nan_voxels_like_the_projection():
     vol[3, 10, 10] = np.nan
     w = show_zyx_max_slice_interactive_point_annotator(vol, projection="minip", **full)
     _click_voxel(w, "xy", 12, 10, 10, 1)
-    assert w.points == [[w.z_s, 10, 10]]
+    assert w.points == [[w._slab_center("z"), 10, 10]]
 
 
 def test_snap_depth_follows_the_attenuated_projection():
@@ -5466,21 +5428,10 @@ def test_iso_scatter_does_not_warn_below_max_points():
 
 
 def test_deprecated_tnia_plotting_3d_warning_points_at_the_importer():
-    """D08: the ``tnia_plotting_3d`` FutureWarning is attributed to the importing line, not the shim.
-
-    Strategy: evict the module and re-import it with a plain ``import``
-    statement from this test, recording warnings.
-    Expected outcome: one FutureWarning whose filename is this test file (it
-    pointed at tnia_plotting_3d.py, so per-module filters and the shown
-    location did not reach the user's code).
-    """
+    """Verify importing the removed ``tnia_plotting_3d`` shim raises ``ModuleNotFoundError``."""
     sys.modules.pop("eigenp_utils.tnia_plotting_3d", None)
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
+    with pytest.raises(ModuleNotFoundError, match="tnia_plotting_3d"):
         import eigenp_utils.tnia_plotting_3d  # noqa: F401
-    fw = [x for x in w if issubclass(x.category, FutureWarning)]
-    assert len(fw) == 1
-    assert Path(fw[0].filename).resolve() == Path(__file__).resolve()
 
 
 # ---------------------------------------------------------------------------
@@ -5540,26 +5491,21 @@ def test_annotation_mode_toggle_does_not_render():
 
 
 def test_unread_traits_are_removed_or_not_synced():
-    """R3-16 / R2-21: traits the front end never reads are gone or kept Python-only.
-
-    Expected outcome: ``min_thickness``, ``*_thick_max`` and ``*_min_pos`` no
-    longer exist; ``x_s`` ... ``z_t``, ``points`` and ``display_dpi`` are
-    traits without ``sync``; the traits the JS reads stay synced, and
-    ``x_max_pos`` is the last index. Writing ``x_s`` still moves the slab.
-    """
+    """Verify legacy/unused traits are gone, Python-only traits stay unsynced, and UI traits stay synced."""
     w = show_zyx_max_slice_interactive_point_annotator(_structured_volume((16, 40, 48)), figsize=(4, 4))
     names = set(w.trait_names())
     for gone in ("min_thickness", "x_thick_max", "y_thick_max", "z_thick_max",
-                 "x_min_pos", "y_min_pos", "z_min_pos"):
+                 "x_min_pos", "y_min_pos", "z_min_pos",
+                 "x_s", "y_s", "z_s", "x_t", "y_t", "z_t"):
         assert gone not in names
-    for local in ("x_s", "y_s", "z_s", "x_t", "y_t", "z_t", "points", "display_dpi"):
+    assert not hasattr(w, "_syncing_traits")
+    for local in ("points", "display_dpi"):
         assert local in names and not w.trait_metadata(local, "sync")
     for synced in ("x_start", "x_end", "x_max_pos", "sx", "annotation_mode", "status_msg",
-                   "vmin_auto", "vmax_auto", "range_display", "channel_controls"):
+                   "vmin_auto", "vmax_auto", "range_display", "channel_controls",
+                   "render_seq", "blending", "projection", "attenuation"):
         assert w.trait_metadata(synced, "sync")
     assert (w.z_max_pos, w.y_max_pos, w.x_max_pos) == (15, 39, 47)
-    w.x_s = 10
-    assert (w.x_start + w.x_end) // 2 == 10
 
 
 def test_auto_display_range_is_synced_and_used_for_a_cleared_box():
@@ -5905,3 +5851,151 @@ def test_display_dpi_must_be_positive_and_finite(bad):
         show_zyx_max_slice_interactive(_structured_volume(), figsize=(4, 4), display_dpi=bad)
     w.display_dpi = 150
     assert w.image_data != img
+
+
+def test_live_blending_switch_updates_default_palettes_and_preserves_explicit():
+    """Switching ``blending`` live updates default palettes/bg and preserves explicit user choices."""
+    from eigenp_utils._conventions import PALETTE, PALETTE_MINIMUM
+
+    vol = _structured_volume()
+    # Slice widget with default colours switches between PALETTE and PALETTE_MINIMUM.
+    ws = show_zyx_max_slice_interactive([vol, vol], figsize=(4, 4))
+    assert ws.blending == "additive"
+    assert ws.colors_resolved == PALETTE[:2]
+    ws.blending = "minimum"
+    assert ws.colors_resolved == PALETTE_MINIMUM[:2]
+    ws.blending = "additive"
+    assert ws.colors_resolved == PALETTE[:2]
+
+    # Slice widget with explicit colormap keeps user colours on blending switch.
+    ws_exp = show_zyx_max_slice_interactive([vol, vol], colormap=["cyan", "yellow"], figsize=(4, 4))
+    ws_exp.blending = "minimum"
+    assert ws_exp.colors_resolved == ["cyan", "yellow"]
+
+    # Annotator keeps the appended Annotations channel colour when blending switches.
+    wa = show_zyx_max_slice_interactive_point_annotator([vol, vol], figsize=(4, 4))
+    annot_color = wa.colors_resolved[-1]
+    wa.blending = "minimum"
+    assert wa.colors_resolved[:-1] == PALETTE_MINIMUM[:2]
+    assert wa.colors_resolved[-1] == annot_color
+
+    # Scatter widget switches default palette and default subplot_bg; preserves explicit values.
+    pts = _scatter_points(n=80)
+    vals = np.random.default_rng(1).random((80, 2))
+    wsc = show_zyx_max_scatter_interactive(pts, channels=vals, render="density", figsize=(4, 4))
+    assert wsc.blending == "additive" and wsc.subplot_bg == "black"
+    wsc.blending = "minimum"
+    assert wsc.subplot_bg == "white"
+    assert [mcolors.to_hex(c) for c in wsc.colors_rgb] == [mcolors.to_hex(c) for c in PALETTE_MINIMUM[:2]]
+
+    wsc_exp = show_zyx_max_scatter_interactive(
+        pts, channels=vals, colormap=["cyan", "yellow"], subplot_bg="navy", render="density", figsize=(4, 4)
+    )
+    wsc_exp.blending = "minimum"
+    assert wsc_exp.subplot_bg == "navy"
+    assert [mcolors.to_hex(c) for c in wsc_exp.colors_rgb] == [mcolors.to_hex("cyan"), mcolors.to_hex("yellow")]
+
+
+def test_live_projection_and_attenuation_controls_validation_and_copy_params():
+    """Live ``projection``/``attenuation`` changes re-render, validate inputs, and round-trip via copy_params."""
+    rng = np.random.default_rng(5)
+    vol = rng.uniform(0, 100, (10, 24, 24)).astype(np.float32)
+    vol[1, 12, 12] = 95.0
+    vol[8, 12, 12] = 100.0
+    w = show_zyx_max_slice_interactive(vol, figsize=(4, 4), slabs_thickness=(1000, 1000, 1000))
+    assert (w.blending, w.projection, w.attenuation) == ("additive", "mip", 0.05)
+
+    # Defaults omitted from copy_params_string.
+    params_default = _eval_copy_params(w)
+    assert "blending" not in params_default
+    assert "projection" not in params_default
+    assert "attenuation" not in params_default
+
+    img_mip = w.image_data
+    w.projection = "average"
+    assert w.image_data != img_mip
+    params_avg = _eval_copy_params(w)
+    assert params_avg["projection"] == "average"
+    assert "attenuation" not in params_avg
+
+    w.projection = "minip"
+    assert w.image_data != img_mip
+
+    w.projection = "attenuated_mip"
+    img_att_default = w.image_data
+    w.attenuation = 0.3
+    assert w.image_data != img_att_default
+    w.blending = "screen"
+    params_att = _eval_copy_params(w)
+    assert params_att["blending"] == "screen"
+    assert params_att["projection"] == "attenuated_mip"
+    assert params_att["attenuation"] == pytest.approx(0.3)
+
+    # Validation errors reject bad trait values without clobbering current state.
+    with pytest.raises(traitlets.TraitError):
+        w.blending = "multiply"
+    assert w.blending == "screen"
+    with pytest.raises(traitlets.TraitError):
+        w.projection = "bogus"
+    assert w.projection == "attenuated_mip"
+    with pytest.raises(traitlets.TraitError):
+        w.attenuation = -0.1
+    assert w.attenuation == pytest.approx(0.3)
+
+
+def test_render_seq_increments_monotonically_on_normal_deduped_and_error_renders():
+    """Both ortho and iso widgets bump ``render_seq`` in ``finally:`` even on dedupe or render errors."""
+    vol = _structured_volume()
+    w = show_zyx_max_slice_interactive(vol, figsize=(4, 4))
+    seq0 = w.render_seq
+
+    # Normal render
+    w.x_start = w.x_start + 1
+    assert w.render_seq == seq0 + 1
+
+    # Deduplicated render (same state set via another observer path)
+    seq1 = w.render_seq
+    w._render_wrapper(traitlets.Bunch(name="x_start"))
+    assert w.render_seq == seq1 + 1
+
+    # Error inside _render still acknowledges render_seq so JS never stalls.
+    orig_render = w._render
+    def boom():
+        raise RuntimeError("boom")
+    w._render = boom
+    try:
+        seq2 = w.render_seq
+        w.scale_bar_show = not w.scale_bar_show
+        assert w.render_seq == seq2 + 1
+    finally:
+        w._render = orig_render
+
+    # IsoScatterWidget behaves the same way.
+    X, Y, Z = _iso_points(n=30)
+    iso = show_iso_scatter(X, Y, Z, figsize=(4, 3))
+    iseq0 = iso.render_seq
+    iso.elev = iso.elev + 5.0
+    assert iso.render_seq == iseq0 + 1
+    orig_iso_render = iso._render
+    iso._render = boom
+    try:
+        iseq1 = iso.render_seq
+        with pytest.raises(RuntimeError, match="boom"):
+            iso.azim = iso.azim + 5.0
+        assert iso.render_seq == iseq1 + 1
+    finally:
+        iso._render = orig_iso_render
+
+
+def test_preview_png_frames_decode_cleanly():
+    """Interactive preview frames encoded with ``compress_level=1`` decode as valid RGBA PNGs."""
+    vol = _structured_volume()
+    w = show_zyx_max_slice_interactive(vol, figsize=(4, 3))
+    arr = mpimg.imread(io.BytesIO(base64.b64decode(w.image_data)))
+    assert arr.ndim == 3 and arr.shape[:2] == (300, 400) and arr.shape[2] in (3, 4)
+
+    X, Y, Z = _iso_points(n=30)
+    iso = show_iso_scatter(X, Y, Z, figsize=(4, 3))
+    iso_arr = mpimg.imread(io.BytesIO(base64.b64decode(iso.image_data)))
+    assert iso_arr.ndim == 3 and iso_arr.shape[2] in (3, 4)
+

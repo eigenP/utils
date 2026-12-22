@@ -38,6 +38,83 @@ export default {
       return b;
     }
 
+    // Latest-wins in-flight gating: at most one Python render runs at a time,
+    // coalescing rapid slider moves and key repeats into the newest trait values.
+    function valuesEqual(a, b) {
+      if (a === b) return true;
+      if (Array.isArray(a) && Array.isArray(b)) {
+        return a.length === b.length && a.every((v, i) => v === b[i]);
+      }
+      return false;
+    }
+
+    function createRenderGate(targetModel) {
+      let inFlight = false;
+      let pending = null;
+      let fallbackTimer = null;
+
+      const clearTimer = () => {
+        if (fallbackTimer !== null) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+      };
+
+      const applyPatch = (patch) => {
+        let changed = false;
+        for (const [key, value] of Object.entries(patch)) {
+          if (!valuesEqual(targetModel.get(key), value)) {
+            targetModel.set(key, value);
+            changed = true;
+          }
+        }
+        return changed;
+      };
+
+      const flush = () => {
+        if (!pending || inFlight) return;
+        const patch = pending;
+        pending = null;
+        if (!applyPatch(patch)) return;
+        inFlight = true;
+        targetModel.save_changes();
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = null;
+          inFlight = false;
+          flush();
+        }, 5000);
+      };
+
+      targetModel.on("change:render_seq", () => {
+        clearTimer();
+        inFlight = false;
+        flush();
+      });
+
+      return {
+        schedule(patch) {
+          if (targetModel.get("render_seq") === undefined) {
+            if (applyPatch(patch)) targetModel.save_changes();
+            return;
+          }
+          pending = Object.assign(pending || {}, patch);
+          if (!inFlight) flush();
+        },
+        getPending(key) {
+          return pending && Object.prototype.hasOwnProperty.call(pending, key)
+            ? pending[key]
+            : undefined;
+        },
+        dispose() {
+          clearTimer();
+          pending = null;
+          inFlight = false;
+        },
+      };
+    }
+
+    const renderGate = createRenderGate(model);
+
     // Keys a slider thumb understands: +-1 step (arrows), +-big (Page keys), ends
     function sliderKeyDelta(e, big) {
       switch (e.key) {
@@ -212,22 +289,21 @@ export default {
       const show = (i, rd) => rd.calibrated ? fmt((i + rd.offset) * rd.scale) : i + rd.offset;
       const toIndex = (v, rd) => Math.round(rd.calibrated ? v / rd.scale - rd.offset : v - rd.offset);
 
-      // While a thumb is dragged the new bounds live here and only the slider
-      // follows; the model (and the Python render) is updated once, on
-      // release, as for the vmin/vmax thumbs. Keys and boxes commit at once.
-      //
-      // Trade-off: the ortho panels jump to the new slab on release instead of
-      // following the drag. Committing on every pointermove queued one full
-      // matplotlib render + PNG round trip per move in the kernel (visible
-      // lag). Possible live preview for later: commit during the drag at most
-      // one render in flight (latest-wins): send, hold further moves in
-      // `pending`, and send the newest one when Python acknowledges the render
-      // (e.g. a `render_seq` trait echoed back with image_data); commit the
-      // final value on release as now. Needs that Python-side ack; a plain
-      // time throttle would still pile up renders slower than its interval.
-      let pending = null;  // { start, end }
-      const curStart = () => (pending ? pending.start : model.get(startTrait) || 0);
-      const curEnd = () => (pending ? pending.end : model.get(endTrait) || 0);
+      // While a thumb is dragged, local `dragValues` drives the slider at 60 fps
+      // so thumbs never jump back to an older in-flight value; pointermove and
+      // key repeats commit through `renderGate` (latest-wins, max 1 in flight),
+      // and release guarantees the final resting bounds are scheduled.
+      let dragValues = null;  // { start, end } while dragging
+      const curStart = () => {
+        if (dragValues) return dragValues.start;
+        const queued = renderGate.getPending(startTrait);
+        return queued !== undefined ? queued : (model.get(startTrait) || 0);
+      };
+      const curEnd = () => {
+        if (dragValues) return dragValues.end;
+        const queued = renderGate.getPending(endTrait);
+        return queued !== undefined ? queued : (model.get(endTrait) || 0);
+      };
 
       function update() {
         const startVal = curStart();
@@ -278,17 +354,18 @@ export default {
 
       let dragging = false;
       function commitRange(newStart, newEnd) {
-        if (newStart !== model.get(startTrait) || newEnd !== model.get(endTrait)) {
-          model.set(startTrait, newStart);
-          model.set(endTrait, newEnd);
-          model.save_changes();
-        }
+        renderGate.schedule({ [startTrait]: newStart, [endTrait]: newEnd });
       }
       function setRange(newStart, newEnd) {
-        if (!dragging) { commitRange(newStart, newEnd); return; }
+        if (!dragging) {
+          commitRange(newStart, newEnd);
+          update();
+          return;
+        }
         if (newStart === curStart() && newEnd === curEnd()) return;
-        pending = { start: newStart, end: newEnd };
+        dragValues = { start: newStart, end: newEnd };
         update();
+        commitRange(newStart, newEnd);
       }
       function setStart(v) {
         const endVal = curEnd();
@@ -316,8 +393,8 @@ export default {
         setRange(newStart, newEnd);
       }
       function shiftBy(d) {
-        const startVal = model.get(startTrait) || 0;
-        const endVal = model.get(endTrait) || 0;
+        const startVal = curStart();
+        const endVal = curEnd();
         const span = endVal - startVal;
         const maxVal = getMax();
         const newStart = Math.max(0, Math.min(maxVal - span, startVal + d));
@@ -332,6 +409,7 @@ export default {
           thumb.focus({ preventScroll: true });
           if (onStart) onStart();
           dragging = true;
+          dragValues = { start: curStart(), end: curEnd() };
 
           const handlePointerMove = (ev) => {
             onDrag(ev);
@@ -342,13 +420,13 @@ export default {
             thumb.removeEventListener("pointermove", handlePointerMove);
             thumb.removeEventListener("pointerup", handlePointerUp);
             thumb.removeEventListener("pointercancel", handlePointerUp);
+            const finalValues = dragValues;
             dragging = false;
-            if (pending) {
-              const p = pending;
-              pending = null;
-              commitRange(p.start, p.end);
-              update();
+            if (finalValues) {
+              commitRange(finalValues.start, finalValues.end);
             }
+            dragValues = null;
+            update();
             if (onEnd) onEnd();
           };
 
@@ -377,8 +455,8 @@ export default {
         apply(d);
       });
       const clampD = (d) => (Number.isFinite(d) ? d : Math.sign(d) * (getMax() + 1));
-      keyHandler(startThumb, (d) => setStart((model.get(startTrait) || 0) + clampD(d)));
-      keyHandler(endThumb, (d) => setEnd((model.get(endTrait) || 0) + clampD(d)));
+      keyHandler(startThumb, (d) => setStart(curStart() + clampD(d)));
+      keyHandler(endThumb, (d) => setEnd(curEnd() + clampD(d)));
       keyHandler(middleThumb, (d) => shiftBy(clampD(d)));
 
       startInput.addEventListener("change", () => {
@@ -451,18 +529,85 @@ export default {
       model.save_changes();
     });
 
-    // Copy PNG: Python renders the figure (panels, channel labels, scale bar;
-    // none of the GUI controls) at 300 dpi and sends it back as base64.
-    // ClipboardItem is given a Promise synchronously inside the click, so the
-    // write keeps the user activation while Python renders (Safari requires it).
-    const COPY_PNG = "📋 PNG";
-    const copyPngBtn = button(COPY_PNG, "Copy the figure to the clipboard as PNG (300 dpi)");
+    // Shared ClipboardItem promise-with-timeout pattern (keeps user activation
+    // alive while Python renders PNG or formats kwargs; Safari requires it).
+    const activeClipboardRequests = [];
+    function createClipboardRequest({
+      btn,
+      idleLabel,
+      triggerTrait,
+      dataTrait,
+      mimeType,
+      timeoutError,
+      successStatus,
+      errorPrefix,
+      toBlob,
+      onUnawaitedData,
+    }) {
+      let pending = null;  // { resolve, reject, timer }
+      const flash = (text) => {
+        btn.textContent = text;
+        setTimeout(() => { btn.textContent = idleLabel; }, 1500);
+      };
+      const onSuccess = () => { flash("✅"); setStatus(successStatus); };
+      const onFailure = (err) => {
+        console.error(`${errorPrefix}: `, err);
+        setStatus(`error: ${errorPrefix}: ${err && err.message ? err.message : err}`, true);
+        flash("❌");
+      };
+      const cancel = (reason) => {
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        const reject = pending.reject;
+        pending = null;
+        reject(new Error(reason));
+      };
+      activeClipboardRequests.push(cancel);
 
-    let pendingPng = null;  // {resolve, reject, timer} while waiting on Python
-    function flashCopyPng(text) {
-      copyPngBtn.textContent = text;
-      setTimeout(() => { copyPngBtn.textContent = COPY_PNG; }, 1500);
+      btn.addEventListener("click", () => {
+        if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
+          if (onUnawaitedData) {
+            model.set(triggerTrait, (model.get(triggerTrait) || 0) + 1);
+            model.save_changes();
+            return;
+          }
+          onFailure(new Error("the clipboard is unavailable here (needs a secure context)"));
+          return;
+        }
+        cancel("superseded");
+        const blobPromise = new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pending = null;
+            reject(new Error(timeoutError));
+          }, 30000);
+          pending = { resolve, reject, timer };
+        });
+        navigator.clipboard.write([new ClipboardItem({ [mimeType]: blobPromise })])
+          .then(onSuccess)
+          .catch((err) => {
+            if (err && (err.message === "superseded" || err.message === "disposed")) return;
+            onFailure(err);
+          });
+        model.set(triggerTrait, (model.get(triggerTrait) || 0) + 1);
+        model.save_changes();
+      });
+
+      model.on(`change:${dataTrait}`, () => {
+        const data = model.get(dataTrait);
+        if (!data) return;
+        if (!pending) {
+          if (onUnawaitedData) onUnawaitedData(data, onSuccess, onFailure);
+          return;
+        }
+        const { resolve, reject, timer } = pending;
+        pending = null;
+        clearTimeout(timer);
+        const blob = toBlob(data);
+        if (blob instanceof Error) reject(blob);
+        else resolve(blob);
+      });
     }
+
     function base64ToPngBlob(b64) {
       const bin = atob(b64);
       const bytes = new Uint8Array(bin.length);
@@ -470,105 +615,37 @@ export default {
       return new Blob([bytes], { type: "image/png" });
     }
 
-    copyPngBtn.addEventListener("click", () => {
-      if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
-        console.error("Copy PNG: the Clipboard API is unavailable (needs a secure context).");
-        setStatus("error: the clipboard is unavailable here (needs a secure context)", true);
-        flashCopyPng("❌");
-        return;
-      }
-      if (pendingPng) {
-        // Drop its timer too: it would otherwise reset the newer pendingPng
-        // to null when it fires (and outlive the view's cleanup).
-        clearTimeout(pendingPng.timer);
-        pendingPng.reject(new Error("superseded"));
-      }
-      const blobPromise = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingPng = null;
-          reject(new Error("timed out waiting for the PNG"));
-        }, 30000);
-        pendingPng = { resolve, reject, timer };
-      });
-      navigator.clipboard.write([new ClipboardItem({ "image/png": blobPromise })])
-        .then(() => { flashCopyPng("✅"); setStatus("copied the figure (PNG) to the clipboard"); })
-        .catch(err => {
-          if (err && (err.message === "superseded" || err.message === "disposed")) return;
-          console.error("Failed to copy PNG: ", err);
-          setStatus(`error: PNG copy failed: ${err && err.message ? err.message : err}`, true);
-          flashCopyPng("❌");
-        });
-      model.set("copy_png_trigger", (model.get("copy_png_trigger") || 0) + 1);
-      model.save_changes();
-    });
-
-    model.on("change:copy_png_data", () => {
-      const data = model.get("copy_png_data");
-      if (!data || !pendingPng) return;
-      const { resolve, reject, timer } = pendingPng;
-      pendingPng = null;
-      clearTimeout(timer);
-      if (data === "error") reject(new Error("Python failed to render the PNG"));
-      else resolve(base64ToPngBlob(data));
+    const COPY_PNG = "📋 PNG";
+    const copyPngBtn = button(COPY_PNG, "Copy the figure to the clipboard as PNG (300 dpi)");
+    createClipboardRequest({
+      btn: copyPngBtn,
+      idleLabel: COPY_PNG,
+      triggerTrait: "copy_png_trigger",
+      dataTrait: "copy_png_data",
+      mimeType: "image/png",
+      timeoutError: "timed out waiting for the PNG",
+      successStatus: "copied the figure (PNG) to the clipboard",
+      errorPrefix: "PNG copy failed",
+      toBlob: (data) => (data === "error" ? new Error("Python failed to render the PNG") : base64ToPngBlob(data)),
     });
 
     const COPY_KWARGS = "📋 kwargs";
     const copyParamsBtn = button(COPY_KWARGS, "Copy the current view settings to the clipboard as function kwargs");
-    // Same pattern as the PNG button: the clipboard write starts inside the
-    // click (keeping its user activation) with a Promise that resolves when
-    // Python answers. Python clears the string before each answer, so every
-    // click gets a change event even when the view is unchanged.
-    let pendingKwargs = null;  // {resolve, reject, timer} while waiting on Python
-    function flashCopyParams(text) {
-      copyParamsBtn.textContent = text;
-      setTimeout(() => { copyParamsBtn.textContent = COPY_KWARGS; }, 1500);
-    }
-    const kwargsCopied = () => { flashCopyParams("✅"); setStatus("copied the view kwargs to the clipboard"); };
-    const kwargsFailed = (err) => {
-      console.error("Failed to copy kwargs: ", err);
-      setStatus(`error: kwargs copy failed: ${err && err.message ? err.message : err}`, true);
-      flashCopyParams("❌");
-    };
-    copyParamsBtn.addEventListener("click", () => {
-      if (navigator.clipboard && typeof ClipboardItem !== "undefined") {
-        if (pendingKwargs) {
-          clearTimeout(pendingKwargs.timer);  // see the PNG button
-          pendingKwargs.reject(new Error("superseded"));
+    createClipboardRequest({
+      btn: copyParamsBtn,
+      idleLabel: COPY_KWARGS,
+      triggerTrait: "copy_params_trigger",
+      dataTrait: "copy_params_string",
+      mimeType: "text/plain",
+      timeoutError: "timed out waiting for the kwargs",
+      successStatus: "copied the view kwargs to the clipboard",
+      errorPrefix: "kwargs copy failed",
+      toBlob: (str) => new Blob([str], { type: "text/plain" }),
+      onUnawaitedData: (str, onSuccess, onFailure) => {
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(str).then(onSuccess).catch(onFailure);
         }
-        const blobPromise = new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            pendingKwargs = null;
-            reject(new Error("timed out waiting for the kwargs"));
-          }, 30000);
-          pendingKwargs = { resolve, reject, timer };
-        });
-        navigator.clipboard.write([new ClipboardItem({ "text/plain": blobPromise })])
-          .then(kwargsCopied)
-          .catch(err => {
-            if (err && (err.message === "superseded" || err.message === "disposed")) return;
-            kwargsFailed(err);
-          });
-      }
-      let current = model.get("copy_params_trigger") || 0;
-      model.set("copy_params_trigger", current + 1);
-      model.save_changes();
-    });
-
-    model.on("change:copy_params_string", () => {
-      const str = model.get("copy_params_string");
-      if (!str) return;
-      if (pendingKwargs) {
-        const { resolve, timer } = pendingKwargs;
-        pendingKwargs = null;
-        clearTimeout(timer);
-        resolve(new Blob([str], { type: "text/plain" }));
-        return;
-      }
-      // No click waiting (ClipboardItem unavailable, or the copy was triggered
-      // from Python): plain text write.
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText(str).then(kwargsCopied).catch(kwargsFailed);
-      }
+      },
     });
 
     saveContainer.appendChild(saveLabel);
@@ -858,12 +935,14 @@ export default {
           if (isIntChannel) { lo = Math.ceil(lo); hi = Math.floor(hi); }
           return hi > lo ? [lo, hi] : null;
         };
-        // While a thumb is dragged, the new vmin/vmax live here and only the
-        // slider and tone curve follow; the model (and the Python render) is
-        // updated once, on release.
-        let pending = null;  // { vmin_list, vmax_list } raw values
+        // While a thumb is dragged, local `dragValues` drives the slider and tone
+        // curve at 60 fps while `renderGate` coalesces updates (latest-wins, max
+        // 1 Python render in flight) and release guarantees the final values.
+        let dragValues = null;  // { vmin_list, vmax_list } raw values
         const rawV = (trait) => {
-          if (pending) return pending[trait];
+          if (dragValues) return dragValues[trait];
+          const queued = renderGate.getPending(trait);
+          if (queued && queued.length > index) return queued[index];
           const arr = model.get(trait);
           return arr ? arr[index] : undefined;
         };
@@ -887,19 +966,20 @@ export default {
           const frac = rect.width > 0 ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0;
           return lo + frac * (hi - lo);
         };
-        const stageV = (vmin, vmax) => {
-          pending = { vmin_list: vmin, vmax_list: vmax };
-          drawHistogram();
-        };
         const commitV = (vmin, vmax) => {
-          const vminArr = [...model.get("vmin_list")];
-          const vmaxArr = [...model.get("vmax_list")];
+          const baseVmin = renderGate.getPending("vmin_list") || model.get("vmin_list");
+          const baseVmax = renderGate.getPending("vmax_list") || model.get("vmax_list");
+          const vminArr = [...baseVmin];
+          const vmaxArr = [...baseVmax];
           if (vminArr[index] === vmin && vmaxArr[index] === vmax) return;
           vminArr[index] = vmin;
           vmaxArr[index] = vmax;
-          model.set("vmin_list", vminArr);
-          model.set("vmax_list", vmaxArr);
-          model.save_changes();
+          renderGate.schedule({ vmin_list: vminArr, vmax_list: vmaxArr });
+        };
+        const stageV = (vmin, vmax) => {
+          dragValues = { vmin_list: vmin, vmax_list: vmax };
+          drawHistogram();
+          commitV(vmin, vmax);
         };
         const updateVSlider = () => {
           const r = histRange();
@@ -938,9 +1018,9 @@ export default {
               thumb.removeEventListener("pointerup", up);
               thumb.removeEventListener("pointercancel", up);
               if (thumb === vmidThumb) thumb.style.cursor = "grab";
-              if (pending) {
-                const p = pending;
-                pending = null;
+              if (dragValues) {
+                const p = dragValues;
+                dragValues = null;
                 commitV(p.vmin_list, p.vmax_list);
                 drawHistogram();
               }
@@ -971,7 +1051,7 @@ export default {
         });
 
         // Keyboard (R3-13): one level (integers) or 1/100 of the range per
-        // arrow, ten of them per Page key; committed at once.
+        // arrow, ten of them per Page key; routed through renderGate.
         const vKeys = (thumb, apply) => thumb.addEventListener("keydown", (e) => {
           const r = histRange();
           if (!r) return;
@@ -984,14 +1064,19 @@ export default {
           const delta = Number.isFinite(d) ? d * unit : Math.sign(d) * (hi - lo);
           apply(delta, lo, hi, currentV("vmin_list", lo), currentV("vmax_list", hi));
         });
-        vKeys(vminThumb, (delta, lo, hi, vmin, vmax) =>
-          commitV(roundV(Math.max(lo, Math.min(vmax, vmin + delta)), lo, hi), rawV("vmax_list")));
-        vKeys(vmaxThumb, (delta, lo, hi, vmin, vmax) =>
-          commitV(rawV("vmin_list"), roundV(Math.min(hi, Math.max(vmin, vmax + delta)), lo, hi)));
+        vKeys(vminThumb, (delta, lo, hi, vmin, vmax) => {
+          commitV(roundV(Math.max(lo, Math.min(vmax, vmin + delta)), lo, hi), rawV("vmax_list"));
+          drawHistogram();
+        });
+        vKeys(vmaxThumb, (delta, lo, hi, vmin, vmax) => {
+          commitV(rawV("vmin_list"), roundV(Math.min(hi, Math.max(vmin, vmax + delta)), lo, hi));
+          drawHistogram();
+        });
         vKeys(vmidThumb, (delta, lo, hi, vmin, vmax) => {
           const d = Math.max(Math.min(delta, hi - vmax), lo - vmin);
           if (vmax - vmin > hi - lo) return;
           commitV(roundV(vmin + d, lo, hi), roundV(vmax + d, lo, hi));
+          drawHistogram();
         });
 
         const drawHistogram = () => {
@@ -1320,7 +1405,144 @@ export default {
 
     uiTogglesContainer.appendChild(warningSpan);
 
+    // Blending, projection, and conditional attenuation controls (when exposed
+    // by the Python widget model).
+    const hasBlending = model.get("blending") !== undefined;
+    const hasProjection = model.get("projection") !== undefined;
+    const renderControlsContainer = document.createElement("div");
+    renderControlsContainer.style.display = "flex";
+    renderControlsContainer.style.gap = "6px 14px";
+    renderControlsContainer.style.alignItems = "center";
+    renderControlsContainer.style.flexWrap = "wrap";
+
+    function makeSelect(labelText, trait, ariaLabel, options) {
+      const label = document.createElement("label");
+      label.style.display = "flex";
+      label.style.alignItems = "center";
+      label.style.gap = "4px";
+      label.appendChild(document.createTextNode(labelText));
+      const sel = document.createElement("select");
+      sel.setAttribute("aria-label", ariaLabel);
+      for (const [value, text] of options) {
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.textContent = text;
+        sel.appendChild(opt);
+      }
+      const refresh = () => {
+        const v = model.get(trait);
+        if (v !== undefined) sel.value = v;
+      };
+      refresh();
+      sel.addEventListener("change", () => {
+        model.set(trait, sel.value);
+        model.save_changes();
+      });
+      model.on(`change:${trait}`, refresh);
+      label.appendChild(sel);
+      return label;
+    }
+
+    if (hasBlending) {
+      renderControlsContainer.appendChild(makeSelect(
+        "Blending:",
+        "blending",
+        "blending mode",
+        [
+          ["additive", "additive"],
+          ["maximum", "maximum"],
+          ["screen", "screen"],
+          ["minimum", "minimum"],
+        ]
+      ));
+    }
+
+    if (hasProjection) {
+      renderControlsContainer.appendChild(makeSelect(
+        "Projection:",
+        "projection",
+        "projection mode",
+        [
+          ["mip", "MIP"],
+          ["attenuated_mip", "Attenuated MIP"],
+          ["average", "Average"],
+          ["minip", "MinIP"],
+        ]
+      ));
+
+      const attWrap = document.createElement("label");
+      attWrap.style.display = "none";
+      attWrap.style.alignItems = "center";
+      attWrap.style.gap = "4px";
+      attWrap.title = "Exponential attenuation rate along the projection ray (0 = plain MIP)";
+      attWrap.appendChild(document.createTextNode("Attenuation:"));
+
+      const attSlider = document.createElement("input");
+      attSlider.type = "range";
+      attSlider.min = "0";
+      attSlider.max = "0.5";
+      attSlider.step = "0.01";
+      attSlider.style.width = "90px";
+      attSlider.setAttribute("aria-label", "attenuation");
+
+      const attInput = document.createElement("input");
+      attInput.type = "number";
+      attInput.min = "0";
+      attInput.step = "0.01";
+      attInput.style.width = "56px";
+      attInput.style.fontSize = "11px";
+      attInput.setAttribute("aria-label", "attenuation value");
+
+      const updateAttVisibility = () => {
+        attWrap.style.display = model.get("projection") === "attenuated_mip" ? "flex" : "none";
+      };
+      const refreshAtt = () => {
+        const queued = renderGate.getPending("attenuation");
+        const v = queued !== undefined ? queued : model.get("attenuation");
+        const num = Number(v);
+        if (!isNaN(num)) {
+          attSlider.value = String(Math.max(0, Math.min(0.5, num)));
+          attInput.value = String(fmt(num));
+        }
+      };
+      updateAttVisibility();
+      refreshAtt();
+      model.on("change:projection", updateAttVisibility);
+      model.on("change:attenuation", refreshAtt);
+
+      let attDragging = false;
+      const pushAtt = (raw) => {
+        const val = parseFloat(raw);
+        if (isNaN(val) || !isFinite(val)) {
+          refreshAtt();
+          return;
+        }
+        const clamped = Math.max(0, val);
+        attSlider.value = String(Math.max(0, Math.min(0.5, clamped)));
+        attInput.value = String(fmt(clamped));
+        renderGate.schedule({ attenuation: clamped });
+      };
+      attSlider.addEventListener("pointerdown", () => { attDragging = true; });
+      attSlider.addEventListener("pointerup", () => {
+        attDragging = false;
+        pushAtt(attSlider.value);
+      });
+      attSlider.addEventListener("pointercancel", () => { attDragging = false; });
+      attSlider.addEventListener("input", () => { pushAtt(attSlider.value); });
+      attSlider.addEventListener("change", () => {
+        if (!attDragging) pushAtt(attSlider.value);
+      });
+      attInput.addEventListener("change", () => { pushAtt(attInput.value); });
+
+      attWrap.appendChild(attSlider);
+      attWrap.appendChild(attInput);
+      renderControlsContainer.appendChild(attWrap);
+    }
+
     controlsDiv.appendChild(uiTogglesContainer);
+    if (hasBlending || hasProjection) {
+      controlsDiv.appendChild(renderControlsContainer);
+    }
     controlsDiv.appendChild(channelsContainer);
     controlsDiv.appendChild(slidersContainer);
     controlsDiv.appendChild(saveContainer);
@@ -1342,16 +1564,11 @@ export default {
     // everything registered outside this view's element, which would
     // otherwise keep the whole view (model, image, canvases) alive.
     return () => {
+      renderGate.dispose();
       document.removeEventListener("keydown", keydownListener, true);
       for (const ro of histogramObservers) ro.disconnect();
       histogramObservers.length = 0;
-      for (const pending of [pendingPng, pendingKwargs]) {
-        if (!pending) continue;
-        clearTimeout(pending.timer);
-        pending.reject(new Error("disposed"));
-      }
-      pendingPng = null;
-      pendingKwargs = null;
+      for (const cancel of activeClipboardRequests) cancel("disposed");
     };
   }
 };
