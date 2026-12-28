@@ -923,3 +923,159 @@ def test_bootstrap_ci_invalid_method_generator_and_monotonicity():
             assert lo_wide <= lo_narrow
             assert hi_wide >= hi_narrow
             assert (hi_wide - lo_wide) > (hi_narrow - lo_narrow)
+
+
+# ---------------------------------------------------------------------------
+# Exact decision rules of the outlier and effect-size helpers (mutation gaps)
+# ---------------------------------------------------------------------------
+
+def _tukey_sample(low, high):
+    """402 values whose linear-interpolation quartiles are exactly 1 and 3 (IQR 2).
+
+    Sorted: ``low``, 150 x 1, 100 x 2, 150 x 3, ``high``; the 25th percentile
+    falls at index 100.25 (inside the 1-block) and the 75th at 300.75 (inside
+    the 3-block), so adding the two extremes does not move the quartiles.
+    Tukey fences with k = 1.5 are therefore exactly -2 and 6.
+    """
+    return np.array([low] + [1.0] * 150 + [2.0] * 100 + [3.0] * 150 + [high])
+
+
+def _outlier_kept(values, container, **kw):
+    """Run remove_outliers through one container path; return the kept values (sorted)."""
+    if container == "df_column":
+        out = remove_outliers(pd.DataFrame({"v": values}), column="v", **kw)["v"].to_numpy()
+    elif container == "df_all":
+        out = remove_outliers(pd.DataFrame({"v": values}), **kw)["v"].to_numpy()
+    elif container == "array1d":
+        out = remove_outliers(values, **kw)
+    else:
+        out = remove_outliers(np.c_[values, np.zeros_like(values)], **kw)[:, 0]
+    return np.sort(out)
+
+
+CONTAINERS = ["df_column", "df_all", "array1d", "array2d"]
+
+
+@pytest.mark.parametrize("container", CONTAINERS)
+def test_remove_outliers_iqr_uses_inclusive_tukey_fences(container):
+    """IQR filtering keeps [Q1 - 1.5 IQR, Q3 + 1.5 IQR] inclusive, with 1.5 as the default.
+
+    Analytic oracle: quartiles exactly 1 and 3 (see ``_tukey_sample``), so the
+    default fences are exactly -2 and 6. Expected: points exactly on a fence are
+    kept and points 1e-3 beyond are dropped, through every container path
+    (DataFrame column, all DataFrame columns, 1-D and 2-D arrays). Catches a
+    changed default multiplier, an IQR other than Q3 - Q1, and strict fences.
+    """
+    on_fence = _outlier_kept(_tukey_sample(-2.0, 6.0), container)
+    assert on_fence[0] == -2.0 and on_fence[-1] == 6.0 and len(on_fence) == 402
+    beyond = _outlier_kept(_tukey_sample(-2.001, 6.001), container)
+    assert len(beyond) == 400 and beyond[0] == 1.0 and beyond[-1] == 3.0
+    # an explicit k scales the fences: k = 1 gives [-1, 5]
+    k1 = _outlier_kept(_tukey_sample(-1.0, 5.001), container, threshold=1.0)
+    assert k1[0] == -1.0 and k1[-1] == 3.0
+    # continuous sample, sensitive to which percentiles are used: sorted
+    # [low, 0, 1, ..., 100, high] has linear quartiles 24.5 and 75.5 (ranks 25.5
+    # and 76.5), IQR 51, so the default fences are exactly -52 and 152
+    ramp = lambda low, high: np.r_[low, np.arange(101.0), high]
+    on = _outlier_kept(ramp(-52.0, 152.0), container)
+    assert on[0] == -52.0 and on[-1] == 152.0
+    off = _outlier_kept(ramp(-52.001, 152.001), container)
+    assert off[0] == 0.0 and off[-1] == 100.0
+
+
+@pytest.mark.parametrize("container", CONTAINERS)
+@pytest.mark.parametrize("method", ["zscore", "robust_zscore"])
+def test_remove_outliers_zscore_threshold_is_inclusive(container, method):
+    """A value exactly at ``|z| == threshold`` is kept; just above the threshold it is dropped.
+
+    Analytic oracle: for +-1 values the population z-score is exactly +-1; for
+    {-1, 0, 1} the robust z-score is x / 1.482602218505602 (median 0, MAD 1).
+    Expected: threshold equal to that |z| keeps every value; a threshold 1e-9
+    smaller drops the +-1 values (robust: keeps only the zeros).
+    """
+    if method == "zscore":
+        values = np.tile([-1.0, 1.0], 20)
+        z_edge = 1.0
+    else:
+        values = np.tile([-1.0, 0.0, 1.0], 20)
+        z_edge = 1.0 / 1.482602218505602
+    kept = _outlier_kept(values, container, method=method, threshold=z_edge)
+    assert len(kept) == len(values)
+    tight = _outlier_kept(values, container, method=method, threshold=z_edge - 1e-9)
+    assert np.all(tight == 0.0) and len(tight) == (0 if method == "zscore" else 20)
+
+
+def test_robust_standardize_uses_gaussian_consistent_mad_scale():
+    """Robust z-scores divide by 1.4826 MAD, the Gaussian-consistent estimate of sigma.
+
+    Analytic oracle: for [-2, -1, 0, 1, 2] the median is 0 and the MAD is 1, so
+    z = x / 1.482602218505602 exactly. Calibration: for 20 000 N(5, 3^2) draws
+    the robust z-scores have SD 1 (the SE of the MAD estimate of sigma is about
+    1.65 sigma / sqrt(n) ~ 0.012). Expected: exact values, and SD within 0.04 of 1.
+    """
+    x = np.array([-2.0, -1.0, 0.0, 1.0, 2.0])
+    np.testing.assert_array_equal(robust_standardize(x), x / 1.482602218505602)
+    z = robust_standardize(np.random.default_rng(0).normal(5.0, 3.0, 20_000))
+    assert abs(z.std() - 1.0) < 0.04
+    assert abs(np.median(z)) < 0.03
+
+
+def test_cohens_d_two_observation_groups_and_size_one():
+    """Two observations per group give the exact d and Hedges' g; a group of one gives NaN.
+
+    Analytic oracle: [0, 2] vs [4, 6] have means 1 and 5, variances 2, pooled SD
+    sqrt(2), so d = -4 / sqrt(2) = -2 sqrt(2); with df = 2 Hedges' factor is
+    J = Gamma(1) / (sqrt(1) Gamma(1/2)) = 1 / sqrt(pi). Expected: those values,
+    and NaN when either group has a single observation.
+    """
+    assert cohens_d([0, 2], [4, 6], correction=False) == pytest.approx(-2 * np.sqrt(2), rel=1e-12)
+    assert cohens_d([0, 2], [4, 6]) == pytest.approx(-2 * np.sqrt(2) / np.sqrt(np.pi), rel=1e-12)
+    with warnings.catch_warnings():
+        # NaN must come from the size check, not from a variance of one value
+        warnings.simplefilter("error")
+        assert np.isnan(cohens_d([1.0], [4, 6, 8, 9]))
+        assert np.isnan(cohens_d([4, 6, 8, 9], [1.0]))
+
+
+@pytest.mark.parametrize("container", ["ndarray", "dataframe"])
+def test_mahalanobis_threshold_follows_exact_beta_law_at_small_n(container):
+    """The keep rule is D^2 <= (n-1)^2/n * Beta.ppf(q; p/2, (n-p-1)/2) for every q, at small n.
+
+    Strategy: fixed n = 12 Gaussian rows in 2-D; D^2 computed here from the
+    sample mean and covariance; for 40 thresholds q in [0.05, 0.99] the kept
+    rows must be exactly those under the published bound. At n = 12 the Beta
+    parameters matter (b = 4.5): changing b or the (n-1)^2/n bound by one unit
+    flips rows at some q. Small-n boundary: with n = 4 > r + 1 the Beta law
+    applies (b = 0.5); with n = 3 = r + 1 the chi-square(p) quantile is used,
+    under which all three rows sit at D^2 = (n-1)^2/n = 4/3.
+    """
+    def run(X, q):
+        if container == "ndarray":
+            return remove_outliers(X, method="mahalanobis", threshold=q)
+        return remove_outliers(pd.DataFrame(X, columns=["a", "b"]), method="mahalanobis",
+                               threshold=q).to_numpy()
+
+    def expected(X, q):
+        n, p = X.shape
+        Xc = X - X.mean(axis=0)
+        d2 = np.einsum("ij,jk,ik->i", Xc, np.linalg.pinv(np.cov(X, rowvar=False)), Xc)
+        if n <= p + 1:
+            return X[d2 <= sps.chi2.ppf(q, p)]
+        return X[d2 <= (n - 1) ** 2 / n * sps.beta.ppf(q, p / 2, (n - p - 1) / 2)]
+
+    rng = np.random.default_rng(4)
+    X12 = rng.normal(size=(12, 2)) @ np.array([[1.0, 0.6], [0.0, 1.0]])
+    n_changes = 0
+    prev = None
+    for q in np.linspace(0.05, 0.99, 40):
+        got = run(X12, q)
+        np.testing.assert_array_equal(got, expected(X12, q))
+        n_changes += prev is not None and len(got) != prev
+        prev = len(got)
+    assert n_changes >= 5  # the grid crosses many rows' D^2, so the rule is really probed
+    X4 = rng.normal(size=(4, 2))
+    for q in (0.2, 0.5, 0.9):
+        np.testing.assert_array_equal(run(X4, q), expected(X4, q))
+    X3 = rng.normal(size=(3, 2))
+    assert len(run(X3, 0.3)) == 0   # chi2.ppf(0.3, 2) = 0.71 < 4/3
+    assert len(run(X3, 0.9)) == 3   # chi2.ppf(0.9, 2) = 4.6 > 4/3
